@@ -1,0 +1,18 @@
+[package]
+name = "lanclip"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+rcgen = "0.14"
+tokio = { version = "1", features = ["io-std", "io-util", "net", "time", "macros", "rt", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+sha2 = "0.10"
+socket2 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+arboard = "3.6"
+image = { version = "0.25", default-features = false, features = ["png"] }
+windows-sys = { version = "0.61", features = ["Win32_System_DataExchange"] }

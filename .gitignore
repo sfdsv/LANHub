@@ -1,0 +1,7 @@
+target/
+*.der
+*.pem
+*.key
+*.zip
+/.planning/
+agent.lock
