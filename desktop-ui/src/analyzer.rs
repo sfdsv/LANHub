@@ -17,6 +17,8 @@ use std::{
 
 const PAGE: usize = 20;
 const HISTORY: usize = 6;
+const REUSE_FOR: Duration = Duration::from_secs(300);
+const NAVIGATION_DELAY: Duration = Duration::from_millis(160);
 const WARNING: u32 = 0xa64623;
 const TABS: [&str; 3] = ["目录占用", "大文件", "缓存与构建"];
 
@@ -32,6 +34,7 @@ struct Snapshot {
     view: ResultView,
     elapsed: Duration,
     complete: bool,
+    paused: bool,
     finished: HashSet<PathBuf>,
     estimates: Estimates,
     created: Instant,
@@ -41,6 +44,7 @@ struct Snapshot {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Preview,
+    Auto,
     All,
     Single,
     Cleanup,
@@ -187,11 +191,14 @@ fn limit_priority() {
 
 impl Snapshot {
     fn new(data: Summary, elapsed: Duration, complete: bool, estimates: Estimates) -> Self {
+        // The shallow pass already measured every file when there are no subdirectories.
+        let complete = complete || data.progress.dirs == 0;
         let mut result = Self {
             data,
             view: ResultView::default(),
             elapsed,
             complete,
+            paused: false,
             estimates,
             finished: HashSet::new(),
             created: Instant::now(),
@@ -309,7 +316,7 @@ impl Analyzer {
                 self.history.push_back(current);
             } else if next.complete {
                 next.view = current.view;
-                next.view.page = 0;
+                next.view.page = next.view.page.min(next.page_count() - 1);
             }
         }
         self.display(next);
@@ -321,6 +328,25 @@ impl Analyzer {
         self.checking = false;
         self.selected.clear();
         self.message.clear();
+    }
+
+    // Only directory navigation may start an automatic scan. In particular, a
+    // repaint or a return to the sidebar tab must never undo an explicit stop.
+    fn auto_target(&self) -> Option<PathBuf> {
+        let result = self.snapshot.as_ref()?;
+        (!result.complete && !result.paused && self.job.is_none() && !self.picking)
+            .then(|| result.data.root.clone())
+    }
+
+    fn stop(&mut self) {
+        if let Some(job) = &self.job {
+            job.cancel.store(true, Relaxed);
+            if matches!(job.mode, Mode::Auto | Mode::All)
+                && let Some(result) = &mut self.snapshot
+            {
+                result.paused = true;
+            }
+        }
     }
 
     fn back(&mut self) {
@@ -448,6 +474,12 @@ impl Hub {
         self.preview(path, true, cx)
     }
 
+    fn analyze_visible_directory(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.analyzer.auto_target() {
+            self.start_analysis(path, Mode::Auto, None, cx);
+        }
+    }
+
     fn preview(&mut self, path: PathBuf, allow_memory: bool, cx: &mut Context<Self>) {
         let state = &mut self.analyzer;
         if state.picking || state.job.as_ref().is_some_and(|j| j.mode == Mode::Cleanup) {
@@ -457,12 +489,13 @@ impl Hub {
             && let Some(i) = state
                 .recent
                 .iter()
-                .position(|r| r.data.root == path && r.created.elapsed() < Duration::from_secs(300))
+                .position(|r| r.data.root == path && r.created.elapsed() < REUSE_FOR)
         {
             let mut cached = state.recent.remove(i).unwrap();
             cached.restored = true;
             state.cancel_scan();
             state.remember(cached);
+            self.analyze_visible_directory(cx);
             return;
         }
         self.start_analysis(path, Mode::Preview, None, cx);
@@ -505,6 +538,11 @@ impl Hub {
             .name("lanhub-disk".into())
             .spawn(move || {
                 limit_priority();
+                if mode == Mode::Auto {
+                    // Let the user drill through multiple levels without
+                    // starting a recursive walk at every intermediate level.
+                    thread::sleep(NAVIGATION_DELAY);
+                }
                 let start = Instant::now();
                 let event = if let Some((entries, permanent)) = clean {
                     let message = cleanup::run(&home(), &entries, permanent, &cancel);
@@ -566,6 +604,7 @@ impl Hub {
             && let Some(result) = state.snapshot.as_mut()
         {
             result.complete = false;
+            result.paused = false;
             result.finished.clear();
             result.data.caches.clear();
             result.data.largest.clear();
@@ -575,7 +614,9 @@ impl Hub {
         state.query += 1;
         let query = state.query;
         state.checking = false;
-        state.message.clear();
+        if mode != Mode::Auto {
+            state.message.clear();
+        }
         state.attempted = path.clone();
         state.job = Some(Job {
             path,
@@ -625,7 +666,10 @@ impl Hub {
                                 if mode == Mode::All {
                                     state.recent.clear();
                                 }
-                                state.remember(snapshot)
+                                state.remember(snapshot);
+                                if mode == Mode::Preview {
+                                    h.analyze_visible_directory(cx);
+                                }
                             }
                         }
                         Ok(Update::End(Err(e), _, _)) => {
@@ -850,9 +894,7 @@ impl Hub {
                 .child(spacer())
                 .when(!stopping, |v| {
                     v.child(button("scan-stop", "取消", cx, |h, _, _| {
-                        if let Some(job) = &h.analyzer.job {
-                            job.cancel.store(true, Relaxed);
-                        }
+                        h.analyzer.stop()
                     }))
                 }),
         );
@@ -880,8 +922,16 @@ impl Hub {
         let header = row()
             .gap(px(7.))
             .when(!state.history.is_empty(), |r| {
-                r.child(button("result-back", "‹  返回", cx, |h, _, _| {
-                    h.analyzer.back()
+                r.child(button("result-back", "‹  返回", cx, |h, _, cx| {
+                    h.analyzer.back();
+                    if let Some(previous) = &h.analyzer.snapshot
+                        && !previous.paused
+                        && previous.created.elapsed() >= REUSE_FOR
+                    {
+                        h.preview(previous.data.root.clone(), false, cx);
+                    } else {
+                        h.analyze_visible_directory(cx);
+                    }
                 }))
             })
             .child(icon("inbox", 18., TEAL))
@@ -913,16 +963,14 @@ impl Hub {
             } else if job.mode == Mode::Single {
                 format!("统计 {}", compact(&job.path, 28))
             } else {
-                "统计全部".into()
+                "正在分析当前目录…".into()
             };
             meta = meta
                 .child(text(title, 14., TEAL).min_w_0().flex_1().truncate())
                 .child(strong(amount(job.progress.bytes), 15.))
                 .when(!stopping, |r| {
                     r.child(button("scan-stop", "取消", cx, |h, _, _| {
-                        if let Some(job) = &h.analyzer.job {
-                            job.cancel.store(true, Relaxed);
-                        }
+                        h.analyzer.stop()
                     }))
                 });
             progress_line(job.progress, job.elapsed)
@@ -944,7 +992,7 @@ impl Hub {
                 let status = if previous > 0 {
                     format!("   ·   {previous} 项历史估算，仅供参考")
                 } else {
-                    "   ·   点目录进入下一层，点「统计」单独计算".into()
+                    "   ·   点击目录进入并自动分析".into()
                 };
                 format!(
                     "当前层 {} 项   ·   跳过 {}   ·   错误 {}{status}",
@@ -953,27 +1001,20 @@ impl Hub {
                     progress.errors
                 )
             };
-            meta = meta
-                .child(spacer())
-                .child(button(
-                    "scan-restart",
-                    "刷新本层",
-                    cx,
-                    move |h, _, cx| {
-                        h.analyzer.recent.clear();
-                        h.preview(refresh.clone(), false, cx)
-                    },
-                ))
-                .child(primary(
-                    "scan-all",
-                    if result.complete {
-                        "重新统计"
-                    } else {
-                        "统计全部"
-                    },
-                    cx,
-                    move |h, _, cx| h.start_analysis(measure.clone(), Mode::All, None, cx),
-                ));
+            meta = meta.child(spacer()).child(button(
+                "scan-restart",
+                "刷新分析",
+                cx,
+                move |h, _, cx| {
+                    h.analyzer.recent.clear();
+                    h.preview(refresh.clone(), false, cx)
+                },
+            ));
+            if !result.complete {
+                meta = meta.child(primary("scan-all", "统计全部", cx, move |h, _, cx| {
+                    h.start_analysis(measure.clone(), Mode::All, None, cx)
+                }));
+            }
             label
         };
         surface()
@@ -1110,7 +1151,7 @@ impl Hub {
             "正在统计本目录…".to_owned()
         } else if !computed {
             hint.map(|h| h.label())
-                .unwrap_or_else(|| "待统计   ·   点击目录进入下一层".to_owned())
+                .unwrap_or_else(|| "待统计   ·   点击进入并自动分析".to_owned())
         } else if entry.errors > 0 {
             format!("部分统计   ·   {} 项读取失败", entry.errors)
         } else if !entry.kind.is_empty() {
@@ -1275,15 +1316,18 @@ impl Hub {
         );
         let guide = match result.view.tab {
             0 if result.data.omitted > 0 => format!(
-                "展示 {} 项，另有 {} 项未显示。统计全部后按占用排名。",
+                "展示 {} 项，另有 {} 项未显示。分析完成后按占用排名。",
                 rows.len(),
                 result.data.omitted
             ),
-            0 if self.analyzer.job.is_some() => "点击目录可中止本次统计并进入下一层。".into(),
+            0 if self.analyzer.job.is_some() => {
+                "正在后台统计。点击子目录可直接切换到下一层分析。".into()
+            }
             0 if !result.complete => {
                 "待统计目录不计为零。完成统计后可查看大文件和可清理缓存。".into()
             }
-            0 => "点击目录进入下一层，点击文件定位。可勾选主目录内的文件和缓存。".into(),
+            0 => "点击子目录自动分析下一层，点击文件定位。可勾选主目录内的文件和缓存。".into(),
+            _ if self.analyzer.job.is_some() => "正在分析当前目录，完成后将更新列表。".into(),
             _ if !result.complete => {
                 "仅含已统计的项目。点击「统计全部」获取整个目录的结果。".into()
             }
@@ -1393,6 +1437,105 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_layers(check: impl FnOnce(&Path, &Path, &Path)) {
+        use std::fs;
+        let mut nonce = [0; 8];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let root = env::temp_dir().join(format!("lanhub-auto-{:016x}", u64::from_ne_bytes(nonce)));
+        let child = root.join("项目");
+        let leaf = child.join("结果");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(leaf.join("report"), b"abcdef").unwrap();
+        check(&root, &child, &leaf);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn preview(path: &Path) -> Snapshot {
+        Snapshot::new(
+            usage::shallow(path).unwrap(),
+            Duration::ZERO,
+            false,
+            Estimates::new(),
+        )
+    }
+
+    fn active_scan(state: &mut Analyzer) -> Arc<AtomicBool> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.job = Some(Job {
+            path: state.auto_target().unwrap(),
+            mode: Mode::Auto,
+            progress: Progress::default(),
+            elapsed: Duration::ZERO,
+            cancel: cancel.clone(),
+        });
+        cancel
+    }
+
+    #[test]
+    fn drill_down_and_back_only_auto_scan_the_visible_unfinished_directory() {
+        with_layers(|root, child, _| {
+            let mut state = Analyzer::default();
+            state.remember(preview(root));
+            assert_eq!(state.auto_target().as_deref(), Some(root));
+            state.remember(preview(child));
+            assert_eq!(state.auto_target().as_deref(), Some(child));
+            let cancel = active_scan(&mut state);
+            assert!(state.auto_target().is_none());
+            let old_query = state.query;
+            state.back();
+            assert!(cancel.load(Relaxed));
+            assert_ne!(state.query, old_query);
+            assert_eq!(state.auto_target().as_deref(), Some(root));
+            state.picking = true;
+            assert!(state.auto_target().is_none());
+        });
+    }
+
+    #[test]
+    fn explicit_stop_survives_drilling_into_a_leaf_and_returning() {
+        with_layers(|_, child, leaf| {
+            let mut state = Analyzer::default();
+            state.remember(preview(child));
+            let cancel = active_scan(&mut state);
+            state.stop();
+            assert!(cancel.load(Relaxed));
+            state.job = None;
+            assert!(state.auto_target().is_none());
+            state.remember(preview(leaf));
+            let result = state.snapshot.as_ref().unwrap();
+            assert!(result.complete);
+            assert_eq!(result.data.progress.files, 1);
+            assert!(state.auto_target().is_none());
+            state.back();
+            assert_eq!(state.location, child);
+            assert!(state.auto_target().is_none());
+            state.remember(preview(child));
+            assert_eq!(state.auto_target().as_deref(), Some(child));
+        });
+    }
+
+    #[test]
+    fn completed_parent_is_reused_after_navigating_back() {
+        with_layers(|root, child, _| {
+            let mut state = Analyzer::default();
+            let complete = usage::scan(root, &AtomicBool::new(false), |_| {}).unwrap();
+            state.remember(Snapshot::new(
+                complete,
+                Duration::ZERO,
+                true,
+                Estimates::new(),
+            ));
+            state.remember(preview(child));
+            assert_eq!(state.auto_target().as_deref(), Some(child));
+            state.back();
+            let result = state.snapshot.as_ref().unwrap();
+            assert!(result.restored && result.complete);
+            assert_eq!(result.data.progress.files, 1);
+            assert!(state.auto_target().is_none());
+        });
+    }
 
     #[test]
     fn navigating_keeps_preview_but_never_counts_unmeasured_directories_as_empty() {
