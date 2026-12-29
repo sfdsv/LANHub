@@ -1,0 +1,634 @@
+//! SSH hosts and this computer's OpenSSH status. Listing never enables a
+//! transfer grant or attempts a login. Only LANHub-managed aliases are editable.
+use super::*;
+
+fn address(host: &Value) -> String {
+    let Some(name) = host["host"].as_str().filter(|v| !v.is_empty()) else {
+        return String::new();
+    };
+    let mut result = String::new();
+    if let Some(user) = host["user"].as_str() {
+        result.push_str(user);
+        result.push('@');
+    }
+    if name.contains(':') {
+        result.push_str(&format!("[{name}]"));
+    } else {
+        result.push_str(name);
+    }
+    if let Some(port) = host["port"].as_u64() {
+        result.push_str(&format!(":{port}"));
+    }
+    result
+}
+
+fn matches_query(host: &Value, query: &str) -> bool {
+    ["alias", "host"].into_iter().any(|key| {
+        host[key]
+            .as_str()
+            .is_some_and(|value| value.to_lowercase().contains(query))
+    })
+}
+
+fn save_params(
+    alias: &str,
+    host: &str,
+    user: &str,
+    port: &str,
+    edit: bool,
+) -> Result<Value, &'static str> {
+    let (alias, host, user) = (alias.trim(), host.trim(), user.trim());
+    if !(1..=64).contains(&alias.len())
+        || alias.starts_with(['.', '-'])
+        || !alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Err(
+            "别名须为 1 至 64 个英文字母、数字、点、短横线或下划线，不能以点或短横线开头。",
+        );
+    }
+    if host.is_empty() {
+        return Err("请输入主机地址。");
+    }
+    if user.is_empty() {
+        return Err("请输入远端用户名。");
+    }
+    let port = port
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or("端口号应为 1 至 65535。")?;
+    Ok(json!({"alias":alias, "host":host, "user":user, "port":port, "edit":edit}))
+}
+
+/// Keep the endpoint the person approved, including the original username
+/// and port. The worker will reject a stale approval if the SSH config changed.
+fn enrollment(host: &Value, platform: &str, shared: bool) -> Option<Value> {
+    if host["managed"] != true || !matches!(platform, "windows" | "linux") {
+        return None;
+    }
+    Some(json!({
+        "alias":host["alias"], "host":host["host"], "user":host["user"], "port":host["port"],
+        "platform":platform, "confirm":true, "allowSharedAdmin":platform == "windows" && shared
+    }))
+}
+
+const EDIT: &str = "ssh-编辑 SSH 主机";
+const ADD: &str = "ssh-添加 SSH 主机";
+const ENROLL: &str = "ssh-配置免密登录";
+const SEARCH: &str = "search-ssh";
+
+#[derive(Default)]
+pub(super) struct SshState {
+    hosts: Vec<Value>,
+    server: Value,
+    server_error: String,
+    busy: String,
+    message: String,
+    failed: bool,
+    selected: Value,
+    platform: &'static str,
+    shared_admin: bool,
+}
+
+impl SshState {
+    fn start(&mut self, label: impl Into<String>) {
+        self.busy = label.into();
+        self.message.clear();
+        self.failed = false;
+    }
+
+    fn finish(&mut self, result: Result<String, String>) {
+        self.busy.clear();
+        self.failed = result.is_err();
+        self.message = result.unwrap_or_else(|error| error);
+    }
+
+    fn choose_platform(&mut self, platform: &'static str) {
+        self.platform = platform;
+        self.shared_admin = false;
+    }
+}
+
+impl Hub {
+    pub(super) fn enter_ssh(&mut self, cx: &mut Context<Self>) {
+        self.set(SEARCH, "", cx);
+        if !self.ssh.busy.is_empty() {
+            return;
+        }
+        self.ssh.server = Value::Null;
+        self.ssh.server_error.clear();
+        self.ssh.start("正在读取本机 SSH 状态…");
+        self.call("sshServerStatus", json!({}), cx, |hub, reply, cx| {
+            match reply {
+                Ok(server) => hub.ssh.server = server,
+                Err(error) => hub.ssh.server_error = error,
+            }
+            hub.reload_hosts("", cx);
+        });
+    }
+
+    fn reload_hosts(&mut self, message: &str, cx: &mut Context<Self>) {
+        let message = message.to_owned();
+        self.ssh.hosts.clear();
+        self.ssh.start("正在读取 SSH 主机…");
+        self.call("sshList", json!({}), cx, move |hub, reply, _| {
+            let outcome = match reply {
+                Ok(Value::Array(rows)) => {
+                    hub.ssh.hosts = rows;
+                    Ok(message)
+                }
+                Ok(_) => Err("读取 SSH 列表失败。".into()),
+                Err(error) => Err(error),
+            };
+            hub.ssh.finish(outcome);
+        });
+    }
+
+    fn edit_host(&mut self, host: Option<&Value>, cx: &mut Context<Self>) {
+        if !self.ssh.busy.is_empty() || host.is_some_and(|row| row["managed"] != true) {
+            return;
+        }
+        self.begin(if host.is_some() { EDIT } else { ADD }, cx);
+        let entry = host.cloned().unwrap_or_default();
+        self.set("ssh-alias", s(&entry["alias"]), cx);
+        self.set("ssh-host", s(&entry["host"]), cx);
+        self.set("ssh-user", s(&entry["user"]), cx);
+        self.set(
+            "ssh-port",
+            entry["port"].as_u64().unwrap_or(22).to_string(),
+            cx,
+        );
+        self.ssh.selected = entry;
+    }
+
+    fn save_host(&mut self, cx: &mut Context<Self>) {
+        if !self.ssh.busy.is_empty() || !matches!(self.modal, EDIT | ADD) {
+            return;
+        }
+        let edit = self.modal == EDIT;
+        let alias = if edit {
+            s(&self.ssh.selected["alias"])
+        } else {
+            self.get("ssh-alias", cx)
+        };
+        let args = save_params(
+            &alias,
+            &self.get("ssh-host", cx),
+            &self.get("ssh-user", cx),
+            &self.get("ssh-port", cx),
+            edit,
+        );
+        let args = match args {
+            Ok(args) => args,
+            Err(error) => {
+                self.note = error.into();
+                return;
+            }
+        };
+        self.ssh.start("正在保存 SSH 主机…");
+        let epoch = self.epoch;
+        self.call("sshSave", args, cx, move |hub, reply, cx| match reply {
+            Ok(_) => {
+                if hub.epoch == epoch {
+                    hub.close(cx);
+                }
+                hub.set(SEARCH, "", cx);
+                hub.reload_hosts("已保存 SSH 主机", cx);
+            }
+            Err(error) => {
+                if hub.epoch == epoch {
+                    hub.note = error.clone();
+                }
+                hub.ssh.finish(Err(error));
+            }
+        });
+    }
+
+    fn delete_host(&mut self, alias: String, cx: &mut Context<Self>) {
+        if !self.ssh.busy.is_empty() {
+            return;
+        }
+        self.confirm("删除 SSH 主机？",
+            format!("从本机 SSH 配置中移除「{alias}」。引用此别名的连接可能失效。此操作不会撤销对方已授权的公钥。"),
+            cx,move |hub,cx| {
+                if !hub.ssh.busy.is_empty(){return;}
+                hub.ssh.start(format!("正在移除 {alias}…"));
+                hub.call("sshRemove",json!({"alias":alias}),cx,move |hub,reply,cx| {
+                    match reply {
+                        Ok(_) => hub.reload_hosts(&format!("已移除 {alias}"),cx),
+                        Err(error)=>hub.ssh.finish(Err(error)),
+                    }
+                });
+            });
+    }
+
+    fn install_openssh(&mut self, cx: &mut Context<Self>) {
+        if !self.ssh.busy.is_empty()
+            || self.ssh.server["windows"] != true
+            || self.ssh.server["running"] == true
+        {
+            return;
+        }
+        self.confirm("在本机启用 OpenSSH 服务？",
+            "这会启用 Windows SSH 登录及 SFTP，允许有权限的账号远程登录本机。服务将设为自动启动，默认端口为 22。\n\n新增防火墙规则只放行专用或域网络的本地子网，已有配置和规则保留。请在 Windows 用户账户控制（UAC）窗口中确认。",
+            cx, |hub,cx| {
+                if !hub.ssh.busy.is_empty() {return;}
+                hub.ssh.start("正在启用本机 OpenSSH 服务，请确认 UAC。安装可能需要几分钟。");
+                hub.call("sshServerInstall",json!({"confirm":true}),cx, |hub,reply,_| {
+                    match reply {
+                        Ok(status)=>{hub.ssh.server=status;hub.ssh.finish(Ok(String::new()));}
+                        Err(error)=>hub.ssh.finish(Err(error)),
+                    }
+                });
+            });
+    }
+
+    fn ssh_login(&mut self, op: &'static str, args: Value, cx: &mut Context<Self>) {
+        if !self.ssh.busy.is_empty() {
+            return;
+        }
+        let alias = s(&args["alias"]);
+        self.ssh.start(if op == "sshCheck" {
+            format!("正在测试 {alias} 的 SFTP 免密登录…")
+        } else {
+            format!("正在配置 {alias}。如弹出 SSH 窗口，请核对指纹并按提示操作。")
+        });
+        self.call(op, args, cx, move |hub, reply, _| {
+            hub.ssh
+                .finish(reply.map(|value| format!("{alias} · {}", s(&value))));
+        });
+    }
+
+    fn server_card(&self, cx: &mut Context<Self>) -> Div {
+        let server = &self.ssh.server;
+        if !self.ssh.server_error.is_empty() {
+            return surface().child(text(
+                format!("读取本机 SSH 状态失败 · {}", self.ssh.server_error),
+                14.,
+                0xb84233,
+            ));
+        }
+        let windows = server["windows"] == true;
+        let installed = server["installed"] == true;
+        let mut card = surface().gap(px(6.)).child(
+            row()
+                .gap(px(10.))
+                .child(icon("devices", 22., TEAL))
+                .child(strong(format!("本机 · {}", s(&server["message"])), 15.).flex_1())
+                .when(
+                    windows && server["running"] != true && self.ssh.busy.is_empty(),
+                    |r| {
+                        r.child(button(
+                            "ssh-install",
+                            if installed {
+                                "启用服务"
+                            } else {
+                                "安装并启用"
+                            },
+                            cx,
+                            |hub, _, cx| hub.install_openssh(cx),
+                        ))
+                    },
+                ),
+        );
+        if !windows {
+            return card.child(text(
+                "若目标是 Windows，请在对方的 LANHub「SSH 管理」中启用 OpenSSH 服务。",
+                13.,
+                QUIET,
+            ));
+        }
+        if installed {
+            let port = server["port"].as_u64().unwrap_or(22);
+            let startup = if server["automatic"] == true {
+                "自动启动"
+            } else {
+                "未自动启动"
+            };
+            card = card.child(text(format!("端口 {port}   ·   {startup}"), 13., QUIET));
+        }
+        let fingerprint = s(&server["fingerprint"]);
+        if !fingerprint.is_empty() {
+            card = card.child(
+                row()
+                    .gap(px(8.))
+                    .child(
+                        text(format!("本机指纹  {fingerprint}"), 13., QUIET)
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .child(button(
+                        "copy-host-key",
+                        "复制指纹",
+                        cx,
+                        move |hub, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                fingerprint.clone(),
+                            ));
+                            hub.note = "已复制本机指纹".into();
+                        },
+                    )),
+            );
+        }
+        card
+    }
+
+    fn ssh_row(&self, i: usize, host: &Value, cx: &mut Context<Self>) -> Div {
+        let managed = host["managed"] == true;
+        let alias = s(&host["alias"]);
+        let detail = address(host);
+        let label = if managed {
+            "LANHub 托管"
+        } else {
+            "SSH 配置 · 只读"
+        };
+        let mut header = row()
+            .flex_wrap()
+            .gap(px(10.))
+            .child(icon("terminal", 22., TEAL))
+            .child(
+                column()
+                    .min_w(px(208.))
+                    .flex_1()
+                    .child(strong(alias.clone(), 16.).truncate())
+                    .when(!detail.is_empty(), |col| {
+                        col.child(text(detail, 13., QUIET).truncate())
+                    })
+                    .child(text(label, 13., if managed { TEAL } else { QUIET })),
+            );
+        if self.ssh.busy.is_empty() {
+            let mut actions = row().gap(px(6.)).flex_wrap();
+            if managed {
+                let edit = host.clone();
+                let remove = alias.clone();
+                actions = actions
+                    .child(button(("edit-host", i), "编辑", cx, move |hub, _, cx| {
+                        hub.edit_host(Some(&edit), cx)
+                    }))
+                    .child(button(
+                        ("delete-host", i),
+                        "删除",
+                        cx,
+                        move |hub, _, cx| hub.delete_host(remove.clone(), cx),
+                    ));
+            }
+            let check = alias.clone();
+            actions = actions.child(button(
+                ("check-host", i),
+                "测试免密",
+                cx,
+                move |hub, _, cx| {
+                    hub.ssh_login("sshCheck", json!({"alias":check}), cx);
+                },
+            ));
+            if managed {
+                let selected = host.clone();
+                actions = actions.child(button(
+                    ("enroll", i),
+                    "配置免密",
+                    cx,
+                    move |hub, _, cx| {
+                        if !hub.ssh.busy.is_empty() {
+                            return;
+                        }
+                        hub.ssh.selected = selected.clone();
+                        hub.ssh.choose_platform("");
+                        hub.begin(ENROLL, cx);
+                    },
+                ));
+            }
+            header = header.child(actions.child(button(
+                ("import-host", i),
+                "导入设备",
+                cx,
+                move |hub, _, cx| {
+                    hub.edit_device(json!({"host":alias}), cx);
+                },
+            )));
+        }
+        surface().child(header)
+    }
+
+    pub(super) fn ssh_page(&self, cx: &mut Context<Self>) -> Div {
+        let query = self.get(SEARCH, cx).trim().to_lowercase();
+        let mut body = column().flex_shrink_0().gap(px(12.)).pb(px(18.)).child(
+            row()
+                .items_end()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(self.field(SEARCH, "搜索别名或托管地址", cx)),
+                )
+                .when(!query.is_empty(), |r| {
+                    r.child(button("ssh-clear", "清空", cx, |hub, _, cx| {
+                        hub.set(SEARCH, "", cx)
+                    }))
+                })
+                .when(self.ssh.busy.is_empty(), |r| {
+                    r.child(button("ssh-refresh", "刷新", cx, |hub, _, cx| {
+                        hub.enter_ssh(cx)
+                    }))
+                    .child(primary(
+                        "ssh-add",
+                        "添加主机",
+                        cx,
+                        |hub, _, cx| hub.edit_host(None, cx),
+                    ))
+                }),
+        );
+        if !self.ssh.busy.is_empty() {
+            body = body.child(text(self.ssh.busy.clone(), 14., TEAL));
+        } else if !self.ssh.message.is_empty() {
+            body = body.child(text(
+                self.ssh.message.clone(),
+                14.,
+                if self.ssh.failed { 0xb84233 } else { TEAL },
+            ));
+        }
+        if !self.ssh.server.is_null() || !self.ssh.server_error.is_empty() {
+            body = body.child(self.server_card(cx));
+        }
+        let hosts = self
+            .ssh
+            .hosts
+            .iter()
+            .filter(|host| matches_query(host, &query))
+            .collect::<Vec<_>>();
+        body = body.child(text(format!("SSH 主机  ·  {}", hosts.len()), 13., QUIET));
+        if hosts.is_empty() && self.ssh.busy.is_empty() {
+            body = body.child(surface().child(text(
+                if query.is_empty() {
+                    "添加主机或在 SSH 配置中定义别名，然后刷新列表。"
+                } else {
+                    "没有匹配的主机。"
+                },
+                14.,
+                QUIET,
+            )));
+        }
+        for (i, host) in hosts.iter().enumerate() {
+            body = body.child(self.ssh_row(i, host, cx));
+        }
+        body
+    }
+
+    pub(super) fn ssh_dialog(&self, cx: &mut Context<Self>) -> Div {
+        let state = &self.ssh;
+        let mut form = column().gap(px(14.)).flex_shrink_0();
+        let mut footer = row().justify_end().gap(px(8.)).child(button(
+            "ssh-cancel",
+            "取消",
+            cx,
+            |hub, _, cx| hub.close(cx),
+        ));
+        if self.modal == ENROLL {
+            let host = &state.selected;
+            let mut choices = row().gap(px(8.));
+            for (os, label) in [("linux", "Linux"), ("windows", "Windows")] {
+                let apply = move |hub: &mut Hub, _: &mut Window, _: &mut Context<Hub>| {
+                    hub.ssh.choose_platform(os)
+                };
+                choices = choices.child(if state.platform == os {
+                    primary(os, label, cx, apply)
+                } else {
+                    button(os, label, cx, apply)
+                });
+            }
+            form=form
+                .child(strong(format!("{}  ·  {}",s(&host["alias"]),address(host)),16.))
+                .child(text("选择目标系统",13.,QUIET))
+                .child(choices)
+                .child(text("只为上面的账号配置 SSH 登录，可使用该账号已有的权限。已能免密时不会添加新密钥。",14.,INK))
+                .child(text("首次安装公钥时可能打开系统 SSH 窗口。先与对方核对 SHA256 指纹，再按提示输入一次密码。若已知指纹变化，请停止操作并向对方核实。",14.,INK))
+                .child(text("专用私钥不设口令，仅保存在本机用户的 .ssh 目录。原有密码登录设置保持不变。",13.,QUIET));
+            if state.platform == "windows" {
+                form = form.child(
+                    row()
+                        .gap(px(12.))
+                        .child(info(
+                            "若目标是管理员，允许写入共享管理员公钥文件",
+                            "该密钥可能用于登录其他管理员账号。建议使用普通账号。",
+                        ))
+                        .child(switch(
+                            "shared-admin",
+                            state.shared_admin,
+                            cx,
+                            |hub, _, _| {
+                                hub.ssh.shared_admin = !hub.ssh.shared_admin;
+                            },
+                        )),
+                );
+            }
+            if state.platform.is_empty() {
+                footer = footer.child(text("确认配置", 14., QUIET).px(px(12.)));
+            } else {
+                footer = footer.child(primary(
+                    "ssh-enroll-ok",
+                    "确认配置",
+                    cx,
+                    |hub, _, cx| {
+                        if hub.modal != ENROLL || !hub.ssh.busy.is_empty() {
+                            return;
+                        }
+                        if let Some(args) =
+                            enrollment(&hub.ssh.selected, hub.ssh.platform, hub.ssh.shared_admin)
+                        {
+                            hub.close(cx);
+                            hub.ssh_login("sshEnroll", args, cx);
+                        }
+                    },
+                ));
+            }
+        } else {
+            form = form
+                .child(if self.modal == EDIT {
+                    info("SSH 别名 · 不可修改", s(&state.selected["alias"]))
+                } else {
+                    self.field("ssh-alias", "SSH 别名", cx)
+                })
+                .child(self.field("ssh-host", "主机地址", cx))
+                .child(
+                    row()
+                        .gap(px(12.))
+                        .child(div().min_w_0().flex_1().child(self.field(
+                            "ssh-user",
+                            "远端用户名",
+                            cx,
+                        )))
+                        .child(div().w(px(126.)).child(self.field("ssh-port", "端口", cx))),
+                )
+                .child(text(
+                    "保存到本机 SSH 配置，供 LANHub 和其他 SSH 客户端使用。文件发送需另行授权。",
+                    13.,
+                    QUIET,
+                ));
+            if state.busy.is_empty() {
+                footer = footer.child(primary("ssh-save", "保存", cx, |hub, _, cx| {
+                    hub.save_host(cx)
+                }));
+            } else {
+                footer = footer.child(text(state.busy.clone(), 13., TEAL));
+            }
+        }
+        form.child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_aliases_only_allow_filter_and_import() {
+        let manual = json!({"alias":"Legacy","managed":false});
+        assert!(matches_query(&manual, "gac"));
+        assert_eq!(address(&manual), "");
+        assert!(enrollment(&manual, "linux", false).is_none());
+        let host = json!({"alias":"studio","host":"2001:db8::1","port":2222,"user":"tester","managed":true});
+        assert!(matches_query(&host, "db8"));
+        assert_eq!(address(&host), "tester@[2001:db8::1]:2222");
+    }
+
+    #[test]
+    fn enrollment_pins_displayed_host_and_resets_admin_consent() {
+        let host = json!({"alias":"nas","host":"nas.example","user":"a","port":22,"managed":true});
+        let mut state = SshState::default();
+        assert!(enrollment(&host, state.platform, false).is_none());
+        state.choose_platform("windows");
+        assert!(!state.shared_admin);
+        state.shared_admin = true;
+        assert_eq!(
+            enrollment(&host, state.platform, state.shared_admin).unwrap(),
+            json!({"alias":"nas","host":"nas.example","user":"a","port":22,
+            "platform":"windows","confirm":true,"allowSharedAdmin":true})
+        );
+        state.choose_platform("linux");
+        assert!(!state.shared_admin);
+        assert_eq!(
+            enrollment(&host, "linux", true).unwrap()["allowSharedAdmin"],
+            false
+        );
+    }
+
+    #[test]
+    fn validate_required_ssh_fields_before_saving() {
+        for params in [
+            ("-x", "host", "me", "22"),
+            ("x", " ", "me", "22"),
+            ("x", "host", "", "22"),
+            ("x", "host", "me", "0"),
+            ("x", "host", "me", "65536"),
+        ] {
+            assert!(save_params(params.0, params.1, params.2, params.3, false).is_err());
+        }
+        assert_eq!(
+            save_params("x", " host ", "me", "22", true).unwrap(),
+            json!({"alias":"x","host":"host","user":"me","port":22,"edit":true})
+        );
+    }
+}

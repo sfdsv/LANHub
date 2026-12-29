@@ -17,6 +17,8 @@ use tokio_rustls::{
 #[cfg(windows)]
 mod windows;
 
+// Keep the certificate SAN and TLS server name stable for paired LANClip clients.
+const CLIPBOARD_DNS: &str = "lanclip.local";
 const LIMIT: usize = 16 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(15);
 
@@ -77,7 +79,7 @@ impl Clip {
 /// Generate a device identity without ever replacing an existing private key.
 fn init(dir: &Path) -> Result<()> {
     use std::io::Write;
-    let id = rcgen::generate_simple_self_signed(vec!["lanclip.local".into()])?;
+    let id = rcgen::generate_simple_self_signed(vec![CLIPBOARD_DNS.into()])?;
     let mut options = fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -154,12 +156,9 @@ impl Role {
             }
             Self::Connect(addr, connector) => {
                 let tcp = timeout(DEADLINE, TcpStream::connect(addr)).await??;
-                timeout(
-                    DEADLINE,
-                    connector.connect("lanclip.local".try_into()?, tcp),
-                )
-                .await??
-                .into()
+                timeout(DEADLINE, connector.connect(CLIPBOARD_DNS.try_into()?, tcp))
+                    .await??
+                    .into()
             }
         };
         let (socket, session) = stream.get_ref();
@@ -178,11 +177,58 @@ impl Role {
     }
 }
 
+/// Two format bitsets enforced at the network boundary, independent of the desktop.
+struct Policy {
+    send: u8,
+    receive: u8,
+    reconnect: bool,
+}
+
+impl Policy {
+    /// Read the desktop's atomic profile, preserving standalone CLI behavior when absent.
+    fn load(dir: &Path, mode: &str, addr: SocketAddr) -> Result<(String, SocketAddr, Self)> {
+        let path = dir.join("profile");
+        if !path.try_exists()? {
+            return Ok((
+                mode.into(),
+                addr,
+                Self {
+                    send: 3,
+                    receive: 3,
+                    reconnect: true,
+                },
+            ));
+        }
+        let raw = fs::read_to_string(path)?;
+        let fields: Vec<_> = raw.split_whitespace().collect();
+        let [role, endpoint, send, receive, reconnect] = fields.as_slice() else {
+            bail!("invalid clipboard profile");
+        };
+        let policy = Self {
+            send: send.parse()?,
+            receive: receive.parse()?,
+            reconnect: reconnect.parse()?,
+        };
+        ensure!(
+            policy.send <= 3 && policy.receive <= 3,
+            "invalid format mask"
+        );
+        Ok((role.to_string(), endpoint.parse()?, policy))
+    }
+}
+
+/// Publish only lifecycle state, never clipboard content or connection errors.
+fn status(state: &str) -> Result<()> {
+    fs::write("connection.tmp", format!("{} {state}", std::process::id()))?;
+    fs::rename("connection.tmp", "connection")?;
+    Ok(())
+}
+
 /// Drain revisions serially without holding the watch lock during I/O.
-async fn send(mut changes: Changes, mut out: impl AsyncWrite + Unpin) -> Result<()> {
+async fn send(mut changes: Changes, mut out: impl AsyncWrite + Unpin, formats: u8) -> Result<()> {
     while changes.changed().await.is_ok() {
         let latest = changes.borrow_and_update().clone();
-        if let Some(clip) = latest {
+        if let Some(clip) = latest.filter(|clip| formats & clip.kind != 0) {
             timeout(DEADLINE, clip.write(&mut out)).await??;
         }
     }
@@ -190,9 +236,12 @@ async fn send(mut changes: Changes, mut out: impl AsyncWrite + Unpin) -> Result<
 }
 
 /// Read continuously so a simultaneous outbound write cannot cancel a partial frame.
-async fn receive(tx: &Publisher, mut input: impl AsyncRead + Unpin) -> Result<()> {
+async fn receive(tx: &Publisher, mut input: impl AsyncRead + Unpin, formats: u8) -> Result<()> {
     loop {
-        tx.send_replace(Some(Clip::read(&mut input).await?));
+        let clip = Clip::read(&mut input).await?;
+        if formats & clip.kind != 0 {
+            tx.send_replace(Some(clip));
+        }
     }
 }
 
@@ -202,22 +251,29 @@ async fn network(
     peer: CertificateDer<'static>,
     mut local: Changes,
     remote: Publisher,
+    policy: Policy,
 ) -> Result<()> {
+    status("waiting")?;
     loop {
         match role.open(&peer).await {
             Ok(socket) => {
-                eprintln!("paired connection established");
                 local.mark_unchanged();
+                status("connected")?;
+                eprintln!("paired connection established");
                 let (reader, writer) = tokio::io::split(socket);
                 let result = tokio::select! {
-                    result = receive(&remote, reader) => result,
-                    result = send(local.clone(), writer) => result,
+                    result = receive(&remote, reader, policy.receive) => result,
+                    result = send(local.clone(), writer, policy.send) => result,
                 };
                 if let Err(err) = result {
                     eprintln!("disconnected: {err}");
                 }
             }
             Err(err) => eprintln!("connection failed: {err}"),
+        }
+        status("disconnected")?;
+        if !policy.reconnect {
+            return Ok(());
         }
         sleep(Duration::from_secs(2)).await;
     }
@@ -227,31 +283,42 @@ async fn network(
 #[cfg(not(windows))]
 async fn desktop(local: Publisher, remote: Changes) -> Result<()> {
     tokio::select! {
-        result = receive(&local, tokio::io::stdin()) => result,
-        result = send(remote, tokio::io::stdout()) => result,
+        result = receive(&local, tokio::io::stdin(), 3) => result,
+        result = send(remote, tokio::io::stdout(), 3) => result,
     }
 }
 
+/// Allow native clipboard cleanup but never wait indefinitely for a blocking
+/// stdin read when GNOME keeps the pipe open until the agent exits.
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    runtime.shutdown_timeout(Duration::from_millis(250));
+    result
+}
+
 /// Use the current, user-private directory for keys and prevent duplicate agents.
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let dir = env::current_dir()?;
     let args: Vec<_> = env::args().skip(1).collect();
     let (mode, addr) = match args.as_slice() {
         [cmd] if cmd == "init" => return init(&dir),
         [cmd] if cmd == "peer" => return fingerprint(&dir.join("peer.der")),
         [mode, addr] => (mode, addr.parse()?),
-        _ => bail!("lanclip init | peer | listen IP:PORT | connect IP:PORT"),
+        _ => bail!("lanhub init | peer | listen IP:PORT | connect IP:PORT"),
     };
     let lock = fs::File::create(dir.join("agent.lock"))?;
     lock.try_lock()?;
-    let (role, peer) = Role::load(&dir, mode, addr).await?;
+    let (mode, addr, policy) = Policy::load(&dir, mode, addr)?;
+    let (role, peer) = Role::load(&dir, &mode, addr).await?;
     let (local, outgoing) = watch::channel(None);
     let (incoming, remote) = watch::channel(None);
     #[cfg(windows)]
     use windows::desktop;
     tokio::select! {
-        result = network(role, peer, outgoing, incoming) => result,
+        result = network(role, peer, outgoing, incoming, policy) => result,
         result = desktop(local, remote) => result,
     }
 }

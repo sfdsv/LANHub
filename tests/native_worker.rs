@@ -1,0 +1,219 @@
+//! Exercise the same inherited pipes as the tray in a disposable user profile.
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+struct Profile(PathBuf);
+
+impl Profile {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "lanhub-worker-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+
+    fn worker(&self) -> Worker {
+        let root = &self.0;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lanhub-worker"));
+        // No desktop session, SSH agent, or user systemd socket in Linux tests.
+        #[cfg(target_os = "linux")]
+        command.env_clear().env("XDG_RUNTIME_DIR", root);
+        let mut child = command
+            .current_dir(root)
+            .env("LANHUB_STANDALONE", "0")
+            .env("LANHUB_HOME", root)
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("APPDATA", root)
+            .env("XDG_DATA_HOME", root)
+            .env("XDG_CONFIG_HOME", root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        });
+        Worker { child, rx, seq: 0 }
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Worker {
+    child: Child,
+    rx: mpsc::Receiver<Value>,
+    seq: u64,
+}
+
+impl Worker {
+    fn receive(&self) -> Value {
+        self.rx
+            .recv_timeout(Duration::from_secs(12))
+            .expect("worker timed out")
+    }
+
+    fn request(&mut self, mut req: Value) -> Value {
+        self.seq += 1;
+        let seq = self.seq;
+        req["_session"] = json!(7);
+        req["_seq"] = json!(seq);
+        req["id"] = json!(seq);
+        writeln!(self.child.stdin.as_mut().unwrap(), "{req}").unwrap();
+        loop {
+            let msg = self.receive();
+            if msg["id"] == seq {
+                assert_eq!(msg["_session"], 7);
+                break msg;
+            }
+        }
+    }
+
+    fn stop(mut self) {
+        // Child::wait closes the inherited stdin pipe, just like tray retirement.
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn settings_permissions_and_retirement_without_an_interpreter() {
+    let profile = Profile::new();
+    let root = &profile.0;
+    let mut worker = profile.worker();
+    let save = worker.request(
+        json!({"op":"save","device":{"host":"sample","name":"测试设备","menu":true,"cert":"ignored","endpoint":"untrusted"}}),
+    );
+    assert_eq!(save["error"], Value::Null);
+    let bytes = fs::read(root.join("devices.json")).unwrap();
+    let cfg: Value = serde_json::from_slice(&bytes).unwrap();
+    let d = &cfg["devices"][0];
+    assert_eq!(d["name"], "测试设备");
+    assert_eq!(d["menu"], false);
+    assert_eq!(d["cert"], "");
+    assert_eq!(d["endpoint"], "");
+    let denied = worker.request(json!({"op":"activate","deviceId":d["id"]}));
+    assert!(denied["error"].is_string());
+    let denied =
+        worker.request(json!({"op":"send-id","deviceId":d["id"],"paths":[root.join("test.txt")]}));
+    assert!(denied["error"].is_string());
+    assert_eq!(bytes, fs::read(root.join("devices.json")).unwrap());
+    let idle = worker.receive();
+    assert_eq!(idle["event"], "idle");
+    assert_eq!(idle["_seq"], 3);
+    // Simulate a new command in transit while the tray processes the idle event.
+    let removal = worker.request(json!({"op":"remove","deviceId":d["id"]}));
+    assert!(removal.get("result").is_some());
+    assert_eq!(worker.receive()["_seq"], 4);
+    worker.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sshfs_history_survives_restart_without_mounting_or_detaching() {
+    let profile = Profile::new();
+    let root = &profile.0;
+    let target = root.join("LANHub-Mounts").join("offline-a");
+    let history = root.join("sshfs-history.json");
+    let id = "a".repeat(32);
+    let first = json!({
+        "id":id, "alias":"offline-a", "remote":"~", "target":target, "lastUsed":1_700_000_002
+    });
+    let second = json!({
+        "id":"b".repeat(32), "alias":"offline-b", "remote":"/数据 测试",
+        "target":root.join("另一目录"), "lastUsed":1_700_000_001, "imported": true
+    });
+    let saved = json!([first, second]);
+    let mut stored = saved.clone();
+    stored[1]["endpointDigest"] = json!("e".repeat(64));
+    fs::write(&history, serde_json::to_vec(&stored).unwrap()).unwrap();
+
+    // A stale ownership record must never stand in for a kernel mount. Forgetting
+    // a history ID must leave the separate ownership store untouched.
+    let ownership = root.join("sshfs-mounts");
+    fs::create_dir(&ownership).unwrap();
+    let marker = ownership.join(format!("{id}.json"));
+    let record = json!({"source":"offline-a:~","target":target}).to_string();
+    fs::write(&marker, &record).unwrap();
+
+    let status = |worker: &mut Worker| {
+        let reply = worker.request(json!({"op":"sshMountStatus"}));
+        assert_eq!(reply["error"], Value::Null);
+        assert_eq!(reply["result"]["available"], false);
+        assert!(reply["result"]["mounts"].is_array());
+        reply["result"].clone()
+    };
+    let mut worker = profile.worker();
+    let start = worker.request(json!({"op":"bootstrap"}));
+    assert_eq!(start["error"], Value::Null);
+    let initial = status(&mut worker);
+    assert_eq!(initial["history"], saved);
+    assert!(
+        initial["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["target"] != first["target"])
+    );
+    worker.stop();
+    assert!(!target.exists());
+
+    let mut worker = profile.worker();
+    let restored = status(&mut worker);
+    assert_eq!(restored["history"], saved);
+    assert_eq!(restored["mounts"], initial["mounts"]);
+    for op in ["sshMountForget", "sshRemount"] {
+        for invalid in ["../invalid".to_owned(), "c".repeat(32)] {
+            let reply = worker.request(json!({"op":op,"historyId":invalid}));
+            assert!(
+                reply["error"].as_str().is_some_and(|s| s.contains("历史")),
+                "{op} did not reject an invalid history ID"
+            );
+        }
+    }
+    assert_eq!(status(&mut worker)["history"], saved);
+    let forget = worker.request(json!({"op":"sshMountForget","historyId":id}));
+    assert_eq!(forget["error"], Value::Null);
+    let remaining = json!([second]);
+    assert_eq!(forget["result"]["history"], remaining);
+    assert_eq!(forget["result"]["mounts"], initial["mounts"]);
+    worker.stop();
+
+    let mut worker = profile.worker();
+    let final_state = status(&mut worker);
+    assert_eq!(final_state["history"], remaining);
+    assert_eq!(final_state["mounts"], initial["mounts"]);
+    let stale = worker.request(json!({"op":"sshRemount","historyId":id}));
+    assert!(stale["error"].is_string());
+    worker.stop();
+    assert_eq!(fs::read_to_string(marker).unwrap(), record);
+    assert!(!target.exists());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(history).unwrap()).unwrap(),
+        json!([stored[1]])
+    );
+}

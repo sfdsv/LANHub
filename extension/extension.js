@@ -15,7 +15,7 @@ async function readExact(input, length, cancel) {
     for (let offset = 0; offset < length;) {
         const bytes = await input.read_bytes_async(length - offset, 0, cancel);
         if (!bytes.get_size())
-            throw new Error('LANClip agent closed the pipe');
+            throw new Error('LANHub agent closed the pipe');
         result.set(bytes.get_data(), offset);
         offset += bytes.get_size();
     }
@@ -26,13 +26,13 @@ async function readExact(input, length, cancel) {
 class Bridge {
     // Launch without a shell; the endpoint file contains only an IP:port.
     constructor() {
-        const dir = GLib.build_filenamev([GLib.get_user_config_dir(), 'lanclip']);
+        const dir = GLib.build_filenamev([GLib.get_user_config_dir(), 'lanhub']);
         const [, bytes] = GLib.file_get_contents(`${dir}/endpoint`);
         const endpoint = new TextDecoder().decode(bytes).trim();
         const launcher = new Gio.SubprocessLauncher({flags:
             Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE});
         launcher.set_cwd(dir);
-        this.child = launcher.spawnv([`${dir}/lanclip`, 'connect', endpoint]);
+        this.child = launcher.spawnv([`${dir}/lanhub`, 'connect', endpoint]);
         this.cancel = new Gio.Cancellable();
         this.clipboard = St.Clipboard.get_default();
         this.selection = global.display.get_selection();
@@ -93,7 +93,7 @@ class Bridge {
             const header = await readExact(input, 5, this.cancel);
             const size = new DataView(header.buffer).getUint32(1);
             if (![1, 2].includes(header[0]) || !size || size > LIMIT)
-                throw new Error('Invalid LANClip frame');
+                throw new Error('Invalid LANHub frame');
             const data = await readExact(input, size, this.cancel);
             if (this.cancel.is_cancelled())
                 return;
@@ -122,7 +122,7 @@ class Bridge {
 }
 
 // Shell lifecycle owns the bridge, not a background system service.
-export default class LANClip extends Extension {
+export default class LANHub extends Extension {
     // Start only in the interactive user session.
     enable() {
         this.bridge = new Bridge();

@@ -1,0 +1,140 @@
+use super::*;
+use std::{fs, path::PathBuf};
+
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new() -> Result<Self> {
+        let mut nonce = [0; 8];
+        getrandom::getrandom(&mut nonce).map_err(|_| anyhow::anyhow!("random"))?;
+        let root = std::env::temp_dir().join(format!(
+            "lanhub-ssh-test-{:016x}",
+            u64::from_be_bytes(nonce)
+        ));
+        fs::create_dir(&root)?;
+        Ok(Self(root))
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn parse_config_in_encounter_order() -> Result<()> {
+    let root = Sandbox::new()?;
+    let ssh = root.0.join(".ssh");
+    let children = ssh.join("test config");
+    fs::create_dir_all(&children)?;
+    fs::write(
+        ssh.join("config"),
+        "\u{feff} Host one two !bad m* a? -v a/b user@host # comment\nInclude \"test config/[0-9]*.conf\"\nHost=last",
+    )?;
+    fs::write(children.join("2.conf"), "Host = four\nInclude config")?;
+    fs::write(children.join("1.conf"), "HOST=two three")?;
+    fs::write(children.join("ignored.conf"), "Host five")?;
+    assert_eq!(
+        config::load(&root.0)?,
+        ["one", "two", "three", "four", "last"]
+    );
+    Ok(())
+}
+
+#[test]
+fn reject_unsafe_ssh_arguments() -> Result<()> {
+    let cmd = ssh::sftp_command(&json!({"host":"device", "user":"test", "port":2222}))?;
+    let args: Vec<_> = cmd.get_args().map(|v| v.to_str().unwrap()).collect();
+    assert!(args.contains(&"StrictHostKeyChecking=yes"));
+    assert!(args.contains(&"BatchMode=yes"));
+    assert_eq!(
+        &args[args.len() - 7..],
+        ["-l", "test", "-p", "2222", "-s", "device", "sftp"]
+    );
+    for bad in [
+        json!({"host":"-v"}),
+        json!({"host":"x y"}),
+        json!({"host":"ok","user":"a;exit"}),
+        json!({"host":"ok","port":true}),
+        json!({"host":"ok","port":65536}),
+    ] {
+        assert!(ssh::sftp_command(&bad).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn canonical_remote_paths() -> Result<()> {
+    assert_eq!(folder_path("~/LANHub", "/home/user")?, "/home/user/LANHub");
+    assert_eq!(
+        folder_path(r"C:\Users\测试\LANHub", "/D:/Work")?,
+        "/C:/Users/测试/LANHub"
+    );
+    assert_eq!(
+        folder_path("D:/New folder", "/C:/Users/user")?,
+        "/D:/New folder"
+    );
+    for bad in [
+        "../x",
+        "~/a/../b",
+        "/a/../b",
+        r"C:\..\x",
+        "/unsafe\nfolder",
+        "~another",
+    ] {
+        assert!(folder_path(bad, "/C:/Users/test").is_err());
+    }
+    Ok(())
+}
+
+/// Use a real local SFTP process, without SSH login or any user profile.
+#[test]
+#[cfg(unix)]
+fn binary_io_and_safe_publication() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    if !std::path::Path::new("/usr/lib/openssh/sftp-server").is_file() {
+        return Ok(());
+    }
+    let root = Sandbox::new()?;
+    let work = root.0.to_str().unwrap();
+    let parent = format!("{work}/目录/接收");
+    let mut s = Sftp::local()?;
+    assert!(s.require_dir(&parent).is_err());
+    s.mkdirs(&parent)?;
+    s.require_dir(&parent)?;
+    let alias = format!("{work}/alias");
+    symlink(&parent, &alias)?;
+    assert!(s.require_dir(&alias).is_err());
+    assert!(s.mkdirs(&format!("{alias}/unsafe")).is_err());
+    assert_eq!(fs::metadata(&parent)?.permissions().mode() & 0o777, 0o700);
+    let path = format!("{parent}/示例 文件.txt");
+    assert!(s.lstat(&path)?.is_none());
+    let file = s.open_new(&path)?;
+    let bytes: Vec<_> = (0..MAX_IO - 111).map(|n| (n % 251) as u8).collect();
+    s.write(&file, 0, &bytes)?;
+    s.close(&file)?;
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    assert!(s.open_new(&path).is_err());
+    let file = s.open_write(&path)?;
+    s.write(&file, bytes.len() as u64, b"extra")?;
+    s.close(&file)?;
+    let file = s.open_read(&path)?;
+    assert_eq!(s.read(&file, 0, bytes.len())?, bytes);
+    assert_eq!(s.read(&file, bytes.len() as u64, CHUNK * 2)?, b"extra");
+    assert!(s.read(&file, bytes.len() as u64 + 5, 1)?.is_empty());
+    s.close(&file)?;
+    let listed = s.list(&parent)?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "示例 文件.txt");
+    assert_eq!(listed[0].attrs.size, bytes.len() as u64 + 5);
+    let output = format!("{parent}/dest");
+    fs::write(&output, b"existing")?;
+    assert!(s.rename(&path, &output).is_err());
+    assert_eq!(fs::read(&output)?, b"existing");
+    s.replace(&path, &output)?;
+    assert!(s.lstat(&path)?.is_none());
+    s.remove(&output)?;
+    s.rmdir(&parent)?;
+    Ok(())
+}

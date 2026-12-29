@@ -1,6 +1,6 @@
 {
   "uuid": "lanclip@sfdsv.github.io",
-  "name": "LANClip",
-  "description": "Share text and PNG screenshots with a paired LANClip device",
+  "name": "LANHub · LANClip",
+  "description": "Share text and PNG screenshots with a paired LANHub device",
   "shell-version": ["50"]
 }

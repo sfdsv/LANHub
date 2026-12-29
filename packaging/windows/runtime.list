@@ -1,0 +1,13 @@
+lanhub-agent.exe
+lanhub-tray.exe
+lanhub-worker.exe
+lanhub.ico
+desktop/lanhub.png
+desktop/tray-busy.ico
+desktop/tray-connected.ico
+desktop/tray-disconnected.ico
+desktop/tray-stopped.ico
+desktop/tray-waiting.ico
+ui/lanhub.exe
+ui/vcruntime140.dll
+ui/GPUI-LICENSE.txt

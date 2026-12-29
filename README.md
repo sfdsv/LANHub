@@ -1,40 +1,293 @@
-# LANClip
+# LANHub v0.4.0
 
-Windows 11 ↔ Ubuntu GNOME 50 Wayland，一对一双向同步纯文本、代码和 PNG 截图。无需拦截按键。事件仅在连接期间转发，断线后需重新复制；快速连续复制只保证最新项。单项上限 16 MiB，不同步文件、富文本或历史。仅支持信任的个人设备。
+LANHub 在 Windows 和 Ubuntu 之间同步剪贴板，也能通过 SSH 发送文件、管理主机和挂载远程目录。**只接收文件或提供 SSHFS 目录的电脑有 SSH/SFTP 服务即可，无需安装 LANHub。** SMB 挂载使用对方已有的网络共享。 双向发文件需要在两台发送端分别配置目标。剪贴板同步需要两端安装并配对。当前版本未集成远程桌面。
 
-**隐私**：开启期间，密码、令牌和截图也可能发送给对端；没有可靠的敏感内容识别。远程复制会替换本机剪贴板。粘贴命令前检查内容。Windows 用 Ctrl+C 停止前台进程，Ubuntu 用 `gnome-extensions disable lanclip@sfdsv.github.io` 暂停。不要同时启用 RDP 剪贴板重定向；先在独立测试会话验证，再在 mstsc 本地资源中取消剪贴板并重新连接。
+| 想做什么 | 从哪里开始 |
+| --- | --- |
+| 维护 SSH 别名、测试登录 | 「SSH 管理」 |
+| 把远程目录当作本机文件夹或磁盘使用 | 「网络磁盘 → 新建挂载」 |
+| 发送文件或整个文件夹 | 「我的设备」添加并授权目标，然后从应用、托盘或安装版的右键菜单发送 |
+| 更改以后发送到对方的目录 | 「我的设备」找到目标，点击「修改目录」 |
+| 打开对方发给我的文件夹 | 左侧栏底部的「本机接收目录」 |
+| 查看进度、暂停、取消或定位文件 | 「传输任务」 |
+| 同步文字和截图 | 「我的设备」发起或加入配对，再分别启用剪贴板 |
+| 暂停同步，继续收发文件 | 在托盘取消勾选「启用剪贴板同步」 |
 
-## 构建与配对
+0.4.0 的正式桌面界面使用 [Rust 和 GPUI](desktop-ui/)，由托盘按需启动。当前能力、设备权限边界和后续建议见[局域网工作台演进方案](docs/workspace.md)。
 
-在两端分别使用稳定版 Rust 执行 `cargo build --locked`，程序位于 `target/debug/`。Windows 可使用 MSVC 工具链。以下 IP 均为示例。每端使用自己的私有配置目录，不要共享整个目录。
+## 安装与首次启动
 
-Windows PowerShell（在仓库根目录）：
+选择与系统对应的发行包。需要系统右键菜单和登录自启时用安装版。便携版可在个人可写目录解压运行。两种版本都不需要用户安装开发工具链。
 
-```powershell
-$d = "$env:LOCALAPPDATA\LANClip"
-New-Item -ItemType Directory -Force $d
-Copy-Item target\debug\lanclip.exe $d
-Set-Location $d
-.\lanclip.exe init
-```
+| 平台 | 文件 | 启动方式 |
+| --- | --- | --- |
+| Windows 11 x64 安装版 | `LANHub-0.4.0-windows-x64-setup.exe` | 当前用户双击安装，从开始菜单打开 |
+| Windows 11 x64 便携版 | `LANHub-0.4.0-windows-x64-portable.zip` | 完整解压，双击根目录的 `LANHub.exe` |
+| Ubuntu 26.04 amd64 安装版 | `LANHub-0.4.0-ubuntu-amd64.deb` | 安装后从应用菜单打开，或运行 `lanhub` |
+| Ubuntu 26.04 amd64 便携版 | `LANHub-0.4.0-ubuntu-amd64-portable.tar.gz` | 解压后在包目录运行 `./LANHub` |
 
-Ubuntu（在仓库根目录）：
+先比对可信来源提供的 `SHA256SUMS`。Windows 可运行 `Get-FileHash -Algorithm SHA256 .\LANHub-0.4.0-windows-x64-setup.exe`，Ubuntu 可运行 `sha256sum LANHub-0.4.0-ubuntu-amd64.deb`。下载便携版时换成对应文件名。当前 Windows 构建未做代码签名。
+
+### Windows
+
+使用 Windows 11 x64 的交互式桌面和支持 Direct3D 11 的图形驱动。安装和快捷方式维护使用系统 Windows PowerShell。发送文件需可用的 OpenSSH 客户端，SSHFS 需另装 WinFsp 和 SSHFS-Win，SMB 使用系统自带的网络提供程序。
+
+安装版位于 `%LOCALAPPDATA%\LANHub`。安装器为当前用户注册开始菜单和「发送到」，安装本身无需管理员权限，也不会启用 Windows SSH 服务。首次安装会生成设备身份，升级时复用已有身份。详见 [Windows 安装、升级与卸载](packaging/windows/README.md)。
+
+### Ubuntu
+
+目标平台为 Ubuntu 26.04 amd64，GPUI 窗口支持 Wayland 和 X11。请准备可用的图形驱动、中文字体和桌面文件选择服务。建议通过 APT 安装依赖，便携版也需本机提供对应组件。具体要求见 [Ubuntu 运行说明](packaging/linux/README.md)。
+
+在下载目录执行以下命令，安装完成后以普通桌面用户运行。
 
 ```sh
-d="${XDG_CONFIG_HOME:-$HOME/.config}/lanclip"
-e="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/lanclip@sfdsv.github.io"
-install -d -m 700 "$d" "$e"
-install -m 755 target/debug/lanclip "$d/"
-install -m 644 extension/* "$e/"
-cd "$d"
-printf '%s\n' '192.168.1.10:47521' > endpoint
-./lanclip init
+sudo apt install ./LANHub-0.4.0-ubuntu-amd64.deb
+lanhub
 ```
 
-1. 用可信渠道互换 **仅 `device.der`**，将收到的证书存为各自目录内的 `peer.der`。绝不发送 `device.key`。`init` 只执行一次。
-2. 两端分别运行 `.\lanclip.exe peer` 和 `./lanclip peer`，当面核对输出与另一台 `init` 打印的 SHA-256 完全相同。TLS 1.3 双向验证且固定对端证书。换设备先停止程序，再替换并复核 `peer.der`。
-3. Windows 在交互式桌面运行 `.\lanclip.exe listen 192.168.1.10:47521`（绑定实际网卡地址）。防火墙仅放行对端 IP 到该 TCP 端口。不需要公网映射。
-4. Ubuntu 首次安装扩展后注销并重新登录，运行 `gnome-extensions enable lanclip@sfdsv.github.io`。查看 Windows 控制台的 `paired connection established`；Linux 日志用 `journalctl --user -f`。修改 endpoint 后禁用再启用扩展。
-5. 双向分别复制含中文和缩进的多行文本及截图，检查另一端粘贴、再次复制相同内容、断线恢复。GNOME 扩展停用时会关闭子进程；Windows 进程需自行退出。若 Windows 提示找不到 DLL，请使用原生 MSVC 构建。
+首次启动在 `~/.config/lanhub` 准备个人配置、程序和 GNOME 扩展。设置了 `XDG_CONFIG_HOME` 时采用其下的 `lanhub` 目录。安装包包含 [Rust 编写的 Nautilus 右键模块](nautilus/README.md)，文件管理器下次启动时加载。桌面托盘需要 AppIndicator 支持，剪贴板同步需要 GNOME Shell 50 和用户扩展。首次使用同步前请注销并重新登录，让 GNOME 识别扩展。文件发送和 SSHFS 无需剪贴板扩展。
 
-Linux 的 `connect` / `listen` 使用二进制标准输入输出，供扩展调用，不要直接作为交互终端运行。
+已有手工部署且首次打开提示同名文件时，请先看[迁移说明](packaging/linux/README.md)。软件包卸载后，用户身份、个人配置、程序副本与用户菜单会保留。
+
+### 便携版与个人数据
+
+- Windows 保留根目录的 `portable.flag`。Ubuntu 保留 `app/portable.flag` 和 `app` 目录的 0700 权限。便携版默认不注册登录自启、开始菜单或右键菜单。请从应用或托盘发送。
+- Ubuntu 便携版需要剪贴板时，先停止常规版同步并退出托盘，再从解压目录执行 `./install-clipboard.sh`。注销并重新登录后启用同步。专用 GNOME 扩展会记录这个绝对路径，移动前请按 [Ubuntu 便携版说明](packaging/linux/PORTABLE.md) 移除扩展。
+- 首次启动后，Windows 解压根目录或 Ubuntu 的 `app/` 内会出现设备密钥与传输记录。**请勿把运行过的目录打包给别人。** 分发给另一台电脑时使用原始发行包，让它生成独立身份。
+- 便携版仍会使用当前系统用户的 SSH 配置、登录密钥和接收目录。主动编辑 SSH 主机、安装公钥或挂载目录会影响相应账号或桌面会话。
+
+关闭窗口会释放界面资源，托盘和进行中的传输继续工作。安装版可在「设置」中控制登录自启。需要完全停止时，在托盘选择「退出 LANHub」。
+
+## SSH 主机与登录授权
+
+### 管理本机 SSH 配置
+
+「SSH 管理」读取当前用户的 `~/.ssh/config`，Windows 对应 `%USERPROFILE%\.ssh\config`。可按别名或托管地址搜索，修改外部配置后点击刷新。
+
+- **已有 SSH 配置**以只读别名显示，支持「测试免密」和「导入设备」。此类条目仍由原配置文件维护。通过设备编辑器中的「解析 SSH」核对实际主机、用户名和端口。
+- **LANHub 托管**的条目通过「添加主机」创建，需要填写别名、地址、远端用户名和端口。保存后其他 OpenSSH 客户端也能使用该别名。托管项旁有「编辑」和「删除」按钮。别名本身不可修改。如果「我的设备」仍引用这个别名，需先更换设备关联的 SSH 目标。仅关闭发送权限仍会保留关联。已绑定专用密钥的别名如需改指向，请使用新别名。
+- **导入设备**只预填 SSH 别名。需在设备编辑器中明确勾选「允许发送文件」和所需的右键权限。导入不会安装公钥、发起配对或启用剪贴板。
+
+### 免密登录
+
+1. 在「SSH 管理」选择目标，点击「测试免密」。测试会尝试非交互登录并验证 SFTP。测试成功后即可使用现有授权，无需新增密钥。首次连接需要核对指纹时，可从「导入设备 → 核对指纹」打开系统 SSH 终端。
+2. 需要安装公钥时，对**单个托管主机**点击「配置免密」，核对目标地址、端口和账号，选择远端 Linux 或 Windows 后点击「确认配置」。如果现有免密登录可用，程序会跳过安装。
+3. 如弹出系统 SSH 窗口，请与对方核对 SHA-256 主机指纹，在终端按提示输入密码。已知指纹发生变化时应先停止操作并核实。配置完成后程序再次验证免密登录和 SFTP。仅开放 SFTP 且禁止执行远程命令的账号，需由对方管理员预先部署公钥。
+4. 新建的专用私钥不设口令，保存在本机 `~/.ssh/lanhub/<别名>/id_ed25519`，请限制该目录的访问权限。远端只写入公钥，保留原有密码登录设置。**该授权可使用目标账号已有的 SSH 权限**，接收目录设置不会限制该账号的访问范围。删除本机别名不会撤销远端已授权的公钥。
+
+Windows 目标优先选普通账号。若目标属于管理员组，写入共享管理员公钥文件需单独勾选确认。共享文件中的密钥可能用于登录其他管理员账号，默认不允许写入。
+
+### 在 Windows 本机启用 OpenSSH 服务
+
+Windows 的「SSH 管理」页显示本机 OpenSSH 服务状态、端口和自动启动状态，能读取主机公钥时也会显示指纹。需要让其他设备连接本机时，可选择「安装并启用」或「启用服务」。确认后由 Windows 发起 UAC 提权请求。此操作会启用 SSH 登录和 SFTP，服务设置为自动启动。新装服务默认使用 TCP 22，新增防火墙规则仅放行专用或域网络的本地子网。若已有配置、端口占用或防火墙策略冲突，请先核对系统设置。
+
+Ubuntu 此处显示本机 OpenSSH 客户端状态。若对方 Windows 尚未启用服务，请在对方电脑上处理。
+
+## 网络磁盘
+
+从侧栏打开「网络磁盘」，可查看已挂载的 SSHFS 和 SMB 目录，也可在「挂载历史」中重用参数。两种连接都需要手动发起。外部挂载仅展示。LANHub 不会自动开启网络共享。
+
+### SMB 共享
+
+1. 点击「新建挂载 → SMB」。例如共享路径为 `\\nas\项目资料`，服务器填 `nas`，共享名填 `项目资料`。支持 DNS 名称或 IPv4 和单个共享名，不需要 SSH 别名。
+2. Windows 选择空闲盘符，Ubuntu 通过 GNOME 文件管理器访问 GVfs 共享。需要登录时使用系统认证窗口。LANHub 不在配置或历史中保存 SMB 密码。
+3. 用完先关闭文件，再点「卸载」。Windows 使用临时映射。外部程序在同一 Windows 登录会话内断开后立即将同一共享映射到同一盘符时，系统可能无法区分新旧映射，卸载前请核对。
+
+### SSHFS 远程目录挂载
+
+**挂载后编辑、移动和删除文件会直接影响远端原件。** 如需在本地保留独立副本，请使用文件发送功能。挂载使用 SSH 账号权限，独立于设备的文件发送、右键和剪贴板开关。
+
+| 本机平台 | 需要的组件 | 本机挂载位置 |
+| --- | --- | --- |
+| Ubuntu | SSHFS、FUSE 3、systemd 用户会话 | 默认 `~/LANHub-Mounts/<别名>`。可改为本人可读写的空目录，填写绝对路径 |
+| Windows | WinFsp 和 SSHFS-Win | 从当前可用的空闲盘符选择，例如 `X:` |
+
+1. 在「SSH 管理」中确认目标别名和免密登录。进入「网络磁盘」页后可见本机 SSHFS 可用状态和已挂载列表。点击「刷新」可读取最新状态。
+2. 点击「新建挂载」，选择 SSHFS 并指定 SSH 别名。远程目录填 `~` 访问远端主目录，或使用 `/data`、`/D:/Data` 一类绝对路径。请使用正斜杠，不使用 `~/子目录`、相对路径或 `..`。
+3. 核对本机目录或盘符后点击「挂载」。程序先验证 SFTP 免密登录，成功后再尝试挂载。Windows 上若预检通过但挂载失败，还需核对 SSHFS-Win 自带 SSH 客户端能否使用相同的主机指纹、配置与密钥。
+4. 通过「打开目录」访问挂载内容。完成后先保存并关闭文件，等待复制结束，再点击「卸载」并确认。Windows 的 WinFsp 无法确认文件是否仍在使用，卸载可能中断读写。LANHub 只操作能核实归属的挂载，外部挂载仅展示。
+5. 卸载或重启后，到「网络磁盘 → 挂载历史」点击「重新挂载」。登录、启动托盘或打开此页均不会自动挂载。已挂载时的网络断线重连仅作用于本次挂载。若本地位置被占用或 SSH 别名、账号、主机或端口有变，请选择「修改后挂载」核对目标。
+
+SSHFS 和 SMB 在每台电脑自己的 `sshfs-history.json` 中保留最近 50 组挂载。相同 SSH 别名、远程目录和本地位置在成功挂载后置顶，失败不计入。历史不含密码或私钥，删除记录不会卸载或删除文件。手动导入的「终端记录」显示原命令的时间，首次成功挂载后更新为「最近挂载」。LANHub 不会在后台扫描终端历史。
+
+Ubuntu 复用已有挂载点时会检查空目录、所有者和权限，不会改动原目录权限。主目录下的 `0775` 空目录还需要在本机用 `getent`、`getfacl` 确认是个人用户组且路径没有额外写入授权。无法核实时可改用默认目录。
+
+## 发送与接收文件
+
+1. 在「我的设备」添加目标。从本机 `~/.ssh/config` 导入别名，或输入主机名、用户名和端口。「解析 SSH」显示 OpenSSH 实际解析的地址。导入只读取配置，不会自动授予文件或剪贴板权限。
+2. 首次连接选择「核对指纹」，在打开的 SSH 终端中通过可信渠道核对主机 SHA-256 指纹。上传需要已信任的主机密钥和可非交互使用的登录密钥或 SSH Agent。若指纹变化，先向设备管理员确认。
+3. 指定「对方接收目录」，也可点击「浏览」。默认 `~/LANHub` 中的 `~` 按远端 **SFTP 初始目录** 展开，可能与系统用户主目录不同。Windows 可指定 `D:/LANHub` 等绝对路径。测试和发送都会创建缺失的目标目录。「测试连接和写入」还会新建、检查并删除临时文件。
+4. 勾选「允许发送文件」并保存。要出现在系统菜单中，还需勾选「右键发送」。这两项仅控制本机 LANHub，接收端实际权限由 SSH 账号和文件系统决定。为接收用途分配所需目录的最小读写权限，允许回读、创建目录、重命名和删除临时文件。
+
+| 发送入口 | 操作 |
+| --- | --- |
+| Windows 安装版 · 资源管理器 | 选中文件或文件夹 → 右键 → 显示更多选项 → 发送到 → LANHub - 目标名称 |
+| Ubuntu 安装版 · 文件管理器 | 选中本地文件或文件夹 → 右键 → LANHub 发送到 → 目标名称。未装一级菜单时可用「脚本 → LANHub 发送到」 |
+| 应用和托盘 | 应用中点击设备卡片的「发送文件」或旁边的文件夹图标，也可在托盘选择发送文件或文件夹 |
+
+可右键发送整个文件夹，包含嵌套目录、空目录和中文文件名。支持多选，遇到符号链接或 Windows 重解析点会停止。即使托盘已退出，右键发送也能单独打开任务窗口，不会启用剪贴板。
+
+### 修改目录和打开本机接收目录
+
+发送端在「我的设备」找到目标，点击「修改目录」，直接填写路径或通过「浏览 → 选择此目录」指定位置。可先点「测试连接和写入」，再保存。新设置同时用于右键和应用内的后续发送。已有文件保留在原位置，旧任务仍记录当时的实际路径。
+
+若同一设备条目已经配对、允许发送文件，且对方的收件记录目录 `receipt_dir` 已存在并可写，LANHub 会通过 SFTP 同步目录设置。同步时会创建缺失的目标目录。发送端可在设备卡片上查看「同步中」「待同步」或「目录已同步」。对方暂时离线时，程序会重试目录同步。此过程无需开启剪贴板，也不会重发文件。仅提供 SSH 的设备直接使用发送端保存的路径。
+
+接收端在左侧栏底部只有一个「本机接收目录」入口，图标和文字都可点击。只有一个有效目录时直接打开，多个发送端指定了不同目录时可按设备名称和路径选择。没有有效目录时使用用户主目录下的 `LANHub`。托盘的「打开接收目录」和命令行的 `inbox` 也按这些规则选择。
+
+目录设置保存在接收端的 `LANHub/.receipts/inbox-<发送端证书指纹>.json`。发送端签署双方的证书指纹、版本和绝对路径。接收端按本机身份和已配对证书验签，只列出通过本地路径检查的现有目录。打开目录时无需连接对方。目录签名只验证这份目录设置，文件传输记录另行处理。
+
+Windows 上如果通过 SSH 能看到正确目录，而桌面只显示默认目录，请检查当前桌面账号对 `%USERPROFILE%\LANHub\.receipts` 及其记录文件的读取权限。以管理员身份创建的目录可能仅允许管理员令牌读取。桌面版无需以管理员身份运行。
+
+### 暂停与续传
+
+- 选中单个文件或文件夹时，在「传输任务」点「暂停」，再点「继续传输」。多选任务可取消，已完成的项目会保留，续传时只选择未完成的项目。
+- 断网或程序重启后，从原电脑再次右键发送原路径到同一目标和目录。文件夹续传会比对目录结构、文件大小和修改时间，核验已完成的文件，跳过一致的内容。未完成的文件先核对已有部分，再补传剩余字节。校验需要从接收端回读数据。
+- 为兼容旧版续传，单文件临时名称沿用 `.lanclip-*.part`，目录使用 `.lanhub-*.part`。校验通过后才改为正式名称。已有同名目标会保留，新副本使用 ` (1)`、` (2)` 等后缀。中断后修改源目录可能开启新传输，旧临时目录会保留。只在确认不再续传且没有任务使用时清理对应的临时文件或目录。
+
+### 桌面图标
+
+应用菜单、窗口、托盘和 Windows「发送到」入口使用同一款网络节点图标。托盘右下角的圆点表示当前状态。
+
+| 颜色 | 状态 | 资源文件名 |
+| --- | --- | --- |
+| 绿色 | 已连接 | `tray-connected` |
+| 黄色 | 等待连接 | `tray-waiting` |
+| 灰色 | 已停止 | `tray-stopped` |
+| 红色 | 连接中断 | `tray-disconnected` |
+| 蓝色 | 正在传输 | `tray-busy` |
+
+状态图标位于 `desktop/`。Linux 使用 64 像素的 PNG，Windows 使用包含 16、20、24、32、40、48、64 像素的 ICO。Windows 窗口和发行包使用 `desktop-ui/lanhub.ico`，GPUI 界面内的控件图标定义在 `desktop-ui/src/icons.rs`。更新资源后重新构建桌面应用及发行包，并按平台更新安装。
+
+### 传输记录与打开文件
+
+- 本机成功发送的批次保存在用户程序目录的 `sent.json`，最多保留 100 批。「查看远程目录」通过 SFTP 浏览，需保留文件发送权限和原设备的 SSH 目标配置。
+- 已有 SSH 设备可从该行的「⋮」菜单发起或加入配对，沿用原有文件发送权限。配对时会为该设备设置 `receipt_dir`，默认指向 `~/LANHub/.receipts`。接收端会在用户主目录下准备这个目录。整批送达后，发送端在已存在的记录目录写入一份不超过 64 KiB 的 JSON，包含发送主机名和最终路径。接收端展示最近 100 批，升级前没有记录的文件不会自动补录。仅提供 SSH 的主机无需配置收件记录。
+- 自定义文件目录不会移动收件记录目录。如果 SFTP 初始目录与本机用户主目录不同，需分别核对文件目录和 `receipt_dir`。记录写入失败时，已成功送达的文件仍然有效，避免重复发送。
+- 收件记录是对端提供的元数据。先核对来源和路径，再手动选择「打开」或「定位」。客户端会重新校验本地路径，拒绝链接或重解析点。目录及允许的非可执行文本、日志、常见图片可直接打开，其他类型只在文件管理器中定位，不自动运行。
+
+## 配对与剪贴板同步
+
+仅在可信设备之间配对。两台电脑都应完成初始化，并在交互式桌面运行托盘。
+
+1. 在发起端打开「我的设备 → 发起配对」，确认本机局域网 IPv4 地址，点击「等待连接」。也可通过已有设备的菜单发起配对来关联该条目。
+2. 另一端选择「我的设备 → 输入配对码」。从附近设备选中发起端，或手动填写发起端 IPv4，输入其显示的六位一次性配对码，点击「连接」。一次尝试限 **120 秒**，失败或过期后重新发起。
+3. 两端分别核对对方设备名称和屏幕上的**共同校验码**。两端显示的校验码应完全相同，证书指纹各自对应对方证书。一致时在两端分别点击「一致，确认配对」。任一信息不符都应取消。双方确认后才保存配对关系。
+4. 两端分别确认启用，或在设备菜单选择「切换剪贴板到此设备」。配对、启用同步和允许 SSH 文件发送分别控制。可选择双向、仅发送或仅接收，分别设置文本、图片和自动重连。同一时间只同步一个已配对设备。「解除配对」移除本机的剪贴板信任，保留文件权限。
+
+### 网络与隐私
+
+| 协议与端口 | 用途 | 放行范围 |
+| --- | --- | --- |
+| UDP 47523 | 等待配对时从所选网卡广播主机名，不含配对码。另一端仅在配对窗口中查找 | 同一 IPv4 子网。跨网段或广播不可用时手动输入 IP |
+| TCP 47522 | 一次性配对，使用 SPAKE2 和双端确认 | 配对期间，允许另一端连接发起端 |
+| TCP 47521 | LANHub 剪贴板沿用 LANClip 协议，通过 TLS 1.3 双向认证并固定对端证书 | 仅允许指定对端连接监听端 |
+| SSH 配置的 TCP 端口 | SFTP 文件传输、SSH 登录和 SSHFS 挂载 | 允许授权客户端访问目标 SSH 服务 |
+
+无需公网端口映射。自动发现只提供地址提示，不建立信任。剪贴板只在连接期间转发新复制的纯文本或 PNG，单项最多 16 MiB。断线期间的内容不会补发，重连后需重新复制。连续快速复制只保证最新项，不同步富文本、剪贴板历史或文件。
+
+**密码、令牌、截图也可能被同步。** 复制敏感内容前先暂停，粘贴命令前检查内容。若同时使用 RDP，建议关闭 RDP 客户端的剪贴板重定向，避免重复同步。
+
+## 命令行
+
+在用户程序目录运行 `./lanhub-tray`（Windows 为 `.\lanhub-tray.exe`）启动托盘。加 `settings` 打开「我的设备」，加 `tasks` 打开「传输任务」。已启动时会唤起现有托盘。Ubuntu 安装版的用户程序目录通常是 `~/.config/lanhub`，便携版为解压目录中的 `app/`。Windows 安装版为 `%LOCALAPPDATA%\LANHub`，便携版为解压根目录。系统右键菜单使用 `lanhub-tray send-id DEVICE_ID PATH...`，发送前复查文件发送和右键权限。
+
+其余命令通过 `./lanhub-worker`（Windows 为 `.\lanhub-worker.exe`）运行。`TARGET` 可用设备名称、SSH 别名或设备 ID。名称不唯一时用 `hosts` 第一列的 ID。
+
+| 参数 | 用途 |
+| --- | --- |
+| `hosts` | 列出已允许发送的设备 ID、名称、SSH 主机和接收目录 |
+| `probe TARGET` | 测试已授权目标的 SFTP 连接及目录写入，会创建缺失的目录，并写入、回读、删除临时文件 |
+| `send TARGET PATH...` | 直接发送一个或多个本地文件或目录，完成后输出 JSON，包含实际远端路径和提示。无需启动托盘 |
+| `inboxes` | 以 JSON 列出本机接收目录 |
+| `status` | 以 JSON 输出托盘、剪贴板及任务状态 |
+| `integrate`、`menus` | 安装版可用，前者注册应用入口并刷新右键菜单，后者只刷新右键菜单 |
+| `settings`、`tasks`、`inbox` | 请已运行的托盘打开设备管理、传输任务或本机接收目录 |
+| `start`、`stop`、`reconnect` | 通过运行中的托盘控制剪贴板。启动同步前需已选择配对设备 |
+| `quit` | 退出正在运行的托盘。若仍有传输中的任务，先完成或取消任务 |
+
+例如，若已授权的目标别名是 `studio`，可在 Ubuntu 上直接发送一份文件和整个文件夹。
+
+```sh
+./lanhub-worker hosts
+./lanhub-worker probe studio
+./lanhub-worker send studio "$HOME/Documents/报告.pdf" "$HOME/Documents/项目资料"
+```
+
+在用户程序目录运行剪贴板程序（Ubuntu 的 `./lanhub`、Windows 的 `lanhub-agent.exe`）时，`init` 仅用于首次生成本机身份，`peer` 用于查看当前对端证书的 SHA-256 指纹。Linux 端的 `connect` 和 `listen` 使用二进制标准输入输出，由 GNOME 扩展管理，不适合在终端直接运行。
+
+## 从 LANClip 或旧版 LANHub 升级
+
+1. 保存工作，完成传输，卸载 LANHub 管理的挂载，停止剪贴板同步并退出旧托盘。若旧代理仍由 Windows 计划任务或 GNOME 扩展管理，请先停止相应任务或运行 `gnome-extensions disable lanclip@sfdsv.github.io`，避免两套代理同时运行。
+2. 在本机私有目录中备份已有的 `device.key`、`device.der`、`peer.der`、`endpoint`、`profile`、`devices.json` 和 `sent.json`。若原来使用 LANClip 目录，请将同一台电脑的身份和配置完整保留在 LANHub 用户目录中，保持文件权限。**不要覆盖另一份有效身份，不要重复执行 `init`，不要将私钥复制到其他设备。**
+3. Windows 手工部署在 `%LOCALAPPDATA%\LANHub` 的用户可原地运行安装器。Ubuntu 已安装 `.deb` 的用户可用新版软件包更新。Ubuntu 从手工部署迁移到 `.deb` 时，按[安装版迁移说明](packaging/linux/README.md)备份后，以原桌面用户运行 `lanhub --migrate-manual`，再运行 `lanhub`。迁移脚本备份程序文件，个人数据还需单独备份。
+4. 如果只有旧版核对过的 `peer.der`，没有 `devices.json`，请在「我的设备」重新配对，另行配置 SSH 目标和文件授权。升级后复查登录自启和同步偏好，验证中文多行文本、截图、暂停和重连，再向授权目标发送一份无敏感内容的测试文件。
+
+系统软件卸载不会撤销远端公钥授权。需要停用某个账号时，请同时核对对方的 SSH 授权和服务设置。
+
+## 桌面组件
+
+- **Rust 托盘** `lanhub-tray` 负责用户会话入口、剪贴板控制、设备摘要和任务状态。打开窗口时，托盘启动或唤起 GPUI 进程。关闭窗口后托盘可继续运行。
+- **Rust + GPUI 窗口**由 [desktop-ui](desktop-ui/Cargo.toml) 构建，提供「我的设备」「传输任务」「SSH 管理」「网络磁盘」和「设置」。窗口通过本机回环连接和单次启动凭据访问托盘。请从桌面入口或托盘打开，直接运行界面文件缺少会话凭据。
+- **Rust 工作进程** `lanhub-worker` 通过子进程管道接受托盘请求，处理授权、配对、传输、SSH 配置和网络磁盘。没有操作、传输、暂停任务或配对会话时，工作进程会在空闲后退出。
+- **Rust 剪贴板进程**在启用同步时运行。Windows 托盘在登录用户的桌面会话中管理 `lanhub-agent.exe`。Ubuntu GNOME 50 Wayland 通过 Shell 扩展管理 `lanhub` 子进程。其他 Linux 桌面的剪贴板支持尚未验证。
+- **OpenSSH** 负责解析配置、核对主机身份和登录，Rust 在已认证的 SSH 连接上使用 SFTP v3。Windows 文件传输优先使用标准路径下 Git for Windows 自带的 OpenSSH，其次使用系统 OpenSSH。
+
+GPUI 0.3.0 的许可与版权声明见 [GPUI-LICENSE.txt](desktop-ui/GPUI-LICENSE.txt)。发行包内的 `ui/` 是托盘约定的窗口程序位置，源码和资源来自 `desktop-ui/`。
+
+## 从源码构建与打包
+
+以下命令从仓库根目录执行，使用 rustup、Rust 1.100.0 和各工程的 Cargo 锁文件。请使用未初始化的 Release 产物，避免复制个人配置、密钥和传输记录。命令假定 Cargo 使用每个工程自己的 `target/` 目录，若另设 `CARGO_TARGET_DIR`，请相应调整产物位置。
+
+### Ubuntu 26.04 amd64
+
+准备编译器、`pkg-config`、X11/XCB、Wayland、xkbcommon、xkbcommon-x11、Fontconfig、FreeType 的开发文件，以及 GLib、GObject、GIO、`libdbusmenu-glib.so.4` 和 Nautilus 4 扩展库。打包使用 `readelf`、`dpkg-deb`、`tar` 和 `gzip`。
+
+```sh
+set -e
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/builder"
+cargo +1.100.0 build --release --locked --bins
+cargo +1.100.0 build --manifest-path nautilus/Cargo.toml --release --locked
+cargo +1.100.0 build --manifest-path desktop-ui/Cargo.toml --release --locked
+packaging/linux/build.sh dist
+```
+
+[打包脚本](packaging/linux/build.sh)将 `desktop-ui/target/release/lanhub-ui` 放到两种 Ubuntu 发行包的 `app/ui/lanhub`，保留托盘启动路径。系统安装包另含 Nautilus 模块，便携包提供可选的剪贴板扩展安装脚本。
+
+### Windows 11 x64
+
+按照 [Windows 打包说明](packaging/windows/README.md) 编译后端和界面。使用 [build-ui.ps1](packaging/windows/build-ui.ps1) 定位 Windows SDK、编译图标和 Direct3D 着色器。依照 [运行文件清单](packaging/windows/runtime.list) 准备 Linux 打包机上的暂存目录。
+
+另按说明准备清单所列的 x64 VC 运行库、支持 `amd64-unicode` 的 NSIS、ZIP 工具和 7-Zip。将发行文件输出到 `dist/`。
+
+```sh
+packaging/windows/build.sh .planning/win-runtime .planning/pack-win/redist dist
+```
+
+四份发行包都生成后，可在 `dist/` 中运行 `sha256sum LANHub-0.4.0-* > SHA256SUMS` 生成校验清单。请确保该目录只有对应版本的四个正式发行文件。
+
+## 验证
+
+在 Ubuntu 的仓库根目录运行以下检查。本地 SFTP 测试需要 `/usr/lib/openssh/sftp-server`，测试直接启动本机子系统，无需登录其他电脑。
+
+```sh
+cargo +1.100.0 fmt --check
+cargo +1.100.0 test --locked
+G_DEBUG=fatal-warnings cargo +1.100.0 test --manifest-path nautilus/Cargo.toml --locked
+cargo +1.100.0 fmt --manifest-path desktop-ui/Cargo.toml --check
+cargo +1.100.0 test --manifest-path desktop-ui/Cargo.toml --locked --release
+```
+
+- [剪贴板集成测试](tests/native_transport.rs)在 Unix 使用临时设备身份和回环地址，覆盖拒绝未配对设备、双向中文与 PNG、重复复制、无回显、重连、防止补发离线内容、格式权限和帧长度上限。测试只使用管道，避开桌面剪贴板。
+- [工作进程集成测试](tests/native_worker.rs)通过临时目录和真实子进程管道检查设备授权、越权请求拒绝、空闲通知和退出。两项集成测试均已包含在主工程的 `cargo test --locked` 中。
+- [桌面界面测试](desktop-ui/src/)覆盖消息分帧、配对输入及确认、设备权限、SSH 授权参数及挂载冲突等逻辑。窗口启动、原生文件选择、中文输入法和系统授权还需要在对应桌面会话中验证。
+
+生成发行包后再运行以下命令。Ubuntu 测试使用临时配置和解包目录。Windows 检查解包文件、SHA-256、可执行文件架构和权限声明，检查期间不会执行安装器。
+
+```sh
+packaging/linux/test.sh dist
+packaging/windows/verify.sh dist
+(cd dist && sha256sum --check SHA256SUMS)
+```
+
+准备好 Xvfb、D-Bus、`xdotool` 和图形驱动后，可运行 `packaging/linux/test.sh dist --desktop` 检查隔离桌面中的窗口启动、再次唤起和退出。远端写入新公钥、通过 UAC 安装 OpenSSH、真实共享认证和跨机器互传需在授权测试环境中分别验证。上述检查不代表实际部署结果或性能数据。
