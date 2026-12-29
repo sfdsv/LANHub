@@ -5,6 +5,12 @@ cd "$(dirname "$0")/../.."
 app="$PWD/target/macos/LANHub.app"
 bin="$app/Contents/MacOS"
 codesign --verify --strict --deep "$app"
+# GPUI silently uses NoopTextSystem without font-kit, even in a working window.
+features=$(cargo tree --locked --manifest-path desktop-ui/Cargo.toml -p gpui_platform_macos --depth 0 -f '{f}')
+case ",$features," in
+  *,font-kit,*) ;;
+  *) echo "Missing GPUI font-kit. macOS windows would have no text." >&2; exit 1 ;;
+esac
 tmp=$(mktemp -d)
 export LANHUB_HOME="$tmp/profile"
 export HOME="$tmp/home"

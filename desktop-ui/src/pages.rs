@@ -192,7 +192,7 @@ impl Hub {
                             format!("剪贴板同步  ·  {state}"),
                             active
                                 .map(|d| s(&d["name"]))
-                                .unwrap_or_else(|| "未选择配对设备".into()),
+                                .unwrap_or_else(|| "未选择剪贴板同步设备".into()),
                         ))
                         .when(active.is_some(), |v| {
                             v.child(
