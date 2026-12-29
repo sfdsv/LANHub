@@ -16,6 +16,8 @@ mod disks;
 mod editor;
 mod icons;
 mod input;
+#[cfg(target_os = "macos")]
+mod input_permissions;
 #[cfg(any(windows, target_os = "macos"))]
 mod input_share;
 mod pairing;
@@ -86,6 +88,8 @@ struct Hub {
     browser: files::Browser,
     editor: editor::EditorState,
     pairing: pairing::PairState,
+    #[cfg(target_os = "macos")]
+    permissions: input_permissions::Guide,
     selected: Value,
     folder: bool,
 }
@@ -128,10 +132,14 @@ impl Hub {
             browser: Default::default(),
             editor: Default::default(),
             pairing: Default::default(),
+            #[cfg(target_os = "macos")]
+            permissions: Default::default(),
             selected: Value::Null,
             folder: false,
         };
         state.open(&std::env::var("LANHUB_PAGE").unwrap_or_default(), cx);
+        #[cfg(target_os = "macos")]
+        state.update_permission_guide(cx);
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(msg) = events.recv().await {
                 if this
@@ -240,6 +248,8 @@ impl Hub {
                 }
                 _ => (),
             }
+            #[cfg(target_os = "macos")]
+            hub.update_permission_guide(cx);
         });
     }
     fn run(&mut self, op: &'static str, args: Value, cx: &mut Context<Self>) {
@@ -366,6 +376,8 @@ impl Hub {
                 .split_once('-')
                 .unwrap_or((self.modal, "设备配对"));
             let panel = match kind {
+                #[cfg(target_os = "macos")]
+                "permissions" => self.permission_dialog(cx),
                 "connections" => self.connection_details(),
                 "editor" => self.editor_dialog(cx),
                 "pairing" => self.pairing_dialog(cx),

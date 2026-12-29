@@ -219,15 +219,11 @@ impl Hub {
             if let Some(d) = start {
                 let id = d["id"].clone();
                 #[cfg(target_os = "macos")]
-                if share["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("输入监控") || m.contains("辅助功能"))
-                {
-                    controls = controls.child(button("input-accessibility", "辅助功能", cx, |_, _, cx| {
-                        cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
-                    })).child(button("input-monitoring", "输入监控", cx, |_, _, cx| {
-                        cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent");
-                    }));
+                if input_permissions::blocked(&self.data).is_some() {
+                    controls =
+                        controls.child(primary("input-guide", "授权向导", cx, |h, _, cx| {
+                            h.open_permission_guide(cx)
+                        }));
                 }
                 controls = controls.child(button("input-retry", "重试", cx, move |h, _, cx| {
                     h.run("inputStart", json!({"deviceId":id,"retry":true}), cx)

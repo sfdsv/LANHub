@@ -5,11 +5,11 @@ use super::{error::MacosCaptureCreationError, Capture, CaptureError, CaptureEven
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{
-    base::{kCFAllocatorDefault, CFRelease, TCFType},
+    base::TCFType,
     date::CFTimeInterval,
     number::{kCFBooleanTrue, CFBooleanRef},
     runloop::{kCFRunLoopCommonModes, CFRunLoop, CFRunLoopSource},
-    string::{kCFStringEncodingUTF8, CFStringCreateWithCString, CFStringRef},
+    string::{CFString, CFStringRef},
 };
 use core_graphics::{
     base::{kCGErrorSuccess, CGError},
@@ -29,7 +29,6 @@ use libc::c_void;
 use once_cell::unsync::Lazy;
 use std::{
     collections::HashSet,
-    ffi::{c_char, CString},
     pin::Pin,
     sync::{Arc, OnceLock},
     task::{Context, Poll},
@@ -56,6 +55,8 @@ struct InputCaptureState {
     active_clients: Lazy<HashSet<Position>>,
     /// the currently entered capture position, if any
     current_pos: Option<Position>,
+    /// Only a successful hide increments the display's cursor hide count.
+    hidden_cursor: Option<CGDisplay>,
     /// position where the cursor was captured
     enter_position: Option<CGPoint>,
     /// bounds of the input capture area
@@ -69,6 +70,7 @@ impl InputCaptureState {
             disabled: false,
             active_clients: Lazy::new(HashSet::new),
             current_pos: None,
+            hidden_cursor: None,
             enter_position: None,
             bounds: Bounds::default(),
         };
@@ -143,18 +145,15 @@ impl InputCaptureState {
         CGDisplay::warp_mouse_cursor_position(pos).map_err(CaptureError::WarpCursor)
     }
 
-    fn hide_cursor(&self) -> Result<(), CaptureError> {
-        CGDisplay::hide_cursor(&CGDisplay::main()).map_err(CaptureError::CoreGraphics)
-    }
-
-    fn show_cursor(&self) -> Result<(), CaptureError> {
-        CGDisplay::show_cursor(&CGDisplay::main()).map_err(CaptureError::CoreGraphics)
-    }
-
     fn release(&mut self) -> Result<(), CaptureError> {
         self.enter_position = None;
-        if self.current_pos.take().is_some() {
-            self.show_cursor()?;
+        self.current_pos = None;
+        if let Some(display) = self.hidden_cursor {
+            match display.show_cursor() {
+                Ok(()) => self.hidden_cursor = None,
+                // Retry on the next release without incrementing the count again.
+                Err(error) => log::warn!("could not show cursor: {error}"),
+            }
         }
         if self.disabled {
             return Err(CaptureError::EventTapDisabled);
@@ -167,7 +166,13 @@ impl InputCaptureState {
             return Err(CaptureError::EventTapDisabled);
         }
         if self.current_pos.is_none() {
-            self.hide_cursor()?;
+            if self.hidden_cursor.is_none() {
+                let display = CGDisplay::main();
+                match display.hide_cursor() {
+                    Ok(()) => self.hidden_cursor = Some(display),
+                    Err(error) => log::warn!("could not hide cursor: {error}"),
+                }
+            }
             self.current_pos = Some(pos);
         }
         Ok(())
@@ -811,26 +816,19 @@ unsafe fn configure_cf_settings() -> Result<(), MacosCaptureCreationError> {
     let event_source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
         .map_err(|_| MacosCaptureCreationError::EventSourceCreation)?;
     CGEventSourceSetLocalEventsSuppressionInterval(event_source, 0.05);
-    // FIXME Memory Leak
 
-    // This is a private settings that allows the cursor to be hidden while in the background.
-    // It is used by Barrier and other apps.
-    let key = CString::new("SetsCursorInBackground").unwrap();
-    let cf_key = CFStringCreateWithCString(
-        kCFAllocatorDefault,
-        key.as_ptr() as *const c_char,
-        kCFStringEncodingUTF8,
-    );
+    // macOS may refuse this private cursor hint even with full input grants.
+    // A visible local pointer is preferable to losing keyboard and mouse sharing.
+    let key = CFString::new("SetsCursorInBackground");
     if CGSSetConnectionProperty(
         _CGSDefaultConnection(),
         _CGSDefaultConnection(),
-        cf_key,
+        key.as_concrete_TypeRef(),
         kCFBooleanTrue,
     ) != kCGErrorSuccess
     {
-        return Err(MacosCaptureCreationError::CGCursorProperty);
+        log::warn!("background cursor hiding is unavailable");
     }
-    CFRelease(cf_key as *const c_void);
     Ok(())
 }
 

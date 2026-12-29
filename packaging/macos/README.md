@@ -27,7 +27,7 @@ open target/macos/LANHub.app
 ## 键鼠共享
 
 1. 把 `LANHub.app` 放到固定位置并启动。在两台电脑上分别打开「我的设备」，完成配对并开启「键鼠共享」。不需要开启剪贴板同步或远程登录。
-2. 若提示权限不足，点击卡片上的「辅助功能」和「输入监控」，或打开「系统设置 → 隐私与安全性」，在这两项中分别允许当前安装的 LANHub。系统要求验证身份时，请在 Mac 本机确认。按系统提示重新打开应用，或回到卡片点「重试」。
+2. 缺少权限时，「我的设备」会弹出「设置 Mac 键鼠权限」。也可点击「授权向导」再次打开。在「控制这台 Mac」和「输入监控」中分别点「请求授权」。系统不再弹窗时，点「打开设置」。macOS 27.3 及更新版本请先阅读[全局控制的权限范围](../../docs/input-sharing.md#macos-273-及更新版本的权限选择)。本人确认后，按系统提示重启应用或点击「重新检测并连接」。
 3. 两端均就绪后，从屏幕右侧移出鼠标即可控制对方。在 Mac 键盘上按 `Control + Option + Esc` 收回本机控制。启用 LG 联动后改用 `Control + Option + 1` 选 Mac，`Control + Option + 2` 选 Windows。菜单栏的「关闭键鼠共享」会撤销本机授权。
 
 从项目根目录运行 `target/macos/LANHub.app/Contents/MacOS/lanhub-worker input-status` 查看键鼠状态。应用包内的独立组件位于 `Contents/MacOS/lanhub-kvm`，Lan Mouse 依赖的许可证位于 `Contents/Resources/LAN-MOUSE-LICENSE.txt`。详见[键鼠共享指南](../../docs/input-sharing.md)。

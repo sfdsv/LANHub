@@ -372,6 +372,25 @@ fn permission_check() -> Result<(), &'static str> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn desktop_error(error: anyhow::Error) -> &'static str {
+    // The peer may have been offline since startup. Recheck the current
+    // grants before offering the dashboard's privacy shortcuts.
+    if let Err(message) = permission_check() {
+        return message;
+    }
+    if error.is::<input_capture::CaptureCreationError>() {
+        "无法启动 Mac 的键鼠事件监听，请解锁本机并重试。"
+    } else {
+        "无法初始化 Mac 的键鼠输入，请解锁本机并重试。"
+    }
+}
+
+#[cfg(windows)]
+fn desktop_error(_: anyhow::Error) -> &'static str {
+    DENIED
+}
+
 async fn connect(
     role: Role,
     peer: CertificateDer<'static>,
@@ -407,7 +426,7 @@ async fn connect(
             }
             // No desktop hooks before both the pinned TLS handshake and mode check.
             let addr = socket.get_ref().0.peer_addr().map_err(|_| "对端已断开")?;
-            let mut desk = Desktop::new().await.map_err(|_| DENIED)?;
+            let mut desk = Desktop::new().await.map_err(desktop_error)?;
             let finished = tokio::select! {
                 biased;
                 _=owner.read_u8()=>true,
