@@ -39,7 +39,13 @@ fn ssh_lookup(req: &Value) -> bool {
     exclusive_ssh(req)
         || matches!(
             req["op"].as_str(),
-            Some("sshCheck" | "sshServerStatus" | "sshMountStatus" | "sshMountOpen")
+            Some(
+                "sshCheck"
+                    | "sshServerStatus"
+                    | "sshMountStatus"
+                    | "sshMountOpen"
+                    | "sshMountInspect"
+            )
         )
 }
 
@@ -79,6 +85,7 @@ struct Operations {
     last: String,
     last_tasks: Value,
     last_state: String,
+    status_retry: Option<Instant>,
 }
 
 impl Operations {
@@ -97,6 +104,7 @@ impl Operations {
             last: state.lines().nth(4).unwrap_or_default().to_owned(),
             last_tasks: Value::Null,
             last_state: state,
+            status_retry: None,
         })
     }
 
@@ -109,17 +117,63 @@ impl Operations {
     }
 
     fn enable(&mut self, enabled: bool) -> Result<()> {
-        if enabled {
-            let Some(device) = active(&self.cfg) else {
-                emit(json!({"event":"show","page":"devices"}))?;
-                bail!("请先配对，再选择要同步的设备")
-            };
-            config::start(device)?;
-        } else if active(&self.cfg).is_some() {
-            config::stop()?;
+        if enabled && active(&self.cfg).is_none() {
+            self.record_stopped()?;
+            emit(json!({"event":"show","page":"devices"}))?;
+            bail!("请先配对，再选择要同步的设备")
         }
-        self.cfg["enabled"] = json!(enabled);
-        config::save(&self.cfg)
+        let mut next = self.cfg.clone();
+        next["enabled"] = json!(enabled);
+        self.apply_sync(&next)?;
+        self.cfg = next;
+        Ok(())
+    }
+
+    fn record_stopped(&mut self) -> Result<()> {
+        if self.cfg["enabled"] == true {
+            self.cfg["enabled"] = json!(false);
+            config::save(&self.cfg).context("剪贴板已停止，无法保存停用状态")?;
+        }
+        Ok(())
+    }
+
+    /// Commit the new peer only after its agent has started. On failure
+    /// preserve the previous grants, but never resume copying to the old peer.
+    fn apply_sync(&mut self, next: &Value) -> Result<()> {
+        let start = next["enabled"] == true;
+        if (start || active(&self.cfg).is_some())
+            && let Err(error) = config::stop()
+        {
+            // A removed extension can also fail the initial disable command.
+            // Preserve an existing active session if we couldn't stop it.
+            if crate::records::status(Path::new(".")).is_none() {
+                self.record_stopped()?;
+            }
+            return Err(error);
+        }
+        let result = (|| -> Result<()> {
+            if start {
+                config::start_stopped(active(next).context("请先选择配对设备")?)?;
+            }
+            if next != &self.cfg {
+                config::save(next)?;
+            }
+            Ok(())
+        })();
+        if start && result.is_err() {
+            // A timed-out launch may still have left an agent running.
+            config::stop().context("切换失败，无法确认剪贴板进程已停止")?;
+        }
+        if !start || result.is_err() {
+            for path in ["peer.der", "profile", "endpoint"] {
+                let _ = fs::remove_file(path);
+            }
+        }
+        if let Err(error) = result {
+            self.record_stopped()?;
+            return Err(error.context("剪贴板同步已停止，设置未生效"));
+        }
+        Ok(())
     }
 
     fn persist(&mut self, next: Value, restart: bool) -> Result<()> {
@@ -129,19 +183,12 @@ impl Operations {
             "设备配置已变化，请重新打开设置"
         );
         if restart {
-            config::stop()?;
+            self.apply_sync(&next)?;
+        } else {
+            config::save(&next)?;
         }
-        config::save(&next)?;
         self.cfg = next;
-        if restart && active(&self.cfg).is_none() {
-            for path in ["peer.der", "profile"] {
-                let _ = fs::remove_file(path);
-            }
-        }
         self.publisher.schedule(&self.cfg);
-        if restart && self.cfg["enabled"] == true {
-            config::start(active(&self.cfg).context("未选择设备")?)?;
-        }
         if !config::portable() {
             integration::menus(&self.cfg).context("设备已保存，更新右键菜单失败")?;
         }
@@ -212,7 +259,11 @@ impl Operations {
             self.maintenance |= exclusive;
             return Ok(());
         }
-        let device = if req["op"] == "remote" {
+        let device = if req["op"] == "inspectInbox" {
+            let d = find(&self.cfg, &req["deviceId"])?;
+            ensure!(d["send"] == true, "请先授权文件发送");
+            d.clone()
+        } else if req["op"] == "remote" {
             let record = jobs::sent()?
                 .into_iter()
                 .find(|r| r["id"] == req["record"])
@@ -235,6 +286,7 @@ impl Operations {
             let result = match req["op"].as_str() {
                 Some("resolve") => sftp::resolve(&device).map(Value::String),
                 Some("probe") => sftp::probe(&device).map(Value::String),
+                Some("inspectInbox") => sftp::inspect_inbox(&device),
                 _ => sftp::browse(&device, req["op"] == "remote"),
             };
             let _ = tx.send(Event::Done(req, result));
@@ -276,7 +328,7 @@ impl Operations {
                 }
                 self.publisher.schedule(&self.cfg);
                 if self.cfg["enabled"] == true {
-                    config::start(active(&self.cfg).context("请先选择配对设备")?)?;
+                    self.enable(true)?;
                 } else if cfg!(unix) && active(&self.cfg).is_some() {
                     config::stop()?;
                 }
@@ -292,9 +344,15 @@ impl Operations {
             }
             "quit" => {
                 ensure!(!self.maintenance, "SSH 配置正在进行，请稍后退出");
-                if self.jobs.active() > 0 {
+                if self.jobs.active() > 0 || self.jobs.paused() {
                     emit(json!({"event":"show","page":"tasks"}))?;
+                    if self.jobs.paused() {
+                        bail!("仍有暂停的任务，请在「传输任务」中继续或取消后再退出")
+                    }
                     bail!("还有传输任务，请先取消或等待完成")
+                }
+                if req["checkWindow"] == true {
+                    return Ok(Value::Null);
                 }
                 self.pairing.close();
                 if self.cfg["enabled"] == true {
@@ -393,10 +451,25 @@ impl Operations {
             emit(json!({"event":"tasks","tasks":tasks}))?;
             self.last_tasks = tasks;
         }
-        if self.standalone {
+        if self.standalone || self.status_retry.is_some_and(|when| when > Instant::now()) {
             return Ok(());
         }
-        self.publisher.tick(&self.cfg)?;
+        // A full disk or a sharing violation in a status file must never
+        // tear down active SFTP workers. Try both projections independently.
+        let inbox = self.publisher.tick(&self.cfg);
+        let tray = self.publish_tray();
+        if let Err(error) = inbox.and(tray) {
+            if self.status_retry.is_none() {
+                notify(&error.context("暂时无法更新托盘或接收目录状态，将自动重试"))?;
+            }
+            self.status_retry = Some(Instant::now() + Duration::from_secs(1));
+        } else {
+            self.status_retry = None;
+        }
+        Ok(())
+    }
+
+    fn publish_tray(&mut self) -> Result<()> {
         let label = active(&self.cfg)
             .and_then(|d| d["name"].as_str())
             .unwrap_or_default()
@@ -431,6 +504,10 @@ fn answer(req: &Value, result: Result<Value>) -> Result<()> {
     }
     if let Err(e) = &result {
         notify(e)?;
+    } else if req["op"] == "quit" && req["checkWindow"] == true {
+        // The window owns remote browser transfers and disk cleanup. Only
+        // its normal close path can acknowledge that those jobs are done.
+        return emit(json!({"event":"request-close"}));
     }
     if matches!(
         req["op"].as_str(),
@@ -440,10 +517,21 @@ fn answer(req: &Value, result: Result<Value>) -> Result<()> {
             Ok(_) => "ok".to_owned(),
             Err(e) => format!("{e:#}"),
         };
-        config::put("tray.ack", status)?;
-        if req["op"] == "quit" && result.is_ok() {
-            config::put("tray.exit", "quit")?;
-            config::wake();
+        if req["op"] == "quit" {
+            if result.is_ok() {
+                if let Err(error) = config::put("tray.exit", "quit") {
+                    let _ = fs::remove_file("tray.closing");
+                    notify(&error.context("无法退出托盘，请稍后重试"))?;
+                    let _ = config::put("tray.ack", "无法退出托盘");
+                    return Ok(());
+                }
+                config::wake();
+            } else {
+                let _ = fs::remove_file("tray.closing");
+            }
+        }
+        if let Err(error) = config::put("tray.ack", status) {
+            notify(&error.context("无法写入操作回执"))?;
         }
     }
     Ok(())
@@ -505,7 +593,7 @@ pub fn run() -> Result<()> {
                 last_seq = req["_seq"].as_u64().context("缺少请求序号")?;
                 if matches!(
                     req["op"].as_str(),
-                    Some("resolve" | "probe" | "browse" | "remote")
+                    Some("resolve" | "probe" | "browse" | "remote" | "inspectInbox")
                 ) || ssh_lookup(&req)
                 {
                     match ops.lookup(&req, tx.clone()) {

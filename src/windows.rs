@@ -9,26 +9,59 @@ fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
+/// Retry only transient ownership conflicts. Never overwrite a newer local
+/// copy or apply an obsolete remote update after waiting for another app.
+fn retry<T>(
+    mut current: impl FnMut() -> bool,
+    mut action: impl FnMut() -> Result<T>,
+) -> Result<Option<T>> {
+    let mut delays = [15, 30, 60, 120].into_iter();
+    while current() {
+        match action() {
+            Ok(value) => return Ok(Some(value)),
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<arboard::Error>(),
+                    Some(arboard::Error::ClipboardOccupied)
+                ) =>
+            {
+                let Some(ms) = delays.next() else {
+                    return Err(e);
+                };
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
 /// Prefer the image representation when an application also supplies a caption.
 fn capture(clipboard: &mut Clipboard) -> Result<Clip> {
-    if let Ok(image) = clipboard.get_image() {
-        let mut png = Vec::new();
-        PngEncoder::new(&mut png).write_image(
-            &image.bytes,
-            image.width.try_into()?,
-            image.height.try_into()?,
-            image::ExtendedColorType::Rgba8,
-        )?;
-        Clip::new(2, png)
-    } else {
-        Clip::new(1, clipboard.get_text()?.into_bytes())
-    }
+    let image = match clipboard.get_image() {
+        Ok(image) => image,
+        Err(e @ arboard::Error::ClipboardOccupied) => return Err(e.into()),
+        Err(_) => return Clip::new(1, clipboard.get_text()?.into_bytes()),
+    };
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png).write_image(
+        &image.bytes,
+        image.width.try_into()?,
+        image.height.try_into()?,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Clip::new(2, png)
 }
 
 /// Restrict decoded dimensions as compressed frames alone do not bound pixel memory.
-fn apply(clipboard: &mut Clipboard, clip: &Clip) -> Result<()> {
+fn apply(
+    clipboard: &mut Clipboard,
+    clip: &Clip,
+    current: impl FnMut() -> bool,
+) -> Result<Option<()>> {
     if clip.kind == 1 {
-        clipboard.set_text(std::str::from_utf8(&clip.data)?)?;
+        let text = std::str::from_utf8(&clip.data)?;
+        retry(current, || Ok(clipboard.set_text(text)?))
     } else {
         let mut reader = image::ImageReader::with_format(
             std::io::Cursor::new(&*clip.data),
@@ -40,13 +73,14 @@ fn apply(clipboard: &mut Clipboard, clip: &Clip) -> Result<()> {
         limits.max_alloc = Some(128 << 20);
         reader.limits(limits);
         let image = reader.decode()?.into_rgba8();
-        clipboard.set_image(ImageData {
-            width: image.width() as usize,
-            height: image.height() as usize,
-            bytes: image.into_raw().into(),
-        })?;
+        retry(current, || {
+            Ok(clipboard.set_image(ImageData {
+                width: image.width() as usize,
+                height: image.height() as usize,
+                bytes: image.as_raw().as_slice().into(),
+            })?)
+        })
     }
-    Ok(())
 }
 
 /// Keep native clipboard ownership and PNG work off the network runtime.
@@ -58,19 +92,22 @@ pub(super) async fn desktop(local: Publisher, mut remote: Changes) -> Result<()>
             if remote.has_changed()? {
                 let next = remote.borrow_and_update().clone();
                 if let Some(clip) = next {
-                    if apply(&mut clipboard, &clip).is_ok() {
+                    match apply(&mut clipboard, &clip, || {
+                        sequence() == seen && matches!(remote.has_changed(), Ok(false))
+                    }) {
                         // Acknowledge our own write before polling for external writes.
-                        seen = sequence();
-                    } else {
-                        eprintln!("clipboard write failed");
+                        Ok(Some(())) => seen = sequence(),
+                        Ok(None) => {}
+                        Err(_) => eprintln!("clipboard write failed"),
                     }
                 }
             }
             let revision = sequence();
             if revision != seen {
-                seen = revision;
-                if let Ok(clip) = capture(&mut clipboard) {
-                    if revision == sequence() {
+                let result = retry(|| sequence() == revision, || capture(&mut clipboard));
+                if revision == sequence() {
+                    seen = revision;
+                    if let Ok(Some(clip)) = result {
                         local.send_replace(Some(clip));
                     }
                 }
@@ -80,4 +117,41 @@ pub(super) async fn desktop(local: Publisher, mut remote: Changes) -> Result<()>
         Ok(())
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_clipboard_is_retried_without_touching_real_content() {
+        let mut calls = 0;
+        let value = retry(
+            || true,
+            || {
+                calls += 1;
+                if calls == 1 {
+                    return Err(arboard::Error::ClipboardOccupied.into());
+                }
+                Ok(42)
+            },
+        )
+        .unwrap();
+        assert_eq!(value, Some(42));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn newer_revision_cancels_a_pending_write() {
+        let current = std::cell::Cell::new(true);
+        let value = retry::<()>(
+            || current.get(),
+            || {
+                assert!(current.replace(false));
+                Err(arboard::Error::ClipboardOccupied.into())
+            },
+        )
+        .unwrap();
+        assert_eq!(value, None);
+    }
 }

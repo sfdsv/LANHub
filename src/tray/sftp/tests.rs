@@ -100,11 +100,18 @@ fn binary_io_and_safe_publication() -> Result<()> {
     let work = root.0.to_str().unwrap();
     let parent = format!("{work}/目录/接收");
     let mut s = Sftp::local()?;
+    let check = s.inspect_folder(&parent)?;
+    assert_eq!(check["volumePath"], work);
+    assert_eq!(check["exists"], false);
+    assert!(check["volume"]["total"].as_u64().unwrap() > 0);
+    assert!(!root.0.join("目录").exists());
     assert!(s.require_dir(&parent).is_err());
     s.mkdirs(&parent)?;
     s.require_dir(&parent)?;
     let alias = format!("{work}/alias");
     symlink(&parent, &alias)?;
+    assert!(s.inspect_folder(&alias).is_err());
+    assert_eq!(s.inspect_folder(&parent)?["exists"], true);
     assert!(s.require_dir(&alias).is_err());
     assert!(s.mkdirs(&format!("{alias}/unsafe")).is_err());
     assert_eq!(fs::metadata(&parent)?.permissions().mode() & 0o777, 0o700);
@@ -124,7 +131,7 @@ fn binary_io_and_safe_publication() -> Result<()> {
     assert_eq!(s.read(&file, bytes.len() as u64, CHUNK * 2)?, b"extra");
     assert!(s.read(&file, bytes.len() as u64 + 5, 1)?.is_empty());
     s.close(&file)?;
-    let listed = s.list(&parent)?;
+    let listed = s.list(&parent, &|| false)?;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].name, "示例 文件.txt");
     assert_eq!(listed[0].attrs.size, bytes.len() as u64 + 5);
@@ -137,4 +144,46 @@ fn binary_io_and_safe_publication() -> Result<()> {
     s.remove(&output)?;
     s.rmdir(&parent)?;
     Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn browse_skips_unrepresentable_names_and_closes_cancelled_directory() -> Result<()> {
+    use std::{cell::Cell, ffi::OsStr, os::unix::ffi::OsStrExt};
+    if !std::path::Path::new("/usr/lib/openssh/sftp-server").is_file() {
+        return Ok(());
+    }
+    let root = Sandbox::new()?;
+    let path = root.0.to_str().unwrap();
+    fs::write(root.0.join("valid"), b"ok")?;
+    fs::write(root.0.join(r"draft\notes"), b"skip")?;
+    fs::write(root.0.join(OsStr::from_bytes(b"bad-\xff")), b"skip")?;
+    let mut session = Sftp::local()?;
+    assert!(session.list(path, &|| false).is_err());
+    let checks = Cell::new(0);
+    let result = session.list_visible(path, &|| {
+        checks.set(checks.get() + 1);
+        checks.get() >= 3
+    });
+    assert_eq!(result.err().unwrap().to_string(), "已取消");
+    let listed = session.list_visible(path, &|| false)?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "valid");
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn stalled_browser_handshake_is_cancellable() {
+    use std::{sync::atomic::Ordering, thread, time::Duration};
+    let cancelled = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(50));
+            cancelled.store(true, Ordering::Relaxed);
+        });
+        // A local silent child keeps the pipes open without involving SSH.
+        let result = Sftp::start(Command::new("/bin/sleep").arg("5"), Some(&cancelled));
+        assert_eq!(result.err().unwrap().to_string(), "已取消");
+    });
 }

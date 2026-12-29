@@ -170,12 +170,20 @@ fn persist(root: &Path, expected: &[Site], items: &[Site]) -> Result<()> {
         .open(root.join("sites.lock"))?;
     lock.try_lock()
         .context("其他窗口正在保存站点，请稍后重试")?;
+    // An unrelated child between fork and exec may briefly inherit the
+    // locked file description. Release it explicitly even on stale edits.
+    let result = persist_locked(root, expected, &body);
+    let _ = lock.unlock();
+    result
+}
+
+fn persist_locked(root: &Path, expected: &[Site], body: &[u8]) -> Result<()> {
     ensure!(read_sites(root)? == expected, "站点列表已变更，请重新加载");
     let mut random = [0; 16];
     getrandom::getrandom(&mut random).map_err(|_| anyhow::anyhow!("无法创建临时文件名"))?;
     let tmp = root.join(format!(".sites-{:032x}.tmp", u128::from_ne_bytes(random)));
     let mut out = file_options().create_new(true).open(&tmp)?;
-    let write = out.write_all(&body).and_then(|_| out.sync_all());
+    let write = out.write_all(body).and_then(|_| out.sync_all());
     drop(out);
     let saved = write.and_then(|_| fs::rename(&tmp, root.join("sites.json")));
     if saved.is_err() {

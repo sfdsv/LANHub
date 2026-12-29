@@ -295,7 +295,9 @@ pub fn stop() -> Result<()> {
     Ok(())
 }
 
-pub fn start(d: &Value) -> Result<()> {
+/// Called only after stopping the previous agent. Its first state record
+/// confirms the new process actually loaded the profile and started.
+pub fn start_stopped(d: &Value) -> Result<()> {
     let m = mask(d)?;
     let send = if d["direction"] == "receive" { 0 } else { m };
     let recv = if d["direction"] == "send" { 0 } else { m };
@@ -307,7 +309,6 @@ pub fn start(d: &Value) -> Result<()> {
     );
     let cert = STANDARD.decode(d["cert"].as_str().context("请先配对")?)?;
     ensure!(!cert.is_empty(), "请先配对");
-    stop()?;
     put("peer.der", cert)?;
     put("endpoint", endpoint)?;
     put(
@@ -316,7 +317,15 @@ pub fn start(d: &Value) -> Result<()> {
     )?;
     #[cfg(windows)]
     {
-        agent("start")
+        agent("start")?;
+        for _ in 0..40 {
+            if records::status(Path::new(".")).is_some() {
+                return Ok(());
+            }
+            ensure!(Path::new("agent.pid").exists(), "剪贴板进程已退出");
+            thread::sleep(Duration::from_millis(50));
+        }
+        bail!("剪贴板进程未就绪，请检查设备配置")
     }
     #[cfg(unix)]
     {

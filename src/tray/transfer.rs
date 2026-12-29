@@ -1,5 +1,8 @@
 //! Resumable SFTP uploads. Never expose a top-level item until it verifies.
-use crate::sftp::{self, Sftp};
+use crate::{
+    records::RECEIPT_BYTES,
+    sftp::{self, Sftp},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -218,7 +221,17 @@ fn partial_name(path: &Path, candidate: &str) -> Result<String> {
     Ok(format!(".lanclip-{}.part", &hex[..24]))
 }
 
-fn lock(locks: &Path, token: &str) -> Result<File> {
+struct TransferLock(File);
+
+impl Drop for TransferLock {
+    fn drop(&mut self) {
+        // Release before close even if a concurrent SSH launch still holds
+        // the underlying file description until exec.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(locks: &Path, token: &str) -> Result<TransferLock> {
     fs::create_dir_all(locks)?;
     let file = OpenOptions::new()
         .write(true)
@@ -227,7 +240,7 @@ fn lock(locks: &Path, token: &str) -> Result<File> {
         .open(locks.join(token))?;
     file.try_lock()
         .context("正在发送此项目，或无法取得本机传输锁")?;
-    Ok(file)
+    Ok(TransferLock(file))
 }
 
 fn join(dir: &str, path: &str) -> String {
@@ -530,7 +543,7 @@ fn verify_tree(
         let expected = children
             .get_mut(node.relative.as_str())
             .context("本地目录结构无效")?;
-        for entry in s.list(&path)? {
+        for entry in s.list(&path, cancelled)? {
             check(cancelled)?;
             let child = expected
                 .remove(entry.name.as_str())
@@ -590,15 +603,12 @@ fn send_tree(
     publish(s, &stage, base, root, 0, progress.cancelled)
 }
 
-/// Only an explicit receipt grant may write to an existing receipt directory.
-fn receipt(s: &mut Sftp, folder: &str, host: &str, paths: &[String]) -> Result<()> {
+fn receipt(s: &mut Sftp, dir: &str, host: &str, paths: &[String]) -> Result<()> {
     let data = serde_json::to_vec(&json!({"v":1,"sender":host,"paths":paths}))?;
-    ensure!(data.len() <= 65536, "收件记录超过 64 KiB");
-    let dir = s.folder(folder)?;
-    s.require_dir(&dir)?;
+    ensure!(data.len() as u64 <= RECEIPT_BYTES, "收件记录超过 64 KiB");
     let mut id = [0u8; 16];
     getrandom::getrandom(&mut id).map_err(|_| anyhow::anyhow!("无法生成收件记录编号"))?;
-    let prefix = join(&dir, &format!("{:032x}", u128::from_be_bytes(id)));
+    let prefix = join(dir, &format!("{:032x}", u128::from_be_bytes(id)));
     let temp = format!("{prefix}.tmp");
     let file = s.open_new(&temp)?;
     let result = (|| {
@@ -615,6 +625,47 @@ fn receipt(s: &mut Sftp, folder: &str, host: &str, paths: &[String]) -> Result<(
     result
 }
 
+/// Emit independently readable v1 receipts, counting escaped JSON bytes rather
+/// than path characters. Never create a receipt directory without a grant.
+fn receipts(s: &mut Sftp, folder: &str, host: &str, paths: &[String]) -> Result<()> {
+    let dir = s.folder(folder)?;
+    s.require_dir(&dir)?;
+    let overhead = serde_json::to_vec(&json!({"v":1,"sender":host,"paths":[]}))?.len();
+    let mut used = overhead;
+    let mut first = 0;
+    for (i, path) in paths.iter().enumerate() {
+        let size = serde_json::to_vec(path)?.len();
+        if i > first && used + 1 + size > RECEIPT_BYTES as usize {
+            receipt(s, &dir, host, &paths[first..i])?;
+            first = i;
+            used = overhead;
+        }
+        used += usize::from(i > first) + size;
+    }
+    if first < paths.len() {
+        receipt(s, &dir, host, &paths[first..])?;
+    }
+    Ok(())
+}
+
+/// Confirmed renames always form a prefix of the user's ordered selection.
+/// An error after a rename must not discard that prefix or trigger its retry.
+#[derive(Debug, Default)]
+pub struct Delivery {
+    pub paths: Vec<String>,
+    pub warning: String,
+    pub incomplete: bool,
+}
+
+impl Delivery {
+    pub fn warn(&mut self, message: &str) {
+        if !self.warning.is_empty() {
+            self.warning.push_str(" · ");
+        }
+        self.warning.push_str(message);
+    }
+}
+
 fn deliver(
     s: &mut Sftp,
     device: &Value,
@@ -622,7 +673,7 @@ fn deliver(
     host: &str,
     locks: &Path,
     progress: &mut Progress<'_>,
-) -> Result<(Vec<String>, String)> {
+) -> Result<Delivery> {
     check(progress.cancelled)?;
     let folder = device["folder"]
         .as_str()
@@ -630,19 +681,36 @@ fn deliver(
         .unwrap_or("~/LANHub");
     let base = s.folder(folder)?;
     s.mkdirs(&base)?;
-    let mut paths = Vec::with_capacity(trees.len());
+    let mut delivery = Delivery::default();
     for tree in trees {
-        check(progress.cancelled)?;
-        paths.push(send_tree(s, tree, &base, locks, host, progress)?);
+        let next = check(progress.cancelled)
+            .and_then(|()| send_tree(s, tree, &base, locks, host, progress));
+        match next {
+            Ok(path) => delivery.paths.push(path),
+            Err(error) if delivery.paths.is_empty() => return Err(error),
+            Err(error) => {
+                delivery.incomplete = true;
+                let n = delivery.paths.len();
+                delivery.warn(&format!(
+                    "部分送达 {n}/{} 项，仅重发未完成的 {} 项。下一项「{}」",
+                    trees.len(),
+                    trees.len() - n,
+                    tree[0].relative
+                ));
+                if !(progress.cancelled)() {
+                    delivery.warn(&error.to_string());
+                }
+                break;
+            }
+        }
     }
     // Retrying an already verified batch would create another copy.
-    let mut warning = String::new();
     if let Some(dir) = device["receipt_dir"].as_str().filter(|v| !v.is_empty())
-        && let Err(error) = receipt(s, dir, host, &paths)
+        && let Err(error) = receipts(s, dir, host, &delivery.paths)
     {
-        warning = format!("文件已送达，未能写入收件记录（{error}）");
+        delivery.warn(&format!("文件已送达，未能完整写入收件记录（{error}）"));
     }
-    Ok((paths, warning))
+    Ok(delivery)
 }
 
 /// Validate the entire selection before opening SSH. The callback receives
@@ -652,10 +720,10 @@ pub fn upload(
     paths: &[String],
     progress: &mut dyn FnMut(u64, u64, &str),
     cancelled: &dyn Fn() -> bool,
-) -> Result<(Vec<String>, String)> {
+) -> Result<Delivery> {
     check(cancelled)?;
     if paths.is_empty() {
-        return Ok((Vec::new(), String::new()));
+        return Ok(Delivery::default());
     }
     let mut trees = Vec::with_capacity(paths.len());
     let mut total = 0u64;

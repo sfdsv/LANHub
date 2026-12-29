@@ -252,13 +252,9 @@ impl Hub {
         }
         bar.when(!narrow, |s| {
             s.child(
-                text(
-                    concat!("LANHub   /   ", env!("CARGO_PKG_VERSION")),
-                    12.,
-                    0x9db4bd,
-                )
-                .pl(px(44.))
-                .mt(px(10.)),
+                text(format!("LANHub   /   {}", build_version()), 12., 0x9db4bd)
+                    .pl(px(23.))
+                    .mt(px(10.)),
             )
         })
     }

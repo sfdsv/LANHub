@@ -1,13 +1,16 @@
 //! SFTP v3 for transfers and directory browsing. SSH options and authentication
 //! are owned by OpenSSH. Never interpolate paths or aliases into a shell script.
+#[path = "sftp/inspection.rs"]
+mod inspection;
 #[path = "sftp/ssh.rs"]
 mod ssh;
+pub use inspection::inspect_inbox;
 #[path = "sftp/wire.rs"]
 mod wire;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::process::Command;
+use std::{process::Command, sync::atomic::AtomicBool};
 use wire::{ATTRS, DATA, EOF, HANDLE, MISSING, NAME, Packet, Wire, number, string};
 #[path = "sftp/config.rs"]
 mod config;
@@ -131,24 +134,31 @@ fn path_field(path: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-pub struct Sftp {
-    wire: Wire,
+pub struct Sftp<'a> {
+    wire: Wire<'a>,
     home: Option<String>,
 }
 
-impl Sftp {
+impl<'a> Sftp<'a> {
     pub fn connect(device: &Value) -> Result<Self> {
-        Self::start(&mut ssh::sftp_command(device)?)
+        Self::connect_with_browse_cancel(device, None)
+    }
+
+    pub fn connect_with_browse_cancel(
+        device: &Value,
+        cancel: Option<&'a AtomicBool>,
+    ) -> Result<Self> {
+        Self::start(&mut ssh::sftp_command(device)?, cancel)
     }
 
     #[cfg(all(test, unix))]
     pub(crate) fn local() -> Result<Self> {
-        Self::start(&mut Command::new("/usr/lib/openssh/sftp-server"))
+        Self::start(&mut Command::new("/usr/lib/openssh/sftp-server"), None)
     }
 
-    fn start(command: &mut Command) -> Result<Self> {
+    fn start(command: &mut Command, browse_cancel: Option<&'a AtomicBool>) -> Result<Self> {
         Ok(Self {
-            wire: Wire::start(command)?,
+            wire: Wire::start(command, browse_cancel)?,
             home: None,
         })
     }
@@ -350,19 +360,33 @@ impl Sftp {
         Ok(())
     }
 
-    pub fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
-        self.read_dir(path, false)
+    /// Verification must reject any entry we cannot represent. Browsers may
+    /// skip those names but must never use that filtered list for publication.
+    pub fn list(&mut self, path: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<Entry>> {
+        self.read_dir(path, false, cancelled)
     }
 
-    fn read_dir(&mut self, path: &str, browsing: bool) -> Result<Vec<Entry>> {
+    pub fn list_visible(&mut self, path: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<Entry>> {
+        self.read_dir(path, true, cancelled)
+    }
+
+    fn read_dir(
+        &mut self,
+        path: &str,
+        browsing: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Entry>> {
+        ensure!(!cancelled(), "已取消");
         let dir = self.handle(OPENDIR, path_field(path)?)?;
         let entries = (|| -> Result<_> {
             let mut entries = Vec::new();
             let mut bytes = 0usize;
             loop {
+                ensure!(!cancelled(), "已取消");
                 let mut buf = Vec::new();
                 string(&mut buf, &dir.0);
                 let mut reply = self.wire.request(READDIR, buf)?;
+                ensure!(!cancelled(), "已取消");
                 if reply.is_status(EOF) {
                     break;
                 }
@@ -400,7 +424,7 @@ impl Sftp {
     }
 }
 
-impl Sftp {
+impl Sftp<'_> {
     /// Only replace previously published metadata. File uploads always use rename.
     pub fn replace(&mut self, from: &str, to: &str) -> Result<()> {
         let mut buf = Vec::new();
@@ -455,7 +479,7 @@ pub fn browse(device: &Value, show_files: bool) -> Result<Value> {
     ensure!(!show_files || path == target, "远程目录已移动或不存在");
     let mut folders = Vec::new();
     let mut files = Vec::new();
-    for entry in s.read_dir(&path, true)? {
+    for entry in s.list_visible(&path, &|| false)? {
         if entry.attrs.is_dir() {
             folders.push(entry.name);
         } else if show_files && entry.attrs.is_file() {

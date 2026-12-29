@@ -21,6 +21,11 @@ fn ownership_is_bound_to_kernel_identity() -> Result<()> {
     assert_eq!(m.marker(), Some(tag.as_str()));
     let record = m.record("boot", "test:~", TAG);
     assert_eq!(table.owned(m, &record), Some("test:~"));
+    let mut enriched = record.clone();
+    enriched["endpointDigest"] = serde_json::json!("a".repeat(64));
+    assert_eq!(table.owned(m, &enriched), Some("test:~"));
+    enriched["mountId"] = serde_json::json!(-1);
+    assert!(table.owned(m, &enriched).is_none());
     assert!(table.owned(m, &m.record("boot", "other:~", TAG)).is_none());
     for changed in [
         text.replace("102 ", "103 "),

@@ -190,7 +190,7 @@ fn last_used(entry: &Value) -> String {
 pub(super) struct DiskState {
     volumes: HashMap<String, space::Reply<Volume>>,
     checking: Option<space::Job>,
-    home_alias: String,
+    scan_instance: String,
     scan: Option<space::Job>,
     report: Option<space::Reply<space::Home>>,
     status: Value,
@@ -314,7 +314,7 @@ impl Hub {
         if !d
             .rows("mounts")
             .iter()
-            .any(|entry| d.analysis_alias(entry) == Some(d.home_alias.as_str()))
+            .any(|entry| d.analysis_alias(entry).is_some() && entry["instance"] == d.scan_instance)
         {
             d.scan = None;
             d.report = None;
@@ -354,30 +354,44 @@ impl Hub {
         .detach();
     }
 
-    fn analyze_home(&mut self, alias: String, cx: &mut Context<Self>) {
-        if self.disks.scan.is_some() || !self.disks.aliases.contains(&alias) {
+    fn analyze_home(&mut self, entry: &Value, cx: &mut Context<Self>) {
+        if self.disks.scan.is_some() || self.disks.analysis_alias(entry).is_none() {
             return;
         }
         let job = space::Job::default();
         let token = job.token();
-        let rx = space::analyze(alias.clone(), &job);
-        self.disks.home_alias = alias;
+        self.disks.scan_instance = s(&entry["instance"]);
         self.disks.report = None;
         self.disks.scan = Some(job);
-        cx.spawn(async move |this, cx| {
-            let result = rx
-                .recv()
-                .await
-                .unwrap_or_else(|_| Err("未能完成远端统计。".into()));
-            let _ = this.update(cx, |h, cx| {
-                if h.disks.scan.as_ref().is_some_and(|job| job.matches(&token)) {
-                    h.disks.report = Some(result);
+        let args =
+            json!({"source":entry["source"],"target":entry["target"],"instance":entry["instance"]});
+        self.call("sshMountInspect", args, cx, move |h, result, cx| {
+            let Some(job) = h.disks.scan.as_ref().filter(|job| job.matches(&token)) else {
+                return;
+            };
+            let rx = match result.and_then(space::Endpoint::checked) {
+                Ok(endpoint) => space::analyze(endpoint, job),
+                Err(e) => {
+                    h.disks.report = Some(Err(e));
                     h.disks.scan = None;
-                    cx.notify();
+                    return;
                 }
-            });
-        })
-        .detach();
+            };
+            cx.spawn(async move |this, cx| {
+                let result = rx
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err("未能完成远端统计。".into()));
+                let _ = this.update(cx, |h, cx| {
+                    if h.disks.scan.as_ref().is_some_and(|job| job.matches(&token)) {
+                        h.disks.report = Some(result);
+                        h.disks.scan = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        });
     }
 
     pub(super) fn enter_disks(&mut self, cx: &mut Context<Self>) {
@@ -655,10 +669,10 @@ impl Hub {
                 .flex_shrink_0(),
             );
         let mut panel = None;
-        if let Some(alias) = alias {
+        if alias.is_some() {
             let d = &self.disks;
-            let selected = d.home_alias == alias;
-            let name = alias.to_owned();
+            let selected = entry["instance"] == d.scan_instance;
+            let current = entry.clone();
             if d.scan.is_none() {
                 let label = if selected && d.report.is_some() {
                     "重新分析"
@@ -666,7 +680,7 @@ impl Hub {
                     "分析远端主目录"
                 };
                 head = head.child(button(("home-scan", i), label, cx, move |h, _, cx| {
-                    h.analyze_home(name.clone(), cx)
+                    h.analyze_home(&current, cx)
                 }));
                 if selected && let Some(result) = &d.report {
                     head = head.child(button(("home-close", i), "收起", cx, |h, _, _| {

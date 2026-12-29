@@ -39,9 +39,15 @@ fn ftp_site<'a>(site: &'a Site, password: &'a str) -> Result<ftp::Site<'a>> {
     })
 }
 
-fn connect(site: &Site) -> Result<Sftp> {
-    Sftp::connect(&json!({"host":site.host, "port":site.port, "user":site.user}))
-        .context("SFTP 连接失败，请核对 SSH 主机指纹、密钥和登录权限")
+fn connect<'a>(site: &Site, browse_cancel: Option<&'a AtomicBool>) -> Result<Sftp<'a>> {
+    let session = Sftp::connect_with_browse_cancel(
+        &json!({"host":site.host, "port":site.port, "user":site.user}),
+        browse_cancel,
+    );
+    if let Some(cancel) = browse_cancel {
+        check(cancel)?;
+    }
+    session.context("SFTP 连接失败，请核对 SSH 主机指纹、密钥和登录权限")
 }
 
 fn valid_part(part: &str) -> bool {
@@ -84,7 +90,7 @@ pub fn list(site: &Site, password: &str, path: &str, cancel: &AtomicBool) -> Res
     check(cancel)?;
     check_folder(path)?;
     if site.protocol == "sftp" {
-        list_ssh(&mut connect(site)?, path, cancel)
+        list_ssh(&mut connect(site, Some(cancel))?, path, cancel)
     } else {
         let folder = ftp_folder(path)?;
         let entries = ftp::list(&ftp_site(site, password)?, &folder, cancel)?;
@@ -98,7 +104,7 @@ fn list_ssh(session: &mut Sftp, path: &str, cancel: &AtomicBool) -> Result<Listi
     session.require_dir(&folder)?;
     check(cancel)?;
     let mut result = Vec::new();
-    for entry in session.list(&folder)? {
+    for entry in session.list_visible(&folder, &|| cancel.load(Ordering::Relaxed))? {
         check(cancel)?;
         let directory = entry.attrs.is_dir();
         if !valid_part(&entry.name) || !(directory || entry.attrs.is_file()) {
@@ -125,7 +131,7 @@ pub fn upload(
         "请选择本机普通文件，不能上传链接或目录"
     );
     if site.protocol == "sftp" {
-        upload_ssh(&mut connect(site)?, remote, local, cancel)
+        upload_ssh(&mut connect(site, None)?, remote, local, cancel)
     } else {
         ftp::upload(&ftp_site(site, password)?, remote, local, cancel)
     }
@@ -341,7 +347,7 @@ pub fn download(
     file_parent(remote)?;
     publish(local, cancel, |tmp| {
         if site.protocol == "sftp" {
-            download_ssh(&mut connect(site)?, remote, tmp, cancel)
+            download_ssh(&mut connect(site, None)?, remote, tmp, cancel)
         } else {
             ftp::download(&ftp_site(site, password)?, remote, tmp, cancel)
         }
@@ -431,11 +437,15 @@ mod tests {
         fs::write(&src, &payload)?;
         fs::create_dir(&remote)?;
         fs::create_dir(remote.join("child"))?;
+        fs::write(remote.join(r"draft\notes"), b"skip")?;
         std::os::unix::fs::symlink(&src, remote.join("link"))?;
         let dir = remote.to_str().unwrap();
         let path = format!("{dir}/数据 1.bin");
         let cancel = AtomicBool::new(false);
         let mut session = Sftp::local()?;
+        let missing = remote.join("not-yet-created");
+        assert!(list_ssh(&mut session, missing.to_str().unwrap(), &cancel).is_err());
+        assert!(!missing.exists());
         upload_ssh(&mut session, &path, &src, &cancel)?;
         fs::write(&src, b"do not overwrite")?;
         assert!(upload_ssh(&mut session, &path, &src, &cancel).is_err());

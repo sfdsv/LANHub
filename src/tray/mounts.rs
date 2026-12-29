@@ -145,15 +145,48 @@ fn validate(alias: &str, remote: &str) -> Result<()> {
     Ok(())
 }
 
-fn owned(live: &Value, source: &str, target: &str) -> bool {
-    live["mounts"].as_array().is_some_and(|rows| {
-        rows.iter().any(|row| {
-            row["protocol"] != "smb"
-                && row["owned"] == true
-                && row["source"] == source
-                && row["target"] == target
-        })
+fn owned<'a>(live: &'a Value, source: &str, target: &str) -> Option<&'a Value> {
+    live["mounts"].as_array()?.iter().find(|row| {
+        row["protocol"] != "smb"
+            && row["owned"] == true
+            && row["source"] == source
+            && row["target"] == target
     })
+}
+
+fn inspect_endpoint(alias: &str, expected: &str, endpoint: &str) -> Result<Value> {
+    ensure!(
+        expected == format!("{:x}", Sha256::digest(endpoint.as_bytes())),
+        "SSH 别名对应的主机、用户或端口已变化。已停止分析，请核对后重新挂载。"
+    );
+    let (user, address) = endpoint.split_once('@').context("用户信息无效")?;
+    let (host, port) = address.rsplit_once(':').context("主机信息无效")?;
+    Ok(json!({"alias":alias, "host":host, "user":user, "port":port.parse::<u16>()?}))
+}
+
+/// Resolve on demand, and compare with the actual mount, never with a
+/// renderer-provided endpoint or an unrelated mount of the same alias.
+fn inspect(source: &str, target: &str, instance: &str) -> Result<Value> {
+    let live = mount_platform::status()?;
+    let entry = owned(&live, source, target)
+        .filter(|m| m["instance"] == instance)
+        .context("挂载已变更，请刷新列表")?;
+    let (alias, remote) = source.split_once(':').context("挂载来源无效")?;
+    validate(alias, remote)?;
+    let expected = match entry["endpointDigest"].as_str() {
+        Some(digest) => digest.to_owned(),
+        None => history::legacy_digest(&Spec {
+            protocol: Protocol::Sshfs,
+            alias: alias.into(),
+            remote: remote.into(),
+            target: target.into(),
+        })?,
+    };
+    ensure!(
+        sftp::aliases()?.iter().any(|value| value == alias),
+        "SSH 别名已移除"
+    );
+    inspect_endpoint(alias, &expected, &sftp::resolve(&json!({"host":alias}))?)
 }
 
 /// Resolve only in response to an explicit mount click. A saved alias is a
@@ -183,7 +216,7 @@ fn mount(mut spec: Spec, previous: Option<&str>) -> Result<Value> {
         );
     }
     ssh_setup::check(&json!({"alias":spec.alias}))?;
-    mount_platform::mount(&spec.alias, &spec.remote, &spec.target)?;
+    mount_platform::mount(&spec.alias, &spec.remote, &spec.target, &digest)?;
     finish(spec, Some(digest))
 }
 
@@ -205,6 +238,9 @@ pub fn request(req: &Value) -> Result<Value> {
     };
     match req["op"].as_str() {
         Some("sshMountStatus") => return status(),
+        Some("sshMountInspect") => {
+            return inspect(field("source")?, field("target")?, field("instance")?);
+        }
         Some("sshMount") => {
             return mount(
                 serde_json::from_value(req.clone()).context("缺少挂载参数")?,
@@ -231,7 +267,7 @@ pub fn request(req: &Value) -> Result<Value> {
             let (source, target) = (field("source")?, field("target")?);
             let live = status()?;
             ensure!(
-                owned(&live, source, target),
+                owned(&live, source, target).is_some(),
                 "挂载已变更或不属于当前 LANHub，请刷新"
             );
             #[cfg(windows)]
@@ -284,10 +320,27 @@ mod tests {
     fn only_exact_owned_mounts_can_open() {
         let live = json!({"mounts":[{"source":"lab:~","target":"/home/test","owned":true},
             {"source":"lab:~","target":"/etc","owned":false}]});
-        assert!(owned(&live, "lab:~", "/home/test"));
-        assert!(!owned(&live, "lab:/other", "/home/test"));
-        assert!(!owned(&live, "lab:~", "/etc"));
-        assert!(!owned(&live, "lab:~", "/home/test/../etc"));
+        assert!(owned(&live, "lab:~", "/home/test").is_some());
+        assert!(owned(&live, "lab:/other", "/home/test").is_none());
+        assert!(owned(&live, "lab:~", "/etc").is_none());
+        assert!(owned(&live, "lab:~", "/home/test/../etc").is_none());
+    }
+
+    #[test]
+    fn analysis_stays_with_original_user_host_and_port() {
+        let id = "lab@2001:db8::1:2222";
+        let expected = format!("{:x}", Sha256::digest(id));
+        assert_eq!(
+            inspect_endpoint("desk", &expected, id).unwrap(),
+            json!({"alias":"desk","user":"lab","host":"2001:db8::1","port":2222})
+        );
+        for other in [
+            "lab@2001:db8::1:22",
+            "new@2001:db8::1:2222",
+            "lab@other:2222",
+        ] {
+            assert!(inspect_endpoint("desk", &expected, other).is_err());
+        }
     }
 
     #[test]

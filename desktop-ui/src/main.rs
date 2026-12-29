@@ -7,6 +7,7 @@ mod files;
 mod ftp;
 mod remote_space;
 mod sites;
+mod task_view;
 mod terminal;
 mod usage;
 mod usage_cache;
@@ -15,6 +16,7 @@ mod disks;
 mod editor;
 mod icons;
 mod input;
+mod inspection;
 mod pairing;
 #[path = "../../src/tray/sftp.rs"]
 #[allow(dead_code, unused_imports)]
@@ -42,6 +44,19 @@ const TEAL: u32 = 0x00786c;
 const MINT: u32 = 0x67e4c7;
 const BORDER: u32 = 0xdde6e9;
 const WHITE: u32 = 0xffffff;
+
+fn build_version() -> &'static str {
+    let package = env!("CARGO_PKG_VERSION");
+    option_env!("GITHUB_REF_NAME")
+        .and_then(|s| s.strip_prefix('v'))
+        .filter(|s| {
+            s.starts_with(package)
+                && s.len() <= 40
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        })
+        .unwrap_or(package)
+}
 const NAV: [(&str, &str); 8] = [
     ("devices", "我的设备"),
     ("tasks", "传输任务"),
@@ -69,7 +84,7 @@ struct Hub {
     pending: HashMap<u64, (Instant, bool, Reply)>,
     refreshing: bool,
     page: usize,
-    filter: usize,
+    tasks: task_view::TaskView,
     picking: bool,
     modal: &'static str,
     epoch: u64,
@@ -84,6 +99,7 @@ struct Hub {
     editor: editor::EditorState,
     pairing: pairing::PairState,
     selected: Value,
+    inspection: Option<Result<Value, String>>,
     folder: bool,
 }
 
@@ -111,7 +127,7 @@ impl Hub {
             pending: HashMap::new(),
             refreshing: false,
             page: 0,
-            filter: 0,
+            tasks: Default::default(),
             picking: false,
             modal: "",
             epoch: 0,
@@ -126,6 +142,7 @@ impl Hub {
             editor: Default::default(),
             pairing: Default::default(),
             selected: Value::Null,
+            inspection: None,
             folder: false,
         };
         state.open(&std::env::var("LANHUB_PAGE").unwrap_or_default(), cx);
@@ -133,7 +150,19 @@ impl Hub {
             while let Ok(msg) = events.recv().await {
                 if this
                     .update_in(cx, |hub, window, cx| match msg["event"].as_str() {
-                        Some("disconnected") => window.remove_window(),
+                        Some("disconnected" | "request-close") => {
+                            if msg["event"] == "disconnected" {
+                                hub.client.disconnect();
+                            }
+                            if hub.allow_file_close(cx) {
+                                window.remove_window();
+                            } else {
+                                window.activate_window();
+                                if msg["event"] == "request-close" {
+                                    hub.client.submit("quit-refused", 0, Value::Null);
+                                }
+                            }
+                        }
                         Some("open") => {
                             window.activate_window();
                             hub.open(&s(&msg["page"]), cx);
@@ -220,7 +249,7 @@ impl Hub {
             .insert(self.serial, (deadline, op != "snapshot", Box::new(cb)));
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.refreshing {
+        if self.refreshing || !self.client.connected() {
             return;
         }
         self.refreshing = true;
@@ -273,9 +302,11 @@ impl Hub {
             .when_some(self.fields.get(key), |v, f| v.child(f.clone()))
     }
     fn begin(&mut self, name: &'static str, cx: &mut Context<Self>) {
-        self.fields.retain(|&key, _| key == "search-ssh");
+        self.fields
+            .retain(|&key, _| matches!(key, "search-ssh" | "search-tasks"));
         self.epoch += 1;
         self.modal = name;
+        self.inspection = None;
         self.confirm_box = None;
         self.note.clear();
         cx.notify();
@@ -304,7 +335,9 @@ impl Hub {
         cx.notify();
     }
     fn navigate(&mut self, page: usize, cx: &mut Context<Self>) {
-        self.filter = 0;
+        if page == 1 {
+            self.enter_tasks(cx);
+        }
         if page == NAV.len() - 1 {
             self.inbox(cx);
             return;
@@ -367,6 +400,7 @@ impl Hub {
                 "pairing" => self.pairing_dialog(cx),
                 "ssh" => self.ssh_dialog(cx),
                 "disk" => self.disk_dialog(cx),
+                "inspect" => self.inspection_panel(cx),
                 "site" => self.site_dialog(cx),
                 _ => self.choices(cx),
             };

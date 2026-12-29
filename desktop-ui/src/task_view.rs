@@ -1,0 +1,397 @@
+//! A bounded projection of the tray snapshot. A search must never change the
+//! stored receipt index used by Open and Reveal.
+use super::*;
+use gpui::ClipboardItem;
+
+const TASKS: usize = 10;
+const PATHS: usize = 3;
+const SEARCH: &str = "search-tasks";
+
+#[derive(Default)]
+pub(super) struct TaskView {
+    query: String,
+    filter: usize,
+    page: usize,
+    path_page: Option<(String, usize)>,
+    device: Option<(String, String)>,
+}
+
+fn items(data: &Value) -> &[Value] {
+    data.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn pending(t: &Value) -> bool {
+    matches!(t["state"].as_str(), Some("传输中" | "已暂停" | "排队中"))
+}
+
+fn needs_attention(t: &Value) -> bool {
+    t["state"] == "失败"
+        || t["state"] == "已取消"
+        || t["warning"].as_str().is_some_and(|w| !w.is_empty())
+}
+
+fn contains(value: &Value, q: &str) -> bool {
+    value.as_str().is_some_and(|s| s.to_lowercase().contains(q))
+}
+
+impl TaskView {
+    fn start(&mut self, filter: usize) {
+        self.filter = filter;
+        self.page = 0;
+        self.path_page = None;
+    }
+
+    fn matches(&self, t: &Value) -> bool {
+        if let Some((id, _)) = &self.device
+            && (t["deviceId"] != *id || t["direction"] == "in")
+        {
+            return false;
+        }
+        match self.filter {
+            1 => pending(t),
+            2 => t["direction"] == "in",
+            3 => t["direction"] != "in",
+            4 => needs_attention(t),
+            _ => true,
+        }
+    }
+
+    fn visible<'a>(&self, rows: &'a [Value], q: &str) -> Vec<(usize, &'a Value, bool)> {
+        rows.iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                if !self.matches(t) {
+                    return None;
+                }
+                let all = q.is_empty()
+                    || ["target", "detail", "state", "warning", "when"]
+                        .iter()
+                        .any(|key| contains(&t[*key], q));
+                (all || items(&t["paths"]).iter().any(|v| contains(v, q))).then_some((i, t, all))
+            })
+            .collect()
+    }
+}
+
+fn matching_paths<'a>(
+    t: &'a Value,
+    all: bool,
+    q: &'a str,
+) -> impl Iterator<Item = (usize, &'a Value)> {
+    items(&t["paths"])
+        .iter()
+        .enumerate()
+        .filter(move |(_, v)| all || contains(v, q))
+}
+
+impl Hub {
+    pub(super) fn enter_tasks(&mut self, cx: &mut Context<Self>) {
+        self.tasks = Default::default();
+        self.set(SEARCH, "", cx);
+        cx.observe(&self.fields[SEARCH], |h, field, cx| {
+            let query = field.read(cx).value().trim().to_lowercase();
+            if h.tasks.query != query {
+                h.tasks.query = query;
+                h.tasks.start(h.tasks.filter);
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn sent_to(&mut self, d: &Value, cx: &mut Context<Self>) {
+        self.navigate(1, cx);
+        self.tasks.device = Some((s(&d["id"]), s(&d["name"])));
+    }
+
+    pub(super) fn transfers(&self, cx: &mut Context<Self>) -> Div {
+        let q = self.tasks.query.as_str();
+        let view = &self.tasks;
+        let rows = view.visible(items(&self.data["tasks"]), q);
+        let pages = rows.len().div_ceil(TASKS).max(1);
+        let page = view.page.min(pages - 1);
+        let mut tabs = row().gap(px(7.));
+        for (i, label) in ["全部", "进行中", "已接收", "已发送", "需关注"]
+            .into_iter()
+            .enumerate()
+        {
+            if view.device.is_some() && matches!(i, 2 | 3) {
+                continue;
+            }
+            let selected = i == view.filter;
+            tabs = tabs.child(
+                action(("tab", i), cx, move |h, _, _| h.tasks.start(i))
+                    .px(px(9.))
+                    .h(px(34.))
+                    .border_1()
+                    .border_color(rgb(if selected { TEAL } else { BORDER }))
+                    .bg(rgb(if selected { 0xe3f3f0 } else { WHITE }))
+                    .child(text(label, 14., if selected { TEAL } else { INK })),
+            );
+        }
+        let mut body = list();
+        if let Some((_, name)) = &view.device {
+            body = body.child(
+                row()
+                    .gap(px(10.))
+                    .child(
+                        strong(format!("发往 {name}"), 15.)
+                            .min_w_0()
+                            .flex_1()
+                            .truncate(),
+                    )
+                    .child(button("all-devices", "全部设备", cx, |h, _, cx| {
+                        h.enter_tasks(cx)
+                    })),
+            );
+        }
+        let search = row()
+            .gap(px(10.))
+            .child(text("设备、文件名或路径", 13., QUIET))
+            .child(self.field(SEARCH, "", cx).flex_1())
+            .when(!q.is_empty(), |v| {
+                v.child(button("clear-task-search", "清空", cx, |h, _, cx| {
+                    let device = h.tasks.device.take();
+                    let filter = h.tasks.filter;
+                    h.enter_tasks(cx);
+                    h.tasks.device = device;
+                    h.tasks.start(filter);
+                }))
+            });
+        tabs = tabs
+            .child(div().flex_1())
+            .child(text(format!("共 {} 条", rows.len()), 13., QUIET));
+        if pages > 1 {
+            if page > 0 {
+                tabs = tabs.child(button("tasks-prev", "上一页", cx, move |h, _, _| {
+                    h.tasks.page = page - 1
+                }));
+            }
+            tabs = tabs.child(text(format!("{} / {pages}", page + 1), 13., QUIET));
+            if page + 1 < pages {
+                tabs = tabs.child(button("tasks-next", "下一页", cx, move |h, _, _| {
+                    h.tasks.page = page + 1
+                }));
+            }
+        }
+        body = body.child(tabs).child(search);
+        if rows.is_empty() {
+            return body.child(surface().child(text(
+                if q.is_empty() {
+                    "暂无符合条件的传输记录"
+                } else {
+                    "未在当前记录及路径预览中找到匹配项"
+                },
+                14.,
+                QUIET,
+            )));
+        }
+        for (i, t, all) in rows.into_iter().skip(page * TASKS).take(TASKS) {
+            let incoming = t["direction"] == "in";
+            let queued = t["state"] == "排队中";
+            let paused = t["state"] == "已暂停";
+            let active = t["state"] == "传输中";
+            let mut head = row()
+                .gap(px(10.))
+                .child(
+                    strong(
+                        format!(
+                            "{}  {}",
+                            if incoming { "来自" } else { "发往" },
+                            s(&t["target"])
+                        ),
+                        15.,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+                )
+                .child(text(s(&t["when"]), 12., QUIET))
+                .child(text(
+                    s(&t["state"]),
+                    14.,
+                    if matches!(t["state"].as_str(), Some("失败" | "已取消")) {
+                        0xb33730
+                    } else {
+                        TEAL
+                    },
+                ));
+            if t["canPause"] == true || paused {
+                let args = json!({"index":t["index"]});
+                head = head.child(button(
+                    ("pause", i),
+                    if paused { "继续传输" } else { "暂停" },
+                    cx,
+                    move |h, _, cx| {
+                        h.run(if paused { "resume" } else { "pause" }, args.clone(), cx)
+                    },
+                ));
+            }
+            if active || paused || queued {
+                let args = json!({"index":t["index"]});
+                head = head.child(button(("cancel", i), "取消", cx, move |h, _, cx| {
+                    h.run("cancel", args.clone(), cx)
+                }));
+            }
+            let mut card = surface().gap(px(9.)).child(head);
+            if active || paused {
+                let fraction =
+                    (t["progress"].as_f64().unwrap_or_default() / 100.).clamp(0., 1.) as f32;
+                card = card.child(
+                    div()
+                        .w_full()
+                        .bg(rgb(BORDER))
+                        .rounded_full()
+                        .h(px(6.))
+                        .child(
+                            div()
+                                .h_full()
+                                .bg(rgb(TEAL))
+                                .rounded_full()
+                                .w(gpui::relative(fraction)),
+                        ),
+                );
+            }
+            if items(&t["paths"]).is_empty() {
+                card = card.child(text(s(&t["detail"]), 13., QUIET))
+            }
+
+            let key = format!("{}-{}", incoming, s(&t["id"]));
+            let count = if all {
+                items(&t["paths"]).len()
+            } else {
+                matching_paths(t, false, q).count()
+            };
+            let path_pages = count.div_ceil(PATHS).max(1);
+            let index = view
+                .path_page
+                .as_ref()
+                .filter(|(id, _)| *id == key)
+                .map(|(_, p)| *p)
+                .unwrap_or(0)
+                .min(path_pages - 1);
+            for (j, item) in matching_paths(t, all, q).skip(index * PATHS).take(PATHS) {
+                let path = s(item);
+                let copied = path.clone();
+                let id = |action: &str| SharedString::from(format!("task-{i}-{j}-{action}"));
+                let mut entry = row()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .pt(px(10.))
+                    .gap(px(7.))
+                    .child(
+                        column()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                strong(
+                                    path.rsplit(['/', '\\']).next().unwrap_or("").to_owned(),
+                                    14.,
+                                )
+                                .truncate(),
+                            )
+                            .child(text(path.clone(), 13., QUIET).truncate()),
+                    )
+                    .child(button(id("copy"), "复制路径", cx, move |h, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                        h.note = "已复制路径".into();
+                    }));
+                if incoming {
+                    for (action, label, folder) in
+                        [("locate", "定位", true), ("open", "打开", false)]
+                    {
+                        let args = json!({"record":t["id"],"index":j,"folder":folder});
+                        entry = entry.child(button(id(action), label, cx, move |h, _, cx| {
+                            h.run("openReceived", args.clone(), cx)
+                        }));
+                    }
+                } else if self.data["standalone"] != true {
+                    let task = json!({"deviceId":t["deviceId"],"id":t["id"],"target":t["target"]});
+                    entry = entry.child(button(
+                        id("remote"),
+                        "查看远程目录",
+                        cx,
+                        move |h, _, cx| h.browse_remote(task.clone(), path.clone(), cx),
+                    ));
+                }
+                card = card.child(entry);
+            }
+
+            if path_pages > 1 {
+                let total = t["pathCount"]
+                    .as_u64()
+                    .unwrap_or(items(&t["paths"]).len() as u64);
+                let prev = key.clone();
+                let mut nav = row().gap(px(8.)).child(
+                    text(
+                        format!(
+                            "{}–{} / {count} 项  ·  整批 {total} 项",
+                            index * PATHS + 1,
+                            ((index + 1) * PATHS).min(count)
+                        ),
+                        13.,
+                        QUIET,
+                    )
+                    .flex_1(),
+                );
+                if index > 0 {
+                    nav = nav.child(button(
+                        ("paths-prev", i),
+                        "上一组",
+                        cx,
+                        move |h, _, _| h.tasks.path_page = Some((prev.clone(), index - 1)),
+                    ));
+                }
+                if index + 1 < path_pages {
+                    nav = nav.child(button(
+                        ("paths-next", i),
+                        "下一组",
+                        cx,
+                        move |h, _, _| h.tasks.path_page = Some((key.clone(), index + 1)),
+                    ));
+                }
+                card = card.child(nav);
+            }
+            if let Some(warning) = t["warning"].as_str() {
+                card = card.child(text(warning.to_owned(), 13., 0xb85a13))
+            }
+            body = body.child(card);
+        }
+        body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selecting_visible_path_keeps_receipt_index() {
+        let rows =
+            json!([{"direction":"in","target":"Lab","paths":["a","b","c","目录/结果.XLSX"]}]);
+        let view = TaskView::default();
+        let hits = view.visible(items(&rows), "结果.xlsx");
+        let (_, t, all) = hits[0];
+        assert_eq!(matching_paths(t, all, "结果.xlsx").next().unwrap().0, 3);
+        assert!(view.visible(items(&rows), "lab")[0].2);
+    }
+
+    #[test]
+    fn scoped_tasks_use_identity_and_show_paused_or_partial() {
+        let rows = json!([
+            {"deviceId":"a","direction":"out","state":"排队中"},
+            {"deviceId":"a","direction":"out","state":"已暂停"},
+            {"deviceId":"a","direction":"out","state":"完成","warning":"部分送达"},
+            {"deviceId":"b","direction":"out","state":"失败"},
+            {"deviceId":"a","direction":"in","state":"已接收"}]);
+        let mut view = TaskView {
+            device: Some(("a".into(), "demo".into())),
+            ..Default::default()
+        };
+        view.start(1);
+        assert_eq!(view.visible(items(&rows), "").len(), 2);
+        view.start(4);
+        assert_eq!(view.visible(items(&rows), "")[0].0, 2);
+        view.device = None;
+        assert_eq!(view.visible(items(&rows), "").len(), 2);
+    }
+}

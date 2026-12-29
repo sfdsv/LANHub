@@ -1,7 +1,7 @@
 //! Local disk workspace. The render path only reads in-memory snapshots.
 //! File enumeration, volume queries and cleanup run on dedicated workers.
 use super::*;
-use crate::usage::{Entry, Progress, Summary, Volume};
+use crate::usage::{CacheKind, Entry, Progress, Summary, Volume};
 use crate::usage_cache::{self, Estimates};
 use gpui::{PathPromptOptions, relative};
 use std::{
@@ -39,6 +39,7 @@ struct Snapshot {
     estimates: Estimates,
     created: Instant,
     restored: bool,
+    dirty: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,6 +84,36 @@ pub(super) struct Analyzer {
     recent: VecDeque<Snapshot>,
     selected: Vec<Entry>,
     message: String,
+    search: Option<Entity<input::TextInput>>,
+    name_filter: String,
+}
+
+fn cache_label(kind: CacheKind) -> &'static str {
+    match kind {
+        CacheKind::Bytecode => "Python 字节码",
+        CacheKind::Thumbnails => "缩略图缓存",
+        CacheKind::Shaders => "图形着色器缓存",
+        CacheKind::Pip => "pip 下载缓存",
+        CacheKind::CargoRegistry => "Cargo 下载缓存",
+        CacheKind::CargoBuild => "Rust 构建产物（仅可回收）",
+        CacheKind::None => "",
+    }
+}
+
+// Search only the bounded, in-memory directory listing. Preserve its current sort order.
+fn matching_indices(rows: &[Entry], query: &str) -> Vec<usize> {
+    let query = query.to_lowercase();
+    rows.iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            e.path
+                .file_name()?
+                .to_string_lossy()
+                .to_lowercase()
+                .contains(&query)
+                .then_some(i)
+        })
+        .collect()
 }
 
 fn home() -> PathBuf {
@@ -203,6 +234,7 @@ impl Snapshot {
             finished: HashSet::new(),
             created: Instant::now(),
             restored: false,
+            dirty: false,
         };
         if !complete {
             result.sort_preview();
@@ -212,6 +244,13 @@ impl Snapshot {
 
     fn ready(&self, e: &Entry) -> bool {
         self.complete || !e.is_dir || self.finished.contains(&e.path) || self.view.tab == 2
+    }
+    fn needs_preview(&self) -> bool {
+        !self.paused && (self.dirty || self.created.elapsed() >= REUSE_FOR)
+    }
+
+    fn may_clean(&self) -> bool {
+        !self.dirty && self.data.progress.untracked == 0
     }
 
     fn sort_preview(&mut self) {
@@ -234,6 +273,10 @@ impl Snapshot {
         if rows.is_empty() {
             return;
         }
+        // Cancellation can deliver a final partial batch without its counters.
+        if rows.iter().any(|e| e.approximate) {
+            self.data.progress.untracked = self.data.progress.untracked.max(1);
+        }
         let mut changed: HashMap<_, _> = rows.into_iter().map(|e| (e.path.clone(), e)).collect();
         for e in &mut self.data.children {
             if let Some(updated) = changed.remove(&e.path) {
@@ -245,6 +288,7 @@ impl Snapshot {
     }
 
     fn measure_one(&mut self, summary: &Summary) {
+        self.data.progress.untracked = self.data.progress.untracked.max(summary.progress.untracked);
         if let Some(e) = self
             .data
             .children
@@ -259,6 +303,7 @@ impl Snapshot {
             e.files = p.files;
             e.dirs = p.dirs.saturating_add(1);
             e.errors = p.errors;
+            e.approximate = p.untracked > 0;
         }
         for (existing, more) in [
             (&mut self.data.largest, &summary.largest),
@@ -294,10 +339,26 @@ impl Analyzer {
     }
     fn keep_recent(&mut self, result: Snapshot) {
         self.recent.retain(|v| v.data.root != result.data.root);
+        if result.dirty {
+            return;
+        }
         if self.recent.len() >= HISTORY {
             self.recent.pop_front();
         }
         self.recent.push_back(result);
+    }
+
+    // Hard links can span siblings, so updating one row cannot repair a full
+    // ancestor total. Recompute it only when the user navigates back to it.
+    fn invalidate(&mut self, path: &Path) {
+        let related =
+            |s: &Snapshot| path.starts_with(&s.data.root) || s.data.root.starts_with(path);
+        self.recent.retain(|s| !related(s));
+        for s in &mut self.history {
+            if related(s) {
+                s.dirty = true;
+            }
+        }
     }
 
     fn display(&mut self, next: Snapshot) {
@@ -334,7 +395,7 @@ impl Analyzer {
     // repaint or a return to the sidebar tab must never undo an explicit stop.
     fn auto_target(&self) -> Option<PathBuf> {
         let result = self.snapshot.as_ref()?;
-        (!result.complete && !result.paused && self.job.is_none() && !self.picking)
+        (!result.complete && !result.paused && !result.dirty && self.job.is_none() && !self.picking)
             .then(|| result.data.root.clone())
     }
 
@@ -361,6 +422,8 @@ impl Analyzer {
             self.cancel_scan();
             if let Some(current) = self.snapshot.take() {
                 if !previous.complete
+                    && !previous.dirty
+                    && !current.dirty
                     && current.complete
                     && current.data.root.parent() == Some(&previous.data.root)
                 {
@@ -397,6 +460,38 @@ impl Analyzer {
 }
 
 impl Hub {
+    fn reset_disk_filter(&mut self, cx: &mut Context<Self>) {
+        let field = cx.new(|cx| input::TextInput::new(String::new(), cx));
+        cx.observe(&field, |h, field, cx| {
+            let state = &mut h.analyzer;
+            if state.search.as_ref() != Some(&field) {
+                return;
+            }
+            let query = field.read(cx).value();
+            if query != state.name_filter {
+                state.name_filter = query;
+                state.change_view(|view| view.page = 0);
+                state.selected.clear();
+                cx.notify();
+            }
+        })
+        .detach();
+        self.analyzer.search = Some(field);
+        self.analyzer.name_filter.clear();
+    }
+
+    fn analyzer_back(&mut self, cx: &mut Context<Self>) {
+        self.analyzer.back();
+        self.reset_disk_filter(cx);
+        if let Some(previous) = &self.analyzer.snapshot
+            && previous.needs_preview()
+        {
+            self.preview(previous.data.root.clone(), false, cx);
+        } else {
+            self.analyze_visible_directory(cx);
+        }
+    }
+
     pub(super) fn enter_analyzer(&mut self, cx: &mut Context<Self>) {
         let state = &mut self.analyzer;
         if state.job.is_some() || state.checking {
@@ -485,6 +580,10 @@ impl Hub {
         if state.picking || state.job.as_ref().is_some_and(|j| j.mode == Mode::Cleanup) {
             return;
         }
+        if state.search.is_none() || state.snapshot.as_ref().is_none_or(|s| s.data.root != path) {
+            self.reset_disk_filter(cx);
+        }
+        let state = &mut self.analyzer;
         if allow_memory
             && let Some(i) = state
                 .recent
@@ -600,6 +699,9 @@ impl Hub {
         if mode != Mode::Cleanup {
             state.selected.clear();
         }
+        if matches!(mode, Mode::All | Mode::Single) {
+            state.invalidate(&path);
+        }
         if mode == Mode::All
             && let Some(result) = state.snapshot.as_mut()
         {
@@ -645,6 +747,8 @@ impl Hub {
                                 job.elapsed = elapsed;
                             }
                             if let Some(result) = state.snapshot.as_mut() {
+                                result.data.progress.untracked =
+                                    result.data.progress.untracked.max(p.untracked);
                                 result.merge(batch);
                             }
                         }
@@ -708,7 +812,15 @@ impl Hub {
 
     fn confirm_cleanup(&mut self, permanent: bool, cx: &mut Context<Self>) {
         let selected = &self.analyzer.selected;
-        if selected.is_empty() || self.analyzer.job.is_some() {
+        if selected.is_empty()
+            || self.analyzer.job.is_some()
+            || !self
+                .analyzer
+                .snapshot
+                .as_ref()
+                .is_some_and(Snapshot::may_clean)
+            || permanent && !selected.iter().all(cleanup::can_purge)
+        {
             return;
         }
         let title = if permanent {
@@ -919,18 +1031,24 @@ impl Hub {
         let refresh = path.clone();
         let measure = path.clone();
         let state = &self.analyzer;
+        let parent = path.parent().map(Path::to_owned);
+        let back_is_parent = state
+            .history
+            .back()
+            .is_some_and(|s| parent.as_ref() == Some(&s.data.root));
         let header = row()
             .gap(px(7.))
-            .when(!state.history.is_empty(), |r| {
+            .when(!state.history.is_empty() && !back_is_parent, |r| {
                 r.child(button("result-back", "‹  返回", cx, |h, _, cx| {
-                    h.analyzer.back();
-                    if let Some(previous) = &h.analyzer.snapshot
-                        && !previous.paused
-                        && previous.created.elapsed() >= REUSE_FOR
-                    {
-                        h.preview(previous.data.root.clone(), false, cx);
+                    h.analyzer_back(cx)
+                }))
+            })
+            .when_some(parent, |r, parent| {
+                r.child(button("result-parent", "上一级", cx, move |h, _, cx| {
+                    if back_is_parent {
+                        h.analyzer_back(cx);
                     } else {
-                        h.analyze_visible_directory(cx);
+                        h.scan_path(parent.clone(), cx);
                     }
                 }))
             })
@@ -1006,7 +1124,10 @@ impl Hub {
                 "刷新分析",
                 cx,
                 move |h, _, cx| {
-                    h.analyzer.recent.clear();
+                    h.analyzer.invalidate(&refresh);
+                    if let Some(current) = &mut h.analyzer.snapshot {
+                        current.dirty = true;
+                    }
                     h.preview(refresh.clone(), false, cx)
                 },
             ));
@@ -1022,6 +1143,19 @@ impl Hub {
             .gap(px(7.))
             .child(header)
             .child(meta)
+            .when(result.dirty, |v| {
+                v.child(text(
+                    "子目录已更新，当前快照已过期。请刷新分析后再清理。",
+                    13.,
+                    WARNING,
+                ))
+            })
+            .when(progress.untracked > 0, |v| {
+                v.child(text(
+                "部分统计 · 硬链接未能全部去重，显示值可能偏高。请进入较小目录重新统计后再清理。",
+                13., WARNING,
+            ))
+            })
             .child(
                 row()
                     .gap(px(9.))
@@ -1061,7 +1195,7 @@ impl Hub {
     fn selection_bar(&self, cx: &mut Context<Self>, id: usize) -> Div {
         let entries = &self.analyzer.selected;
         let bytes = entries.iter().fold(0u64, |b, e| b.saturating_add(e.bytes));
-        let only_caches = entries.iter().all(|e| e.is_dir && !e.kind.is_empty());
+        let only_caches = entries.iter().all(cleanup::can_purge);
         row()
             .flex_wrap()
             .gap(px(6.))
@@ -1112,11 +1246,13 @@ impl Hub {
             .as_ref()
             .is_some_and(|job| job.path == entry.path);
         let selectable = computed
+            && result.may_clean()
+            && !entry.approximate
             && entry.errors == 0
             && self.analyzer.job.is_none()
             && entry.path.starts_with(home)
             && entry.path != home
-            && (!entry.is_dir || !entry.kind.is_empty());
+            && (!entry.is_dir || entry.kind != CacheKind::None);
         let check = row()
             .size(px(25.))
             .justify_center()
@@ -1154,8 +1290,12 @@ impl Hub {
                 .unwrap_or_else(|| "待统计   ·   点击进入并自动分析".to_owned())
         } else if entry.errors > 0 {
             format!("部分统计   ·   {} 项读取失败", entry.errors)
-        } else if !entry.kind.is_empty() {
-            format!("{}   ·   {}", entry.kind, compact(&entry.path, 54))
+        } else if entry.kind != CacheKind::None {
+            format!(
+                "{}   ·   {}",
+                cache_label(entry.kind),
+                compact(&entry.path, 54)
+            )
         } else if entry.is_dir {
             format!(
                 "{} 个文件   ·   {} 个子目录",
@@ -1281,10 +1421,14 @@ impl Hub {
 impl Hub {
     fn breakdown(&self, result: &Snapshot, cx: &mut Context<Self>) -> Div {
         let rows = result.rows();
-        let pages = result.page_count();
+        let query = self.analyzer.name_filter.trim();
+        let filtered =
+            (result.view.tab == 0 && !query.is_empty()).then(|| matching_indices(rows, query));
+        let count = filtered.as_ref().map_or(rows.len(), Vec::len);
+        let pages = count.div_ceil(PAGE).max(1);
         let page = result.view.page.min(pages - 1);
         let start = page * PAGE;
-        let limit = (start + PAGE).min(rows.len());
+        let limit = (start + PAGE).min(count);
         let reverse = result.view.reverse;
         let mut tabs = row().gap(px(5.)).flex_wrap();
         for (index, title) in TABS.into_iter().enumerate() {
@@ -1303,7 +1447,28 @@ impl Hub {
                 .child(text(title, 14., if selected { WHITE } else { INK })),
             );
         }
-        tabs = tabs.child(spacer()).child(
+        if result.view.tab == 0
+            && let Some(field) = &self.analyzer.search
+        {
+            tabs = tabs
+                .child(spacer())
+                .child(text("筛选本层", 13., QUIET))
+                .child(div().w(px(155.)).min_w_0().child(field.clone()))
+                .when(filtered.is_some(), |v| {
+                    v.child(
+                        action("disk-filter-clear", cx, |h, _, cx| {
+                            h.reset_disk_filter(cx);
+                            h.analyzer.change_view(|v| v.page = 0);
+                            h.analyzer.selected.clear();
+                        })
+                        .p(px(5.))
+                        .child(text("清空", 13., TEAL)),
+                    )
+                });
+        } else {
+            tabs = tabs.child(spacer());
+        }
+        tabs = tabs.child(
             action("analysis-sort", cx, |h, _, _| {
                 h.analyzer.change_view(|view| {
                     view.reverse = !view.reverse;
@@ -1316,7 +1481,7 @@ impl Hub {
         );
         let guide = match result.view.tab {
             0 if result.data.omitted > 0 => format!(
-                "展示 {} 项，另有 {} 项未显示。分析完成后按占用排名。",
+                "本层仅筛选已列出的 {} 项，另有 {} 项未显示。分析完成后按占用排名。",
                 rows.len(),
                 result.data.omitted
             ),
@@ -1332,7 +1497,7 @@ impl Hub {
                 "仅含已统计的项目。点击「统计全部」获取整个目录的结果。".into()
             }
             1 => "列出占用最多的 100 个文件。普通文件只能移入回收站。".into(),
-            _ => "仅列出可识别的缓存与构建目录，清理前会再次核验内容。".into(),
+            _ => "Rust 构建目录仅可移入回收站。清理缓存前会再次核验内容。".into(),
         };
         let mut card = surface()
             .gap(px(6.))
@@ -1341,9 +1506,10 @@ impl Hub {
         if !self.analyzer.selected.is_empty() {
             card = card.child(self.selection_bar(cx, 0));
         }
-        if rows.is_empty() {
+        if count == 0 {
             let label = match result.view.tab {
                 1 | 2 if !result.complete => "当前层尚未完整统计。",
+                0 if filtered.is_some() => "本层已列出的项目中没有匹配的名称。",
                 0 => "目录为空，或没有可读取的项目。",
                 1 => "没有可列出的文件。",
                 _ => "此位置没有识别到可清理的缓存。",
@@ -1353,7 +1519,8 @@ impl Hub {
         let home = home();
         let mut items = column();
         for pos in start..limit {
-            let idx = if reverse { rows.len() - 1 - pos } else { pos };
+            let pos = if reverse { count - 1 - pos } else { pos };
+            let idx = filtered.as_ref().map_or(pos, |indices| indices[pos]);
             items = items.child(self.usage_row(&rows[idx], idx, result, &home, cx));
         }
         card = card.child(items.flex_shrink_0());
@@ -1365,7 +1532,7 @@ impl Hub {
                 .mt(px(5.))
                 .gap(px(7.))
                 .child(text(
-                    format!("第 {}–{} 项，共 {} 项", start + 1, limit, rows.len()),
+                    format!("第 {}–{} 项，共 {} 项", start + 1, limit, count),
                     13.,
                     QUIET,
                 ))
@@ -1534,6 +1701,68 @@ mod tests {
             assert!(result.restored && result.complete);
             assert_eq!(result.data.progress.files, 1);
             assert!(state.auto_target().is_none());
+        });
+    }
+
+    #[test]
+    fn refreshing_a_leaf_invalidates_all_ancestor_totals_until_revisited() {
+        with_layers(|root, child, leaf| {
+            let mut state = Analyzer::default();
+            let full = |path: &Path| {
+                Snapshot::new(
+                    usage::scan(path, &AtomicBool::new(false), |_| {}).unwrap(),
+                    Duration::ZERO,
+                    true,
+                    Estimates::new(),
+                )
+            };
+            state.remember(full(root));
+            state.remember(full(child));
+            state.remember(preview(leaf));
+            state.keep_recent(full(root));
+            std::fs::write(leaf.join("extra"), b"new file").unwrap();
+            state.invalidate(leaf);
+            assert!(state.recent.is_empty());
+            state.remember(preview(leaf));
+            for ancestor in [child, root] {
+                state.back();
+                let snapshot = state.snapshot.as_ref().unwrap();
+                assert!(snapshot.needs_preview());
+                assert!(!snapshot.may_clean());
+                assert_eq!(snapshot.data.root, ancestor);
+                state.remember(preview(ancestor));
+                assert_eq!(state.auto_target().as_deref(), Some(ancestor));
+                state.remember(full(ancestor));
+                let refreshed = state.snapshot.as_ref().unwrap();
+                assert!(!refreshed.needs_preview());
+                assert!(refreshed.may_clean());
+                assert_eq!(refreshed.data.progress.files, 2);
+            }
+        });
+    }
+
+    #[test]
+    fn layer_filter_matches_names_only_and_partial_counts_block_cleanup() {
+        with_layers(|_, child, leaf| {
+            std::fs::write(child.join("Report结果.txt"), b"two").unwrap();
+            let mut snapshot = preview(child);
+            let rows = snapshot.rows();
+            assert_eq!(matching_indices(rows, "结果"), vec![0, 1]);
+            assert_eq!(matching_indices(rows, "repORT"), vec![1]);
+            assert!(matching_indices(rows, "项目").is_empty());
+            let mut summary = usage::shallow(leaf).unwrap();
+            summary.progress.untracked = 1;
+            snapshot.measure_one(&summary);
+            assert!(!snapshot.may_clean());
+            assert!(
+                snapshot
+                    .data
+                    .children
+                    .iter()
+                    .find(|e| e.path == leaf)
+                    .unwrap()
+                    .approximate
+            );
         });
     }
 

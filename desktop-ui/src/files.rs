@@ -2,7 +2,7 @@
 //! Listing, authentication, uploads and downloads never run on the GPUI thread.
 use super::*;
 use crate::sites::Site;
-use gpui::PathPromptOptions;
+use gpui::{ClipboardItem, PathPromptOptions};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -39,13 +39,44 @@ pub(super) struct Browser {
     site: Option<Site>,
     password: Arc<String>,
     folder: String,
-    entries: Rows,
+    entries: Arc<Rows>,
+    search: Option<Entity<input::TextInput>>,
+    query: String,
+    matches: Option<Vec<usize>>,
+    filtering: Option<gpui::Task<()>>,
     page: usize,
     sites_page: usize,
     busy: Option<Running>,
     feedback: String,
     error: String,
     picker: bool,
+}
+
+impl Browser {
+    fn count(&self) -> usize {
+        self.matches.as_ref().map_or(self.entries.len(), Vec::len)
+    }
+
+    fn clamp_page(&mut self) {
+        self.page = self.page.min(self.count().saturating_sub(1) / PER_PAGE);
+    }
+
+    /// Keep the original directory indices for every action on a filtered page.
+    fn page_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        (self.page * PER_PAGE..self.count())
+            .take(PER_PAGE)
+            .map(|i| self.matches.as_ref().map_or(i, |indices| indices[i]))
+    }
+}
+
+fn matching_names(entries: &Rows, query: &str) -> Vec<usize> {
+    let needle = query.to_lowercase();
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _, _))| name.to_lowercase().contains(&needle))
+        .map(|(index, _)| index)
+        .collect()
 }
 
 fn join(folder: &str, name: &str) -> String {
@@ -117,22 +148,100 @@ fn work(site: &Site, password: &str, op: Work, stop: &AtomicBool) -> anyhow::Res
     }
 }
 
+fn sftp_site(device: &Value, inbox: bool) -> Site {
+    let host = s(&device["host"]);
+    let name = device["name"].as_str().unwrap_or(&host).to_owned();
+    // Let the connected SFTP server resolve ~, relative paths and drive letters
+    // using the same home directory as the transfer worker.
+    let folder = if inbox {
+        device["folder"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("~/LANHub")
+    } else {
+        "~"
+    };
+    Site {
+        name,
+        protocol: "sftp".into(),
+        host,
+        user: s(&device["user"]),
+        port: device["port"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .unwrap_or_default(),
+        folder: folder.into(),
+    }
+}
+
 impl Hub {
     pub(super) fn open_sftp(&mut self, device: Value, cx: &mut Context<Self>) {
-        let host = s(&device["host"]);
-        let name = device["name"].as_str().unwrap_or(&host).to_owned();
-        let site = Site {
-            name,
-            protocol: "sftp".into(),
-            host,
-            user: s(&device["user"]),
-            port: device["port"]
-                .as_u64()
-                .and_then(|n| u16::try_from(n).ok())
-                .unwrap_or_default(),
-            folder: "~".into(),
-        };
-        self.connect_site(site, cx);
+        self.connect_site(sftp_site(&device, false), cx);
+    }
+
+    pub(super) fn open_inbox_sftp(&mut self, device: Value, cx: &mut Context<Self>) {
+        self.connect_site(sftp_site(&device, true), cx);
+    }
+
+    fn reset_remote_search(&mut self, cx: &mut Context<Self>) {
+        let field = cx.new(|cx| input::TextInput::new(String::new(), cx));
+        cx.observe(&field, |hub, field, cx| {
+            let b = &mut hub.browser;
+            if b.search.as_ref() != Some(&field) {
+                return;
+            }
+            let query = field.read(cx).value();
+            if b.query != query {
+                b.query = query;
+                b.page = 0;
+                hub.filter_remote_names(cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        let b = &mut self.browser;
+        b.search = Some(field);
+        b.query.clear();
+        b.page = 0;
+        b.matches = None;
+        b.filtering = None;
+    }
+
+    /// No network requests or full-directory scans while rendering. A replaced
+    /// task cannot install indices from an older listing after a refresh.
+    fn filter_remote_names(&mut self, cx: &mut Context<Self>) {
+        let b = &mut self.browser;
+        b.filtering = None;
+        b.matches = None;
+        if b.query.is_empty() || b.entries.is_empty() {
+            b.clamp_page();
+            return;
+        }
+        // Small listings can update in the same frame without flashing a
+        // loading state for each keystroke. Larger scans stay off the UI.
+        if b.entries.len() <= 128 {
+            b.matches = Some(matching_names(&b.entries, &b.query));
+            b.clamp_page();
+            return;
+        }
+        let entries = Arc::clone(&b.entries);
+        let query = b.query.clone();
+        let scan = cx.background_spawn(async move {
+            let indices = matching_names(&entries, &query);
+            (entries, query, indices)
+        });
+        b.filtering = Some(cx.spawn(async move |this, cx| {
+            let (entries, query, indices) = scan.await;
+            let _ = this.update(cx, |hub, cx| {
+                let b = &mut hub.browser;
+                if Arc::ptr_eq(&entries, &b.entries) && query == b.query {
+                    b.matches = Some(indices);
+                    b.clamp_page();
+                    b.filtering = None;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     pub(super) fn allow_file_close(&mut self, cx: &mut Context<Self>) -> bool {
@@ -143,6 +252,17 @@ impl Hub {
         }
         if self.browser.busy.as_ref().is_some_and(|job| job.transfer) {
             self.note = "远程文件传输进行中，请等待完成或在「远程文件」取消。".into();
+            cx.notify();
+            return false;
+        }
+        if self.data["standalone"] == true
+            && self.client.connected()
+            && self.data["tasks"]
+                .as_array()
+                .is_some_and(|tasks| tasks.iter().any(|t| t["state"] == "已暂停"))
+        {
+            self.open("tasks", cx);
+            self.note = "独立窗口关闭后会丢失暂停任务，请先在「传输任务」中继续或取消。".into();
             cx.notify();
             return false;
         }
@@ -215,12 +335,17 @@ impl Hub {
                 let mut refresh = None;
                 match reply {
                     Ok(Done::Listed(dir, entries)) => {
-                        if b.folder != dir {
-                            b.page = 0;
-                        }
+                        let changed = b.folder != dir;
                         b.folder = dir;
-                        b.page = b.page.min(entries.len().saturating_sub(1) / PER_PAGE);
-                        b.entries = entries;
+                        b.entries = Arc::new(entries);
+                        if changed {
+                            b.feedback.clear();
+                            h.reset_remote_search(cx);
+                        } else {
+                            h.filter_remote_names(cx);
+                        }
+                        cx.notify();
+                        return;
                     }
                     Ok(Done::Uploaded(remote)) => {
                         b.feedback = format!("已上传到 {remote}");
@@ -464,19 +589,37 @@ impl Hub {
                             }))
                         }),
                 )
-                .child(text(
-                    if b.folder.is_empty() {
-                        site.folder.clone()
-                    } else {
-                        b.folder.clone()
-                    },
-                    14.,
-                    TEAL,
-                ))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(
+                            text(
+                                if b.folder.is_empty() {
+                                    site.folder.clone()
+                                } else {
+                                    b.folder.clone()
+                                },
+                                14.,
+                                TEAL,
+                            )
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                        )
+                        .when(!b.folder.is_empty(), |v| {
+                            v.child(button("copy-dir", "复制路径", cx, |h, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    h.browser.folder.clone(),
+                                ));
+                                h.note = "已复制当前目录路径".into();
+                            }))
+                        }),
+                )
                 .when(idle && !b.folder.is_empty(), |v| {
                     v.child(
                         row()
                             .gap(px(8.))
+                            .flex_wrap()
                             .when(b.folder != "/", |v| {
                                 v.child(button("up-dir", "上一级", cx, |h, _, cx| {
                                     h.change_dir(parent(&h.browser.folder), cx)
@@ -542,20 +685,43 @@ impl Hub {
         if b.folder.is_empty() {
             return body;
         }
-        let total = b.entries.len();
-        body = body.child(self.file_pager(false, total, cx));
+        let total = b.count();
+        body = body.child(
+            row()
+                .gap(px(8.))
+                .flex_wrap()
+                .child(text("筛选名称", 13., QUIET))
+                .when_some(b.search.as_ref(), |v, search| {
+                    v.child(div().flex_1().min_w(px(116.)).child(search.clone()))
+                })
+                .when(!b.query.is_empty(), |v| {
+                    v.child(button("clear-file-search", "清空", cx, |h, _, cx| {
+                        h.reset_remote_search(cx)
+                    }))
+                })
+                .when(b.filtering.is_none(), |v| {
+                    v.child(self.file_pager(false, total, cx))
+                }),
+        );
+        if b.filtering.is_some() {
+            return body.child(text("正在筛选…", 14., QUIET));
+        }
         if total == 0 {
-            return body.child(text("目录为空。", 14., QUIET));
+            return body.child(text(
+                if b.entries.is_empty() {
+                    "目录为空。"
+                } else {
+                    "当前目录没有匹配的文件或文件夹。"
+                },
+                14.,
+                QUIET,
+            ));
         }
         let mut table = surface().py(px(6.));
-        for (i, (name, dir, size)) in b
-            .entries
-            .iter()
-            .enumerate()
-            .skip(b.page * PER_PAGE)
-            .take(PER_PAGE)
-        {
+        for i in b.page_indices() {
+            let (name, dir, size) = &b.entries[i];
             let item = name.clone();
+            let full_path = join(&b.folder, name);
             let folder = *dir;
             table = table.child(
                 row()
@@ -577,6 +743,15 @@ impl Hub {
                         },
                         13.,
                         QUIET,
+                    ))
+                    .child(button(
+                        ("copy-remote-path", i),
+                        "复制路径",
+                        cx,
+                        move |h, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(full_path.clone()));
+                            h.note = "已复制远程路径".into();
+                        },
                     ))
                     .when(idle, |v| {
                         v.child(button(
@@ -608,6 +783,58 @@ fn valid_download_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbox_uses_the_transfer_folder_and_preserves_ssh_options() {
+        let mut d = json!({"name":"lab", "host":"lab-ssh", "user":"it", "port":2222});
+        assert_eq!(sftp_site(&d, true).folder, "~/LANHub");
+        for folder in ["~", "~/下载", "publish/目录", "/data/inbox", r"D:\接收"] {
+            d["folder"] = json!(folder);
+            let site = sftp_site(&d, true);
+            assert_eq!(site.host, "lab-ssh");
+            assert_eq!(site.port, 2222);
+            assert_eq!(site.user, "it");
+            assert_eq!(site.folder, folder);
+            assert_eq!(sftp_site(&d, false).folder, "~");
+        }
+    }
+
+    #[test]
+    fn filtered_page_uses_original_names_and_clamps_after_refresh() {
+        let entries: Rows = (0..45)
+            .map(|i| {
+                let name = if i % 2 == 0 {
+                    format!("版本-{i}.Zip")
+                } else {
+                    format!("readme-{i}")
+                };
+                (name, i == 0, i as u64)
+            })
+            .collect();
+        let mut browser = Browser {
+            matches: Some(matching_names(&entries, "版本-")),
+            entries: Arc::new(entries),
+            page: 1,
+            ..Default::default()
+        };
+        assert_eq!(browser.count(), 23);
+        assert_eq!(browser.page_indices().collect::<Vec<_>>(), [40, 42, 44]);
+        assert_eq!(matching_names(&browser.entries, "40.zIP"), [40]);
+        browser.matches = Some(matching_names(&browser.entries, "2.ZIP"));
+        browser.clamp_page();
+        assert_eq!(browser.page, 0);
+        assert_eq!(
+            browser.page_indices().collect::<Vec<_>>(),
+            [2, 12, 22, 32, 42]
+        );
+        browser.matches = Some(matching_names(&browser.entries, "不存在"));
+        assert_eq!(browser.count(), 0);
+        assert!(browser.page_indices().next().is_none());
+        browser.matches = None;
+        assert_eq!(browser.count(), 45);
+        assert_eq!(browser.page_indices().count(), PER_PAGE);
+    }
+
     #[test]
     fn parent_and_destination_paths() {
         assert_eq!(parent("/data/目录"), "/data");

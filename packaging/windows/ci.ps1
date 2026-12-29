@@ -34,6 +34,8 @@ foreach ($dir in @($env:USERPROFILE, $env:CARGO_HOME, $PWD.Path)) {
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
 cargo build --locked --release --bins --target $target --jobs 2
 if ($LASTEXITCODE) { throw 'Backend build failed' }
+cargo test --locked --release --bin lanhub --target $target --jobs 2
+if ($LASTEXITCODE) { throw 'Windows clipboard tests failed' }
 Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
 & "$PSScriptRoot\build-ui.ps1" -Jobs 2
 

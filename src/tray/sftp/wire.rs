@@ -4,7 +4,10 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
     io::{Read, Write},
     process::{Child, Command, Stdio},
-    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -38,6 +41,17 @@ pub(super) struct Packet {
 }
 
 impl Packet {
+    fn advertises_statvfs(mut self) -> bool {
+        while self.offset < self.data.len() {
+            let Ok(name) = self.string() else { break };
+            let stat = name == b"statvfs@openssh.com";
+            let Ok(version) = self.string() else { break };
+            if stat && version == b"2" {
+                return true;
+            }
+        }
+        false
+    }
     fn receive(reader: &mut impl Read) -> Result<Self> {
         let mut header = [0; 9];
         reader
@@ -104,15 +118,17 @@ impl Packet {
 
 /// Never wait on an unbounded pipe read/write in the caller. A timeout invalidates
 /// this session so that a late reply cannot be mistaken for another operation.
-pub(super) struct Wire {
+pub(super) struct Wire<'a> {
     child: Child,
     outgoing: SyncSender<Vec<u8>>,
     incoming: Receiver<Result<Packet>>,
     next: u32,
+    pub statvfs: bool,
     failed: bool,
+    browse_cancel: Option<&'a AtomicBool>,
 }
 
-impl Drop for Wire {
+impl Drop for Wire<'_> {
     fn drop(&mut self) {
         // Only the SSH process spawned for this stream is terminated. Closing its pipes
         // also wakes reader/writer threads if the peer was unresponsive.
@@ -121,8 +137,8 @@ impl Drop for Wire {
     }
 }
 
-impl Wire {
-    pub fn start(command: &mut Command) -> Result<Self> {
+impl<'a> Wire<'a> {
+    pub fn start(command: &mut Command, browse_cancel: Option<&'a AtomicBool>) -> Result<Self> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -133,12 +149,14 @@ impl Wire {
         let mut input = child.stdin.take().context("缺少 SSH 输入管道")?;
         let (send, incoming) = sync_channel(4);
         let (outgoing, receive) = sync_channel::<Vec<u8>>(1);
-        let wire = Self {
+        let mut wire = Self {
             child,
             outgoing,
             incoming,
             next: 1,
+            statvfs: false,
             failed: false,
+            browse_cancel,
         };
         let errors = send.clone();
         thread::Builder::new()
@@ -166,12 +184,31 @@ impl Wire {
         wire.outgoing
             .try_send(vec![0, 0, 0, 5, 1, 0, 0, 0, 3])
             .map_err(|_| anyhow!("SFTP 握手失败"))?;
-        let reply = wire
-            .incoming
-            .recv_timeout(IO_TIMEOUT)
-            .context("SFTP 握手超时")??;
+        let reply = wire.receive(Instant::now() + IO_TIMEOUT, "SFTP 握手超时")?;
         ensure!(reply.kind == 2 && reply.id == 3, "需要 SFTP v3 服务");
+        wire.statvfs = reply.advertises_statvfs();
         Ok(wire)
+    }
+
+    /// A disposable directory browser can abandon its own read-only stream
+    /// even while SSH is connecting. Uploads must drain acknowledgements, in
+    /// particular after RENAME, so their streams never use this shortcut.
+    fn receive(&self, deadline: Instant, timeout: &'static str) -> Result<Packet> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = if let Some(cancel) = self.browse_cancel {
+                ensure!(!cancel.load(Ordering::Relaxed), "已取消");
+                remaining.min(Duration::from_millis(100))
+            } else {
+                remaining
+            };
+            match self.incoming.recv_timeout(wait) {
+                Ok(packet) => return packet,
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+                Err(RecvTimeoutError::Timeout) => bail!(timeout),
+                Err(RecvTimeoutError::Disconnected) => bail!("SSH 连接已断开"),
+            }
+        }
     }
 
     pub fn request(&mut self, kind: u8, body: Vec<u8>) -> Result<Packet> {
@@ -204,11 +241,7 @@ impl Wire {
         let mut packets = Vec::with_capacity(count);
         let mut seen = 0u64;
         for _ in 0..count {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let packet = self
-                .incoming
-                .recv_timeout(remaining)
-                .context("等待 SFTP 响应超时")??;
+            let packet = self.receive(deadline, "等待 SFTP 响应超时")?;
             let index = packet.id.wrapping_sub(base) as usize;
             ensure!(
                 index < count && seen & (1u64 << index) == 0,
