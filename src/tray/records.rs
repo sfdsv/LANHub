@@ -193,7 +193,7 @@ pub(crate) fn status(root: &Path) -> Option<String> {
     let record = fs::read_to_string(root.join("connection")).ok()?;
     let mut fields = record.split_whitespace();
     let pid: u32 = fields.next()?.parse().ok()?;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
         let actual = fs::metadata(format!("/proc/{pid}/exe")).ok()?;
@@ -202,7 +202,7 @@ pub(crate) fn status(root: &Path) -> Option<String> {
             return None;
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if fs::read_to_string(root.join("agent.pid"))
         .ok()?
         .trim()

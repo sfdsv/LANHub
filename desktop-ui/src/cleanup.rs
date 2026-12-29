@@ -101,6 +101,14 @@ fn protected(home: &Path, path: &Path) -> bool {
         .replace('\\', "/")
         .to_ascii_lowercase();
     if [
+        "library/application support",
+        "library/keychains",
+        "library/containers",
+        "library/group containers",
+        "library/mail",
+        "library/messages",
+        "library/preferences",
+        ".trash",
         ".config",
         ".local/bin",
         ".local/share",
@@ -196,14 +204,18 @@ fn check_cancel(cancel: &AtomicBool) -> Check<()> {
 // Reject unexpected content and hold Cargo's build locks for the duration
 // of cleanup. Never modify permissions or stop another application's work.
 fn inspect_cache(entry: &Entry, cancel: &AtomicBool) -> Check<Vec<File>> {
+    #[cfg(target_os = "macos")]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "macos")]
+    let volume = entry.path.symlink_metadata().map_err(|_| CHANGED)?.dev();
     let mut locks = Vec::new();
     let mut dirs = vec![fs::read_dir(&entry.path).map_err(|_| CHANGED)?];
     let mut directories = 1u64;
     let mut files = 0u64;
     let mut apparent = 0u64;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let mut inode_set = std::collections::HashSet::new();
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         apparent += entry.path.symlink_metadata().map_err(|_| CHANGED)?.len();
     }
@@ -215,6 +227,13 @@ fn inspect_cache(entry: &Entry, cancel: &AtomicBool) -> Check<Vec<File>> {
         };
         let item = item.map_err(|_| CHANGED)?;
         let meta = item.metadata().map_err(|_| CHANGED)?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() != volume {
+                return Err(UNSAFE);
+            }
+        }
         if !meta.is_dir() && !meta.is_file() {
             return Err(UNSAFE);
         }
@@ -294,13 +313,13 @@ fn inspect_cache(entry: &Entry, cancel: &AtomicBool) -> Check<Vec<File>> {
                 return Err(UNSAFE);
             }
             directories += 1;
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             {
                 apparent = apparent.saturating_add(meta.len());
             }
             dirs.push(fs::read_dir(item.path()).map_err(|_| CHANGED)?);
         } else {
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             let duplicate = {
                 use std::os::unix::fs::MetadataExt;
                 if inode_set.len() >= 524_288 {
@@ -317,12 +336,17 @@ fn inspect_cache(entry: &Entry, cancel: &AtomicBool) -> Check<Vec<File>> {
             if name == ".cargo-lock" {
                 let mut options = File::options();
                 options.read(true).write(true);
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 {
                     use std::os::unix::fs::OpenOptionsExt;
-                    const O_NOFOLLOW: i32 = 0o400000;
-                    const O_NONBLOCK: i32 = 0o4000;
-                    options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+                    #[cfg(target_os = "macos")]
+                    options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
+                    #[cfg(target_os = "linux")]
+                    {
+                        const O_NOFOLLOW: i32 = 0o400000;
+                        const O_NONBLOCK: i32 = 0o4000;
+                        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+                    }
                 }
                 let file = options.open(item.path()).map_err(|_| BUSY)?;
                 file.try_lock().map_err(|_| BUSY)?;
@@ -364,6 +388,15 @@ fn process(home: &Path, entry: &Entry, permanent: bool, cancel: &AtomicBool) -> 
     check_cancel(cancel)?;
     if protected(home, &entry.path) {
         return Err(UNSAFE);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if home.metadata().map_err(|_| UNSAFE)?.dev()
+            != entry.path.symlink_metadata().map_err(|_| UNSAFE)?.dev()
+        {
+            return Err(UNSAFE);
+        }
     }
     if !entry.unchanged() {
         return Err(CHANGED);
@@ -645,6 +678,15 @@ mod recycling {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn recycle(path: &Path) -> Check<()> {
+    use objc2_foundation::{NSFileManager, NSURL};
+    let url = NSURL::from_file_path(path).ok_or(FAILED)?;
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, None)
+        .map_err(|_| FAILED)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,11 +694,15 @@ mod tests {
     struct Temp(PathBuf);
     impl Temp {
         fn new() -> Temp {
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let p = env::temp_dir().join(format!("lanhub-cleanup-{}-{nonce}", std::process::id()));
+            let mut bytes = [0u8; 8];
+            getrandom::getrandom(&mut bytes).unwrap();
+            let nonce = u64::from_ne_bytes(bytes);
+            let p = (if cfg!(target_os = "macos") {
+                env::temp_dir().canonicalize().unwrap()
+            } else {
+                env::temp_dir()
+            })
+            .join(format!("lanhub-cleanup-{}-{nonce}", std::process::id()));
             fs::create_dir(&p).unwrap();
             Self(p)
         }
@@ -751,7 +797,7 @@ mod tests {
         drop(lock);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn rejects_substitution_with_symlink() {
         let home = Temp::new();

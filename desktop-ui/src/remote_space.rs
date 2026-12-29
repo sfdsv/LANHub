@@ -400,6 +400,22 @@ fn home(alias: &str, stop: &AtomicBool) -> Reply<Home> {
     {
         return Err("该账号仅允许 SFTP，主目录分析需要 SSH 命令权限。".into());
     }
+    if code == 0
+        && String::from_utf8_lossy(&out)
+            .lines()
+            .any(|line| line.trim() == "Darwin")
+    {
+        let (code, raw) = ssh(
+            alias,
+            r#"LC_ALL=C /usr/bin/nice -n 10 /usr/bin/du --libxo json -x -k -d 1 "$HOME""#,
+            190,
+            stop,
+        )?;
+        if !matches!(code, 0 | 1) {
+            return Err("无法统计 macOS 主目录".into());
+        }
+        return parse_macos(&raw, code == 1);
+    }
     let windows = code != 0
         || !String::from_utf8_lossy(&out)
             .lines()
@@ -486,4 +502,31 @@ mod tests {
         stop.store(true, Relaxed);
         assert!(run(Command::new("/usr/bin/true").arg(""), 2, &stop).is_err());
     }
+}
+
+fn parse_macos(bytes: &[u8], partial: bool) -> Reply<Home> {
+    let doc: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "macOS du 输出无效")?;
+    let mut raw = Vec::new();
+    for item in doc["disk-usage-information"]["paths"]
+        .as_array()
+        .ok_or("缺少路径")?
+    {
+        let n = item["blocks"]
+            .as_u64()
+            .and_then(|n| n.checked_mul(1024))
+            .ok_or("无效的容量")?;
+        let path = item["path"]
+            .as_str()
+            .filter(|p| !p.contains('\0'))
+            .ok_or("无效的目录")?;
+        raw.extend_from_slice(format!("{n}\t{path}\0").as_bytes());
+    }
+    parse(&raw, false, partial)
+}
+#[test]
+fn mac_du_uses_kibibytes() {
+    let h=parse_macos(br#"{"disk-usage-information":{"paths":[{"blocks":2,"path":"/Users/test/a"},{"blocks":3,"path":"/Users/test"}]}}"#,true).unwrap();
+    assert_eq!(h.total, 3072);
+    assert_eq!(h.dirs[0].0, 2048);
+    assert!(h.partial);
 }

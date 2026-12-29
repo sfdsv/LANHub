@@ -2691,6 +2691,8 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "jiff",
+ "libc",
+ "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
  "unicode-segmentation",

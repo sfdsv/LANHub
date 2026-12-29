@@ -1,6 +1,6 @@
 # LANHub v0.5.0
 
-LANHub 是 Windows 和 Ubuntu 上的局域网工具。可以打开 SSH 终端，通过 SFTP、FTP 或显式 FTPS 访问文件，挂载网络磁盘，分析本机空间和清理缓存。
+LANHub 是 Windows、Ubuntu 和 macOS 上的局域网工具。macOS 客户端目前为[本地构建的试用版](packaging/macos/README.md)。可以打开 SSH 终端，通过 SFTP、FTP 或显式 FTPS 访问文件，挂载网络磁盘，分析本机空间和清理缓存。
 
 **远端提供相应的 SSH/SFTP、FTP、FTPS 服务或 SMB 共享即可，无需安装 LANHub。** 通过设备菜单双向发文件，需要在两台发送端分别配置目标。剪贴板同步需要两端安装并配对。当前版本未集成远程桌面。
 
@@ -29,9 +29,9 @@ LANHub 是 Windows 和 Ubuntu 上的局域网工具。可以打开 SSH 终端，
 
 1. Windows 11 x64 上完整解压 `windows-x64-portable.zip`，启动根目录的 `LANHub.exe`。需要系统右键菜单或登录自启时再选安装版。
 2. 在 Mac 的「系统设置 → 通用 → 共享」打开「远程登录」，仅允许要测试的用户，记下系统显示的 SSH 用户名与地址。参见 [Apple 的远程登录说明](https://support.apple.com/zh-cn/guide/mac-help/mchlp1066/mac)。普通测试无须给远程用户完全磁盘访问权限。
-3. 在 Windows「SSH 管理」中添加这个账号和地址，用「SSH 终端」核对主机指纹并登录。「SFTP 终端」可使用密码。「SFTP 浏览」和设备发送需要已配置的 SSH 密钥或 Agent。免密向导暂未适配 macOS，请勿为 Mac 选择 Linux 授权脚本。
+3. 在 Windows「SSH 管理」中添加这个账号和地址，用「SSH 终端」核对主机指纹并登录。「SFTP 终端」可使用密码。「SFTP 浏览」和设备发送需要已配置的 SSH 密钥或 Agent。本分支的免密向导支持选择 macOS。使用旧版客户端时请先在系统中配置密钥。
 
-目前仅 Windows 和 Ubuntu 有 LANHub 客户端。Mac 可以作为 SSH/SFTP 服务端，暂不支持 LANHub 剪贴板配对、Mac 托盘及远端主目录统计。
+4. 在 Mac 上按 [macOS 构建与验证说明](packaging/macos/README.md) 运行 LANHub.app。可以复用系统 SSH 别名。双向发送需在两端分别配置并授权。
 
 选择与系统对应的发行包。需要系统右键菜单和登录自启时用安装版。便携版可在个人可写目录解压运行。两种版本都不需要用户安装开发工具链。
 

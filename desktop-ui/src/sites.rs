@@ -109,6 +109,14 @@ fn validate_all(items: &[Site]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn profile() -> Result<PathBuf> {
+    let path = PathBuf::from(std::env::var_os("LANHUB_HOME").context("请从 LANHub 打开站点管理")?);
+    ensure!(path.is_absolute() && path.is_dir(), "站点目录无效");
+    Ok(path)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn profile() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     Ok(exe

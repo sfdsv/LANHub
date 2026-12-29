@@ -45,7 +45,7 @@ fn cancelled_before_connect() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod local {
     use super::*;
     use std::{cell::Cell, os::unix::fs::symlink};
@@ -59,7 +59,7 @@ mod local {
             let path =
                 env::temp_dir().join(format!("lanhub-upload-{:032x}", u128::from_be_bytes(id)));
             fs::create_dir(&path)?;
-            Ok(Self(path))
+            Ok(Self(path.canonicalize()?))
         }
 
         fn send(
@@ -106,7 +106,7 @@ mod local {
 
     #[test]
     fn resume_directory_and_notify_once() -> Result<()> {
-        if !Path::new("/usr/lib/openssh/sftp-server").is_file() {
+        if !Path::new(crate::sftp::LOCAL_SERVER).is_file() {
             return Ok(());
         }
         let f = Fixture::new()?;
@@ -156,7 +156,7 @@ mod local {
 
     #[test]
     fn changed_staging_is_not_published() -> Result<()> {
-        if !Path::new("/usr/lib/openssh/sftp-server").is_file() {
+        if !Path::new(crate::sftp::LOCAL_SERVER).is_file() {
             return Ok(());
         }
         let f = Fixture::new()?;
@@ -193,7 +193,7 @@ mod local {
 
     #[test]
     fn file_prefix_collision_and_write_lock() -> Result<()> {
-        if !Path::new("/usr/lib/openssh/sftp-server").is_file() {
+        if !Path::new(crate::sftp::LOCAL_SERVER).is_file() {
             return Ok(());
         }
         let f = Fixture::new()?;

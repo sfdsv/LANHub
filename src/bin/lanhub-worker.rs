@@ -4,10 +4,20 @@
 mod config;
 #[path = "../tray/inbox.rs"]
 mod inbox;
+#[cfg(target_os = "macos")]
+#[path = "../tray/integration_macos.rs"]
+mod integration;
+#[cfg(not(target_os = "macos"))]
 #[path = "../tray/integration.rs"]
 mod integration;
 #[path = "../tray/jobs.rs"]
 mod jobs;
+#[cfg(target_os = "macos")]
+#[path = "../tray/macos_home.rs"]
+mod macos_home;
+#[cfg(target_os = "macos")]
+#[path = "../tray/mount_macos.rs"]
+mod mount_platform;
 #[cfg(target_os = "linux")]
 #[path = "../tray/mount_linux.rs"]
 mod mount_platform;
@@ -174,7 +184,11 @@ fn main() -> Result<()> {
                 .to_owned();
         }
     }
+    #[cfg(target_os = "macos")]
+    let root = macos_home::profile()?;
+    #[cfg(not(target_os = "macos"))]
     let exe = env::current_exe()?;
+    #[cfg(not(target_os = "macos"))]
     let root = env::var_os("LANHUB_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| exe.parent().unwrap().to_owned());

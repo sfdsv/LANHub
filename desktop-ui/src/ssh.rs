@@ -66,7 +66,7 @@ fn save_params(
 /// Keep the endpoint the person approved, including the original username
 /// and port. The worker will reject a stale approval if the SSH config changed.
 fn enrollment(host: &Value, platform: &str, shared: bool) -> Option<Value> {
-    if host["managed"] != true || !matches!(platform, "windows" | "linux") {
+    if host["managed"] != true || !matches!(platform, "windows" | "linux" | "macos") {
         return None;
     }
     Some(json!({
@@ -551,7 +551,11 @@ impl Hub {
         if self.modal == ENROLL {
             let host = &state.selected;
             let mut choices = row().gap(px(8.));
-            for (os, label) in [("linux", "Linux"), ("windows", "Windows")] {
+            for (os, label) in [
+                ("linux", "Linux"),
+                ("windows", "Windows"),
+                ("macos", "macOS"),
+            ] {
                 let apply = move |hub: &mut Hub, _: &mut Window, _: &mut Context<Hub>| {
                     hub.ssh.choose_platform(os)
                 };

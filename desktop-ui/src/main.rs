@@ -448,6 +448,8 @@ impl Render for Hub {
             .text_color(rgb(INK))
             .font_family(if cfg!(windows) {
                 "Microsoft YaHei UI"
+            } else if cfg!(target_os = "macos") {
+                "PingFang SC"
             } else {
                 "Noto Sans CJK SC"
             })

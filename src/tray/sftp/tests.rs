@@ -12,6 +12,8 @@ impl Sandbox {
             u64::from_be_bytes(nonce)
         ));
         fs::create_dir(&root)?;
+        #[cfg(target_os = "macos")]
+        let root = root.canonicalize()?;
         Ok(Self(root))
     }
 }
@@ -93,7 +95,7 @@ fn canonical_remote_paths() -> Result<()> {
 #[cfg(unix)]
 fn binary_io_and_safe_publication() -> Result<()> {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    if !std::path::Path::new("/usr/lib/openssh/sftp-server").is_file() {
+    if !std::path::Path::new(LOCAL_SERVER).is_file() {
         return Ok(());
     }
     let root = Sandbox::new()?;

@@ -254,7 +254,7 @@ mod tests {
         assert_eq!(read(root, root).unwrap()["status"], "stopped");
         #[cfg(unix)]
         std::os::unix::fs::symlink(std::env::current_exe().unwrap(), root.join("lanhub")).unwrap();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         fs::write(root.join("agent.pid"), pid.to_string()).unwrap();
         let snapshot = read(root, root).unwrap();
         assert_eq!(snapshot["devices"][0]["paired"], true);

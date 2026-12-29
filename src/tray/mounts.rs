@@ -4,6 +4,9 @@
 mod history;
 #[path = "share_state.rs"]
 mod share_state;
+#[cfg(target_os = "macos")]
+#[path = "smb_macos.rs"]
+mod smb;
 #[cfg(target_os = "linux")]
 #[path = "smb_linux.rs"]
 pub(crate) mod smb;

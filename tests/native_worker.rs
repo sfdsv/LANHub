@@ -23,6 +23,11 @@ impl Profile {
                 .as_nanos()
         ));
         fs::create_dir(&root).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         Self(root)
     }
 
@@ -132,7 +137,7 @@ fn settings_permissions_and_retirement_without_an_interpreter() {
     worker.stop();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn sshfs_history_survives_restart_without_mounting_or_detaching() {
     let profile = Profile::new();

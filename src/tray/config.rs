@@ -188,7 +188,7 @@ pub fn wake() {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn agent(action: &str) -> Result<()> {
     let id = random_id()?;
     put("agent.cmd", format!("{id} {action}"))?;
@@ -207,7 +207,7 @@ fn agent(action: &str) -> Result<()> {
     bail!("等待托盘管理剪贴板进程超时")
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn extension_command(action: &str, uuid: &str) -> Result<bool> {
     use std::process::{Command, Stdio};
     let mut child = Command::new("gnome-extensions")
@@ -234,7 +234,7 @@ fn extension_command(action: &str, uuid: &str) -> Result<bool> {
     Ok(String::from_utf8_lossy(&out.stdout).contains("State: ACTIVE"))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn extension(action: &str) -> Result<bool> {
     const NORMAL: &str = "lanclip@sfdsv.github.io";
     const PORTABLE: &str = "lanhub-portable@sfdsv.github.io";
@@ -275,11 +275,11 @@ fn extension(action: &str) -> Result<bool> {
 }
 
 pub fn stop() -> Result<()> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if Path::new("agent.pid").exists() {
         agent("stop")?
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         extension("disable")?;
         let start = Instant::now();
@@ -314,11 +314,11 @@ pub fn start(d: &Value) -> Result<()> {
         "profile",
         format!("{role} {endpoint} {send} {recv} {}", d["reconnect"]),
     )?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         agent("start")
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         for attempt in 0..2 {
             if attempt > 0 {

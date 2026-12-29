@@ -90,7 +90,12 @@ fn isolated_crud() -> Result<()> {
         return Ok(());
     }
     if env::var_os("LANHUB_SSH_CONFIG_TEST").is_none() {
-        let home = env::temp_dir().join(format!("lanhub-ssh-{}", config::random_id()?));
+        let home = (if cfg!(target_os = "macos") {
+            env::temp_dir().canonicalize().unwrap()
+        } else {
+            env::temp_dir()
+        })
+        .join(format!("lanhub-ssh-{}", config::random_id()?));
         fs::create_dir(&home)?;
         let home = Profile(home);
         let shim = home.0.join("ssh");

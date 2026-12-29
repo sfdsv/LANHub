@@ -8,9 +8,15 @@ mod records;
 #[path = "../tray/snapshot.rs"]
 mod snapshot;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "../tray/agent.rs"]
 mod agent;
+#[cfg(target_os = "macos")]
+#[path = "../tray/macos_home.rs"]
+mod macos_home;
+#[cfg(target_os = "macos")]
+#[path = "../tray/macos.rs"]
+mod platform;
 #[cfg(target_os = "linux")]
 #[path = "../tray/linux.rs"]
 mod platform;
@@ -44,7 +50,7 @@ struct Runtime {
     modified: Option<SystemTime>,
     seen: HashSet<String>,
     last_retry: Option<Instant>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     agent: agent::Agent,
 }
 
@@ -138,7 +144,7 @@ fn take(path: &str) -> Option<String> {
 /// Refresh the platform icon and labels without keeping a UI or network client loaded.
 fn tick() -> Snapshot {
     let (received, retry) = RUNTIME.with_borrow_mut(|runtime| {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         runtime.agent.poll();
         let modified = fs::metadata(&runtime.receipts)
             .and_then(|m| m.modified())
@@ -181,7 +187,7 @@ fn tick() -> Snapshot {
     let connection = fs::read_to_string("connection").unwrap_or_default();
     let mut record = connection.split_whitespace();
     let pid = record.next().and_then(|text| text.parse::<u32>().ok());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let live = pid.is_some_and(|pid| {
         fs::read_to_string("agent.pid").is_ok_and(|v| v.trim() == pid.to_string())
     });
@@ -220,8 +226,8 @@ fn tick() -> Snapshot {
 /// the tray lock may initialize one. An incomplete pair needs recovery.
 fn portable_identity(root: &Path) -> Result<()> {
     use std::process::{Command, Stdio};
-    let key = root.join("device.key");
-    let cert = root.join("device.der");
+    let key = Path::new("device.key");
+    let cert = Path::new("device.der");
     if !key.try_exists()? && !cert.try_exists()? {
         let mut cmd = Command::new(root.join(if cfg!(windows) {
             "lanhub-agent.exe"
@@ -234,7 +240,6 @@ fn portable_identity(root: &Path) -> Result<()> {
             cmd.creation_flags(0x0800_0000);
         }
         let status = cmd
-            .current_dir(root)
             .arg("init")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -259,7 +264,13 @@ fn portable_identity(root: &Path) -> Result<()> {
 
 fn main() -> Result<()> {
     let exe = env::current_exe()?;
-    let root = exe.parent().context("missing application folder")?;
+    let bin = exe.parent().context("missing application folder")?;
+    #[cfg(target_os = "macos")]
+    let profile = macos_home::profile()?;
+    #[cfg(target_os = "macos")]
+    let root = profile.as_path();
+    #[cfg(not(target_os = "macos"))]
+    let root = bin;
     let home = PathBuf::from(
         env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).context("missing home")?,
     );
@@ -282,7 +293,7 @@ fn main() -> Result<()> {
     let portable = root.join("portable.flag").is_file();
     let requested = env::args()
         .nth(1)
-        .or_else(|| portable.then(|| "settings".to_string()))
+        .or_else(|| (portable || cfg!(target_os = "macos")).then(|| "settings".to_string()))
         .filter(|op| matches!(op.as_str(), "settings" | "tasks"));
     let running = match lock.try_lock() {
         Ok(()) => false,
@@ -320,8 +331,8 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    if portable {
-        portable_identity(root)?;
+    if portable || cfg!(target_os = "macos") {
+        portable_identity(bin)?;
     }
     for stale in [
         "tray.exit",

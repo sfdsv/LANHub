@@ -1226,7 +1226,12 @@ mod tests {
     impl Temp {
         fn new() -> Self {
             static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let path = std::env::temp_dir().join(format!(
+            let path = (if cfg!(target_os = "macos") {
+                std::env::temp_dir().canonicalize().unwrap()
+            } else {
+                std::env::temp_dir()
+            })
+            .join(format!(
                 "lanhub-usage-{}-{}",
                 std::process::id(),
                 SERIAL.fetch_add(1, Relaxed)
@@ -1424,7 +1429,7 @@ mod tests {
         assert_eq!(data.children[0].path, temp.0.join("final"));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn sparse_accounting_hard_links_and_symlink_loops() {
         let temp = Temp::new();
@@ -1443,3 +1448,7 @@ mod tests {
         assert_eq!(data.progress.skipped, 2);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[path = "usage_macos.rs"]
+mod platform;

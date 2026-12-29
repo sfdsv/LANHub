@@ -170,7 +170,6 @@ pub(super) fn action(
         .rounded(px(9.))
         .gap(px(8.))
         .justify_center()
-        .hover(|s| s.bg(rgb(0xe5f4f1)))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.note.clear();
             apply(this, window, cx);

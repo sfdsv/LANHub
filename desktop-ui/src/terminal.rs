@@ -75,7 +75,7 @@ fn arguments(
     Ok(args)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn terminal(client: Client, home: &Path) -> Result<Command, &'static str> {
     let program = Path::new("/usr/bin").join(client.executable());
     if !program.is_file() {
@@ -159,6 +159,14 @@ pub(super) fn launch(client: Client, host: &str, user: &str, port: u64) -> Resul
         return Err(format!("终端已退出，请检查 SSH 配置和网络连接 · {status}"));
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn terminal(client: Client, _: &Path) -> Result<Command, &'static str> {
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.args(["-e", include_str!("../../src/tray/terminal.applescript")])
+        .arg(Path::new("/usr/bin").join(client.executable()));
+    Ok(cmd)
 }
 
 #[cfg(test)]

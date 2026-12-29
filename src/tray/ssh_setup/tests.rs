@@ -106,7 +106,7 @@ fn reject_dangling_and_nested_links() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn local_script(home: &Home) -> i32 {
     Command::new("/bin/sh")
         .arg("-c")
@@ -122,9 +122,9 @@ fn local_script(home: &Home) -> i32 {
         .unwrap()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn linux_remote_is_idempotent_and_preserves_options() {
+fn unix_remote_is_idempotent_and_preserves_options() {
     use std::os::unix::fs::PermissionsExt;
     let home = Home::new();
     assert_eq!(local_script(&home), 0);
@@ -153,9 +153,9 @@ fn linux_remote_is_idempotent_and_preserves_options() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn linux_remote_refuses_links_and_unsafe_permissions() {
+fn unix_remote_refuses_links_and_unsafe_permissions() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let home = Home::new();
     let other = home.0.join("other");
@@ -218,7 +218,7 @@ fn detached_launcher_does_not_cancel_live_prompt() {
     let lease = fs::File::create(ticket.running()).unwrap();
     lease.lock().unwrap();
     assert!(ticket.active().unwrap());
-    let mut launcher = Command::new("/bin/true").spawn().unwrap();
+    let mut launcher = Command::new("/usr/bin/true").spawn().unwrap();
     let result = ticket.result();
     let publisher = thread::spawn(move || {
         thread::sleep(Duration::from_millis(2300));
@@ -246,7 +246,7 @@ fn closing_terminal_releases_lock_and_cancels_early() {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(!ticket.active().unwrap());
-    let mut launcher = Command::new("/bin/true").spawn().unwrap();
+    let mut launcher = Command::new("/usr/bin/true").spawn().unwrap();
     let start = Instant::now();
     assert!(
         ticket

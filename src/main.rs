@@ -14,6 +14,8 @@ use tokio_rustls::{
     },
 };
 
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod windows;
 
@@ -317,6 +319,14 @@ async fn run() -> Result<()> {
     let (incoming, remote) = watch::channel(None);
     #[cfg(windows)]
     use windows::desktop;
+    #[cfg(target_os = "macos")]
+    if env::var("LANHUB_MAC_CLIPBOARD").as_deref() == Ok("1") {
+        let send = policy.send;
+        return tokio::select! {
+            result=network(role,peer,outgoing,incoming,policy)=>result,
+            result=macos::desktop(local,remote,send)=>result,
+        };
+    }
     tokio::select! {
         result = network(role, peer, outgoing, incoming, policy) => result,
         result = desktop(local, remote) => result,

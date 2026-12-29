@@ -113,7 +113,7 @@ fn direct(path: &Path, meta: &fs::Metadata) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 fn file_uri(path: &Path) -> String {
     use std::{fmt::Write, os::unix::ffi::OsStrExt};
     let mut uri = String::from("file://");
@@ -127,7 +127,18 @@ fn file_uri(path: &Path) -> String {
     uri
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+fn launch(path: &Path, reveal: bool) -> Result<()> {
+    let mut cmd = std::process::Command::new("/usr/bin/open");
+    if reveal {
+        cmd.arg("-R");
+    } else if path.is_dir() {
+        cmd.args(["-a", "Finder"]);
+    }
+    ensure!(cmd.arg(path).status()?.success(), "Finder 无法打开该位置");
+    Ok(())
+}
+#[cfg(target_os = "linux")]
 fn launch(path: &Path, reveal: bool) -> Result<()> {
     use std::process::{Command, Stdio};
     let uri = file_uri(path);
@@ -259,7 +270,12 @@ mod tests {
     impl TempHome {
         fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let path = std::env::temp_dir().join(format!(
+            let path = (if cfg!(target_os = "macos") {
+                std::env::temp_dir().canonicalize().unwrap()
+            } else {
+                std::env::temp_dir()
+            })
+            .join(format!(
                 "lanhub-viewer-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)

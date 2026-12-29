@@ -55,6 +55,9 @@ fn store_path() -> Option<PathBuf> {
     if ui.file_name()? != "ui" {
         return None;
     }
+    #[cfg(target_os = "macos")]
+    let profile = PathBuf::from(std::env::var_os("LANHUB_HOME")?);
+    #[cfg(not(target_os = "macos"))]
     let profile = ui.parent()?;
     // Do not persist machine-specific paths or usage in a portable copy.
     if profile.join("portable.flag").try_exists().ok()? {

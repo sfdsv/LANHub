@@ -1,12 +1,9 @@
-//! Windows clipboard lifetime belongs to the tray, independent of the settings UI.
+//! Native clipboard lifetime belongs to the tray, independent of the settings UI.
 use std::{
     fs, io,
     net::SocketAddr,
-    os::windows::process::CommandExt,
     process::{Child, Command, Stdio},
 };
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Publish a complete ASCII record in the private installation directory.
 fn publish(name: &str, content: &str) -> io::Result<()> {
@@ -59,10 +56,21 @@ impl Agent {
             return Err(io::ErrorKind::InvalidData.into());
         }
         self.stop()?;
-        let program = std::env::current_dir()?.join("lanhub-agent.exe");
-        let mut child = Command::new(program)
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            let mut c = Command::new(std::env::current_dir()?.join("lanhub-agent.exe"));
+            c.creation_flags(0x0800_0000);
+            c
+        };
+        #[cfg(target_os = "macos")]
+        let mut cmd = {
+            let mut c = Command::new(std::env::current_exe()?.with_file_name("lanhub"));
+            c.env("LANHUB_MAC_CLIPBOARD", "1");
+            c
+        };
+        let mut child = cmd
             .args([mode, address])
-            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

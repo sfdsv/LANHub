@@ -242,21 +242,27 @@ impl Service {
         let mut secret = [0u8; 32];
         getrandom::getrandom(&mut secret).map_err(|_| anyhow::anyhow!("无法创建窗口会话"))?;
         let token: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+        #[cfg(target_os = "macos")]
+        let ui = std::env::current_exe()?.with_file_name("ui");
+        #[cfg(not(target_os = "macos"))]
         let ui = self.root.join("ui");
-        let child = Command::new(ui.join(if cfg!(windows) {
+        let mut ui_cmd = Command::new(ui.join(if cfg!(windows) {
             "lanhub.exe"
         } else {
             "lanhub"
-        }))
-        .current_dir(ui)
-        .env("LANHUB_TOKEN", &token)
-        .env("LANHUB_PORT", listener.local_addr()?.port().to_string())
-        .env("LANHUB_PAGE", page)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("启动 GPUI 窗口失败")?;
+        }));
+        #[cfg(target_os = "macos")]
+        ui_cmd.env("LANHUB_HOME", &self.root);
+        let child = ui_cmd
+            .current_dir(ui)
+            .env("LANHUB_TOKEN", &token)
+            .env("LANHUB_PORT", listener.local_addr()?.port().to_string())
+            .env("LANHUB_PAGE", page)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("启动 GPUI 窗口失败")?;
         self.generation += 1;
         let id = self.generation;
         self.view = Some(View {
@@ -286,6 +292,9 @@ impl Service {
     /// Use private inherited pipes. No worker accepts connections or inherits
     /// the GPUI capability. The worker exits after acknowledging the last request.
     fn launch_worker(&mut self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        let exe = std::env::current_exe()?.with_file_name("lanhub-worker");
+        #[cfg(not(target_os = "macos"))]
         let exe = self.root.join(if cfg!(windows) {
             "lanhub-worker.exe"
         } else {

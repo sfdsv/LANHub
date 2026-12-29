@@ -19,6 +19,12 @@ pub(crate) use config::aliases_from_config;
 pub(crate) use ssh::{executable, resolve_with_config};
 pub use ssh::{resolve, trust, validate_target};
 
+#[cfg(all(test, unix))]
+pub(crate) const LOCAL_SERVER: &str = if cfg!(target_os = "macos") {
+    "/usr/libexec/sftp-server"
+} else {
+    "/usr/lib/openssh/sftp-server"
+};
 const CHUNK: usize = 32 * 1024;
 const MAX_IO: usize = 64 * CHUNK;
 const OPEN: u8 = 3;
@@ -143,7 +149,7 @@ impl Sftp {
 
     #[cfg(all(test, unix))]
     pub(crate) fn local() -> Result<Self> {
-        Self::start(&mut Command::new("/usr/lib/openssh/sftp-server"))
+        Self::start(&mut Command::new(LOCAL_SERVER))
     }
 
     fn start(command: &mut Command) -> Result<Self> {

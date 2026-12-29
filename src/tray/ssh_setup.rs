@@ -45,7 +45,11 @@ pub fn check(req: &Value) -> Result<String> {
 
 fn confirmed(req: &Value) -> Result<Value> {
     ensure!(
-        req["confirm"] == true && matches!(req["platform"].as_str(), Some("linux" | "windows")),
+        req["confirm"] == true
+            && matches!(
+                req["platform"].as_str(),
+                Some("linux" | "windows" | "macos")
+            ),
         "请先确认目标系统和免密授权"
     );
     let device = ssh_config::managed(alias(req)?)?;
@@ -425,7 +429,14 @@ pub fn authorize(id: &str) -> Result<()> {
 
 fn launch(id: &str) -> Result<std::process::Child> {
     let exe = env::current_exe()?;
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("/usr/bin/osascript");
+        c.args(["-e", include_str!("terminal.applescript")])
+            .arg(exe);
+        c
+    };
+    #[cfg(target_os = "linux")]
     let mut cmd = {
         let mut c = Command::new("/usr/bin/x-terminal-emulator");
         if fs::canonicalize("/usr/bin/x-terminal-emulator")?.ends_with("ptyxis") {

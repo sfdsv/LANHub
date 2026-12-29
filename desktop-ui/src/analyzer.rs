@@ -1399,8 +1399,12 @@ mod tests {
         use std::fs;
         let mut nonce = [0; 8];
         getrandom::getrandom(&mut nonce).unwrap();
-        let path =
-            env::temp_dir().join(format!("lanhub-layers-{:016x}", u64::from_ne_bytes(nonce)));
+        let path = (if cfg!(target_os = "macos") {
+            env::temp_dir().canonicalize().unwrap()
+        } else {
+            env::temp_dir()
+        })
+        .join(format!("lanhub-layers-{:016x}", u64::from_ne_bytes(nonce)));
         let sub = path.join("目录");
         fs::create_dir_all(&sub).unwrap();
         fs::write(sub.join("report"), b"abcdef").unwrap();
