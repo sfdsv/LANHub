@@ -44,11 +44,15 @@ pub(super) fn client_frame(content: Stateful<Div>, window: &Window, cx: &mut Con
                 )),
         )
         .child(
-            action("close-window", cx, |_, w, _| w.remove_window())
-                .w(px(38.))
-                .h(px(28.))
-                .hover(|v| v.bg(rgb(0xbf4048)))
-                .child(text("×", 18., WHITE)),
+            action("close-window", cx, |h, w, cx| {
+                if h.allow_file_close(cx) {
+                    w.remove_window();
+                }
+            })
+            .w(px(38.))
+            .h(px(28.))
+            .hover(|v| v.bg(rgb(0xbf4048)))
+            .child(text("×", 18., WHITE)),
         );
     let frame = column()
         .relative()
@@ -199,18 +203,18 @@ pub(super) fn switch(
 }
 
 impl Hub {
-    pub(super) fn sidebar(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn sidebar(&self, narrow: bool, compact: bool, cx: &mut Context<Self>) -> Div {
         let mut bar = column()
             .w(px(if narrow { 76. } else { 200. }))
             .flex_shrink_0()
             .h_full()
             .bg(rgb(0x122c39))
             .px(px(12.))
-            .py(px(26.))
+            .py(px(if compact { 10. } else { 22. }))
             .child(
                 row()
                     .h(px(33.))
-                    .mb(px(24.))
+                    .mb(px(if compact { 8. } else { 20. }))
                     .pl(px(if narrow { 11. } else { 8. }))
                     .gap(px(6.))
                     .child(icon("hub", 30., MINT))
@@ -219,17 +223,20 @@ impl Hub {
                     }),
             );
         for (index, (glyph, label)) in NAV.iter().copied().enumerate() {
-            if index == 5 {
+            if index == NAV.len() - 1 {
                 bar = bar.child(spacer());
             }
             let selected = index == self.page;
             let entry = action(("page", index), cx, move |p, _, cx| p.navigate(index, cx))
-                .h(px(49.))
+                .h(px(if compact { 36. } else { 47. }))
+                .flex_shrink_0()
                 .rounded(px(10.))
                 .gap(px(6.))
                 .px(px(8.))
                 .justify_start()
-                .when(index != 5, |s| s.mb(px(6.)))
+                .when(index != NAV.len() - 1, |s| {
+                    s.mb(px(if compact { 3. } else { 5. }))
+                })
                 .when(narrow, |s| s.justify_center())
                 .when(selected, |s| s.bg(rgb(0x254958)))
                 .hover(|s| s.bg(rgb(0x214453)))
@@ -245,9 +252,13 @@ impl Hub {
         }
         bar.when(!narrow, |s| {
             s.child(
-                text("LANHub   /   0.4.0", 12., 0x9db4bd)
-                    .pl(px(44.))
-                    .mt(px(10.)),
+                text(
+                    concat!("LANHub   /   ", env!("CARGO_PKG_VERSION")),
+                    12.,
+                    0x9db4bd,
+                )
+                .pl(px(44.))
+                .mt(px(10.)),
             )
         })
     }

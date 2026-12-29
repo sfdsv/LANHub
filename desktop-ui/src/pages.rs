@@ -70,6 +70,18 @@ impl Hub {
             let pair = d.clone();
             form = form
                 .child(strong(s(&d["name"]), 16.))
+                .when(d["host"].as_str().is_some_and(|v| !v.is_empty()), |v| {
+                    let target = d.clone();
+                    v.child(button(
+                        "sftp-terminal",
+                        "SFTP 终端",
+                        cx,
+                        move |h, _, cx| {
+                            h.close(cx);
+                            h.open_terminal(terminal::Client::Sftp, &target, cx)
+                        },
+                    ))
+                })
                 .child(button(
                     "edit",
                     "编辑设备与权限",
@@ -229,8 +241,9 @@ impl Hub {
             if d["paired"] == true {
                 labels.push("已配对".into())
             }
-            let edit = d.clone();
-            let menu = d.clone();
+            // Share one immutable snapshot between the card's click handlers.
+            let edit = std::rc::Rc::new(d.clone());
+            let menu = edit.clone();
             let mut top = row()
                 .gap(px(10.))
                 .child(
@@ -257,6 +270,23 @@ impl Hub {
                         .child(strong(s(&d["name"]), 16.).truncate())
                         .child(text(labels.join("  ·  "), 13., QUIET).truncate()),
                 );
+            if d["host"].as_str().is_some_and(|v| !v.is_empty()) {
+                let target = edit.clone();
+                let browse = edit.clone();
+                top = top
+                    .child(button(
+                        ("ssh-shell", i),
+                        "SSH 终端",
+                        cx,
+                        move |h, _, cx| h.open_terminal(terminal::Client::Ssh, &target, cx),
+                    ))
+                    .child(button(
+                        ("sftp-files", i),
+                        "SFTP 浏览",
+                        cx,
+                        move |h, _, cx| h.open_sftp((*browse).clone(), cx),
+                    ));
+            }
             if can_send {
                 let folder = d["id"].clone();
                 let file = folder.clone();
@@ -274,7 +304,7 @@ impl Hub {
             }
             top = top.child(
                 action(("menu", i), cx, move |h, _, cx| {
-                    h.selected = menu.clone();
+                    h.selected = (*menu).clone();
                     h.begin("device-设备操作", cx)
                 })
                 .size(px(32.))
@@ -301,7 +331,7 @@ impl Hub {
                         )
                         .child(
                             action(("path", i), cx, move |h, _, cx| {
-                                h.edit_folder(edit.clone(), cx)
+                                h.edit_folder((*edit).clone(), cx)
                             })
                             .px(px(7.))
                             .h(px(30.))

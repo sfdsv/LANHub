@@ -1,0 +1,148 @@
+name: LANHub CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lanhub-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        name: Check versions and release tag
+        run: |
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then args+=("$GITHUB_REF_NAME"); fi
+          version=$(bash packaging/release-version.sh "${args[@]}")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Check package scripts and Rust formatting
+        run: |
+          for file in packaging/*.sh packaging/{linux,windows}/*.sh; do bash -n "$file"; done
+          shellcheck packaging/release-version.sh packaging/linux/ci.sh
+          for manifest in Cargo.toml desktop-ui/Cargo.toml nautilus/Cargo.toml; do
+            cargo fmt --manifest-path "$manifest" --check
+          done
+
+  ubuntu:
+    needs: check
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build, test and package Ubuntu amd64
+        run: bash packaging/linux/ci.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ubuntu-packages
+          path: |
+            dist/${{ needs.check.outputs.version }}/*.deb
+            dist/${{ needs.check.outputs.version }}/*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  windows:
+    needs: check
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 110
+    steps:
+      - name: Preserve embedded shell scripts
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile Windows x64 with MSVC and the Windows SDK
+        run: ./packaging/windows/ci.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: win-payload
+          path: win-payload/
+          if-no-files-found: error
+          retention-days: 1
+
+  installer:
+    needs: [check, windows]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win-payload
+          path: win-payload
+      - name: Package and verify Windows installer and portable archive
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y nsis nsis-common 7zip zip unzip file
+          install -Dm644 desktop-ui/lanhub.ico win-payload/lanhub.ico
+          install -Dm644 desktop-ui/GPUI-LICENSE.txt win-payload/ui/GPUI-LICENSE.txt
+          while read -r file; do
+            if [[ "$file" == desktop/* ]]; then install -Dm644 "$file" "win-payload/$file"; fi
+          done < packaging/windows/runtime.list
+          packaging/windows/build.sh win-payload win-payload/ui dist
+          packaging/windows/verify.sh dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-packages
+          path: |
+            dist/*.exe
+            dist/*.zip
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  release:
+    needs: [check, ubuntu, installer]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: '*-packages'
+          merge-multiple: true
+          path: packages
+      - name: Publish verified assets to the tagged commit
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          assets=("LANHub-$VERSION-windows-x64-setup.exe" "LANHub-$VERSION-windows-x64-portable.zip"
+                  "LANHub-$VERSION-ubuntu-amd64.deb" "LANHub-$VERSION-ubuntu-amd64-portable.tar.gz")
+          for file in "${assets[@]}"; do test -s "$file" && test ! -L "$file" || exit 1; done
+          sha256sum "${assets[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag "${flags[@]}" \
+            --title "LANHub $GITHUB_REF_NAME" --generate-notes \
+            --notes "Windows 11 x64 测试建议完整解压 portable.zip 并运行 LANHub.exe。安装包未签名。Ubuntu 26.04 amd64 可用 deb 或便携包。下载后请核对 SHA256SUMS。首次运行会生成独立设备身份，请勿转发使用过的目录。" \
+            "${assets[@]}" SHA256SUMS

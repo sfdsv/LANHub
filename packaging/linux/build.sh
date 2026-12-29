@@ -87,9 +87,9 @@ Priority: optional
 Maintainer: LANHub <sfdsv@users.noreply.github.com>
 Installed-Size: $(du -sk "$deb/usr" | cut -f1)
 Depends: bash, coreutils, util-linux, libc6 (>= 2.43), libgcc-s1, libgtk-3-0t64, libglib2.0-0t64, libglib2.0-bin, libdbusmenu-glib4, libnautilus-extension4, libwayland-client0, libwayland-egl1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libfreetype6, libegl1, libvulkan1, openssh-client, xdg-utils
-Recommends: mesa-vulkan-drivers | vulkan-icd, fonts-noto-cjk, xdg-desktop-portal, libnotify-bin, sshfs, gvfs-backends, systemd, acl, gnome-shell-extension-appindicator
+Recommends: curl, x-terminal-emulator, mesa-vulkan-drivers | vulkan-icd, fonts-noto-cjk, xdg-desktop-portal, libnotify-bin, sshfs, gvfs-backends, systemd, acl, gnome-shell-extension-appindicator
 Description: LAN clipboard, file transfer and network disks
- A Rust and GPUI desktop window manages SSH hosts, SFTP transfers,
+ A Rust and GPUI desktop window manages SSH hosts, FTP and SFTP transfers, disk usage,
  SSHFS and SMB connections, and clipboard synchronization.
  A separate per-user profile is prepared on first launch.
 EOF

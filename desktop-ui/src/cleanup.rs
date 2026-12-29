@@ -1,0 +1,768 @@
+//! Execute an explicitly confirmed selection in a worker. Recycling and
+//! permanent cache removal are separate paths. Neither falls back to the other.
+use crate::usage::{self, Entry};
+use std::{
+    env,
+    fs::{self, File},
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
+
+type Check<T> = Result<T, &'static str>;
+const CHANGED: &str = "内容或位置已变化，请重新扫描";
+const UNSAFE: &str = "位置受保护或不在清理范围";
+const BUSY: &str = "文件正在使用或无法独占访问";
+const UNSUPPORTED: &str = "仅允许清理已识别且可重建的缓存";
+const FAILED: &str = "系统拒绝回收，未改为永久删除";
+const PARTIAL: &str = "清理未完成，部分缓存可能已移除，请重新扫描";
+const CANCELLED: &str = "已取消";
+
+fn home_dir() -> Option<PathBuf> {
+    env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
+
+#[cfg(target_os = "linux")]
+fn same_mount(home: &Path, path: &Path) -> bool {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    // st_dev alone cannot distinguish two bind mounts of the same volume.
+    fn mount_id(path: &Path) -> Option<u64> {
+        const O_PATH: i32 = 0o10000000;
+        const O_NOFOLLOW: i32 = 0o400000;
+        let file = File::options()
+            .read(true)
+            .custom_flags(O_PATH | O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).ok()?;
+        info.lines()
+            .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
+    }
+    mount_id(home).is_some_and(|id| mount_id(path) == Some(id))
+}
+
+fn protected(home: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(home) else {
+        return true;
+    };
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return true;
+    }
+    // Compare protected names case-insensitively on both platforms. Reject
+    // alternate streams, trailing Windows aliases and shell namespace paths.
+    for component in relative.iter() {
+        let Some(name) = component.to_str() else {
+            return true;
+        };
+        if name.is_empty()
+            || name.chars().any(char::is_control)
+            || cfg!(windows) && (name.ends_with([' ', '.']) || name.contains([':', '*', '?']))
+        {
+            return true;
+        }
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            ".ssh"
+                | ".gnupg"
+                | ".pki"
+                | ".git"
+                | ".hg"
+                | ".svn"
+                | ".password-store"
+                | ".receipts"
+                | ".venv"
+                | "venv"
+                | "site-packages"
+                | "conda-meta"
+                | ".kube"
+                | ".aws"
+                | ".azure"
+                | ".docker"
+                | "device.key"
+                | "device.der"
+                | "peer.der"
+                | "devices.json"
+                | "authorized_keys"
+                | "ntuser.dat"
+                | "lanhub-tray.exe"
+                | "lanhub-worker.exe"
+                | "lanhub-agent.exe"
+                | "lanhub-tray"
+                | "lanhub-worker"
+        ) {
+            return true;
+        }
+    }
+    let normalized = relative
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if [
+        ".config",
+        ".local/bin",
+        ".local/share",
+        ".local/state",
+        ".cache/lanhub",
+        ".cargo/bin",
+        ".rustup",
+        "appdata/roaming",
+        "appdata/locallow",
+        "appdata/local/lanhub",
+        "appdata/local/microsoft",
+        "appdata/local/packages",
+        ".dotfiles",
+        ".vscode/extensions",
+    ]
+    .iter()
+    .any(|prefix| {
+        normalized == *prefix
+            || normalized
+                .strip_prefix(prefix)
+                .is_some_and(|tail| tail.starts_with('/'))
+    }) {
+        return true;
+    }
+    if let Ok(executable) = env::current_exe() {
+        if executable.starts_with(path) {
+            return true;
+        }
+        if let Some(ui) = executable.parent()
+            && ui.file_name().is_some_and(|name| name == "ui")
+            && let Some(app) = ui.parent()
+            && path.starts_with(app)
+        {
+            return true;
+        }
+    }
+    env::var_os("LANHUB_HOME")
+        .map(PathBuf::from)
+        .is_some_and(|app| app.is_absolute() && (path.starts_with(&app) || app.starts_with(path)))
+}
+
+fn allowed_cache(home: &Path, entry: &Entry) -> bool {
+    let Ok(rel) = entry.path.strip_prefix(home) else {
+        return false;
+    };
+    if !entry.is_dir {
+        return false;
+    }
+    match entry.kind {
+        "Python 字节码" => rel.ends_with("__pycache__"),
+        "Rust 构建产物" => {
+            rel.ends_with("target")
+                && entry.path.parent().is_some_and(|p| {
+                    p.join("Cargo.toml")
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file())
+                })
+                && entry
+                    .path
+                    .join(".rustc_info.json")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+        }
+        "Cargo 下载缓存" => rel == Path::new(".cargo/registry/cache"),
+        "缩略图缓存" => rel == Path::new(".cache/thumbnails"),
+        "图形着色器缓存" => {
+            rel.parent() == Some(Path::new(".cache"))
+                && matches!(
+                    rel.file_name().and_then(|s| s.to_str()),
+                    Some("mesa_shader_cache" | "mesa_shader_cache_db" | "mesa_shader_cache_sf")
+                )
+        }
+        "pip 下载缓存" => {
+            rel.parent().is_some_and(|p| {
+                p == Path::new(".cache/pip") || p == Path::new("AppData/Local/pip/Cache")
+            }) && matches!(
+                rel.file_name().and_then(|s| s.to_str()),
+                Some("wheels" | "http" | "http-v2")
+            )
+        }
+        _ => false,
+    }
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Check<()> {
+    if cancel.load(Relaxed) {
+        Err(CANCELLED)
+    } else {
+        Ok(())
+    }
+}
+
+// Reject unexpected content and hold Cargo's build locks for the duration
+// of cleanup. Never modify permissions or stop another application's work.
+fn inspect_cache(entry: &Entry, cancel: &AtomicBool) -> Check<Vec<File>> {
+    let mut locks = Vec::new();
+    let mut dirs = vec![fs::read_dir(&entry.path).map_err(|_| CHANGED)?];
+    let mut directories = 1u64;
+    let mut files = 0u64;
+    let mut apparent = 0u64;
+    #[cfg(target_os = "linux")]
+    let mut inode_set = std::collections::HashSet::new();
+    #[cfg(target_os = "linux")]
+    {
+        apparent += entry.path.symlink_metadata().map_err(|_| CHANGED)?.len();
+    }
+    while !dirs.is_empty() {
+        check_cancel(cancel)?;
+        let Some(item) = dirs.last_mut().unwrap().next() else {
+            dirs.pop();
+            continue;
+        };
+        let item = item.map_err(|_| CHANGED)?;
+        let meta = item.metadata().map_err(|_| CHANGED)?;
+        if !meta.is_dir() && !meta.is_file() {
+            return Err(UNSAFE);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & (0x400 | 0x1000 | 0x1) != 0 {
+                return Err(UNSAFE);
+            }
+        }
+        let name = item.file_name();
+        let name = name.to_str().ok_or(UNSAFE)?;
+        if matches!(
+            name,
+            "Cargo.toml"
+                | ".git"
+                | ".hg"
+                | ".venv"
+                | "venv"
+                | "site-packages"
+                | "pyvenv.cfg"
+                | "conda-meta"
+                | ".ssh"
+                | ".gnupg"
+                | "package.json"
+                | "pyproject.toml"
+                | "device.key"
+                | "portable.flag"
+        ) {
+            return Err(UNSUPPORTED);
+        }
+        let dir = meta.is_dir();
+        let ext = Path::new(name).extension().and_then(|s| s.to_str());
+        let expected = match entry.kind {
+            "Python 字节码" => !dir && ext == Some("pyc"),
+            "缩略图缓存" => dir || ext == Some("png"),
+            "Cargo 下载缓存" => dir || ext == Some("crate"),
+            "pip 下载缓存" if entry.path.ends_with("wheels") => {
+                dir || ext == Some("whl") || name == "origin.json"
+            }
+            "pip 下载缓存" => {
+                dir || name
+                    .strip_suffix(".body")
+                    .unwrap_or(name)
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit())
+            }
+            "图形着色器缓存" => {
+                dir || name.bytes().all(|c| c.is_ascii_hexdigit())
+                    || matches!(name, "index" | "mesa_cache.db" | "mesa_cache.idx")
+            }
+            "Rust 构建产物" if dirs.len() == 1 => {
+                if dir {
+                    matches!(
+                        name,
+                        "debug"
+                            | "release"
+                            | "tmp"
+                            | "doc"
+                            | "package"
+                            | "x86_64-pc-windows-msvc"
+                            | "x86_64-pc-windows-gnu"
+                            | "x86_64-unknown-linux-gnu"
+                    )
+                } else {
+                    matches!(name, ".rustc_info.json" | "CACHEDIR.TAG" | ".cargo-lock")
+                }
+            }
+            "Rust 构建产物" => true,
+            _ => false,
+        };
+        if !expected {
+            return Err(UNSUPPORTED);
+        }
+        if dir {
+            if dirs.len() >= 192 {
+                return Err(UNSAFE);
+            }
+            directories += 1;
+            #[cfg(target_os = "linux")]
+            {
+                apparent = apparent.saturating_add(meta.len());
+            }
+            dirs.push(fs::read_dir(item.path()).map_err(|_| CHANGED)?);
+        } else {
+            #[cfg(target_os = "linux")]
+            let duplicate = {
+                use std::os::unix::fs::MetadataExt;
+                if inode_set.len() >= 524_288 {
+                    return Err(UNSUPPORTED);
+                }
+                meta.nlink() > 1 && !inode_set.insert(meta.ino())
+            };
+            #[cfg(windows)]
+            let duplicate = false;
+            if !duplicate {
+                files += 1;
+                apparent = apparent.saturating_add(meta.len());
+            }
+            if name == ".cargo-lock" {
+                let mut options = File::options();
+                options.read(true).write(true);
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    const O_NOFOLLOW: i32 = 0o400000;
+                    const O_NONBLOCK: i32 = 0o4000;
+                    options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+                }
+                let file = options.open(item.path()).map_err(|_| BUSY)?;
+                file.try_lock().map_err(|_| BUSY)?;
+                locks.push(file);
+            }
+        }
+    }
+    if directories != entry.dirs || files != entry.files || apparent != entry.apparent {
+        return Err(CHANGED);
+    }
+    Ok(locks)
+}
+
+#[cfg(target_os = "linux")]
+fn recycle(path: &Path) -> Check<()> {
+    use std::process::{Command, Stdio};
+    let status = Command::new("/usr/bin/gio")
+        .args(["trash", "--"])
+        .arg(path)
+        .env_remove("LANHUB_TOKEN")
+        .env_remove("LANHUB_PORT")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| FAILED)?;
+    if !status.success() {
+        return Err(FAILED);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn recycle(path: &Path) -> Check<()> {
+    recycling::send(path).map_err(|_| FAILED)
+}
+
+fn process(home: &Path, entry: &Entry, permanent: bool, cancel: &AtomicBool) -> Check<()> {
+    check_cancel(cancel)?;
+    if protected(home, &entry.path) {
+        return Err(UNSAFE);
+    }
+    if !entry.unchanged() {
+        return Err(CHANGED);
+    }
+    #[cfg(target_os = "linux")]
+    if !same_mount(home, &entry.path) {
+        return Err(UNSAFE);
+    }
+    let _locks = if entry.is_dir {
+        if !allowed_cache(home, entry) {
+            return Err(UNSUPPORTED);
+        }
+        let locks = inspect_cache(entry, cancel)?;
+        if !entry.unchanged() {
+            return Err(CHANGED);
+        }
+        locks
+    } else {
+        if permanent || !entry.kind.is_empty() {
+            return Err(UNSUPPORTED);
+        }
+        Vec::new()
+    };
+    check_cancel(cancel)?;
+    if permanent {
+        // remove_dir_all refuses to follow directory symlinks. Never retry
+        // forcibly or alter permissions if another process is using the cache.
+        fs::remove_dir_all(&entry.path).map_err(|_| PARTIAL)?;
+    } else {
+        recycle(&entry.path)?;
+        if !matches!(entry.path.symlink_metadata(), Err(ref e) if e.kind()==std::io::ErrorKind::NotFound)
+        {
+            return Err("系统未确认回收成功，请重新扫描");
+        }
+    }
+    Ok(())
+}
+
+pub fn run(home: &Path, entries: &[Entry], permanent: bool, cancel: &AtomicBool) -> String {
+    if entries.is_empty() {
+        return "未选择清理项目".into();
+    }
+    if home.parent().is_none()
+        || home_dir().as_deref() != Some(home)
+        || usage::check_local(home).is_err()
+        || !home.is_dir()
+    {
+        return "无法确认本机用户主目录，未执行清理".into();
+    }
+    let mut paths: Vec<_> = entries.iter().map(|entry| &entry.path).collect();
+    paths.sort_unstable();
+    if paths.windows(2).any(|pair| pair[1].starts_with(pair[0])) {
+        return "所选路径重复或互相包含，请重新选择".into();
+    }
+    let mut done = 0;
+    let mut failed = 0;
+    let mut reason = "";
+    for entry in entries {
+        match process(home, entry, permanent, cancel) {
+            Ok(()) => done += 1,
+            Err(CANCELLED) => break,
+            Err(error) => {
+                failed += 1;
+                if reason.is_empty() || error == PARTIAL {
+                    reason = error;
+                }
+            }
+        }
+    }
+    let remaining = entries.len() - done - failed;
+    let mut status = if permanent {
+        format!("已永久清理 {done} 项缓存")
+    } else {
+        format!("已移入回收站 {done} 项")
+    };
+    if failed > 0 {
+        status.push_str(&format!("，未完成 {failed} 项。{reason}"));
+    }
+    if remaining > 0 {
+        status.push_str(&format!("。已取消，剩余 {remaining} 项未处理"));
+    }
+    if !permanent && done > 0 {
+        status.push_str("。移入回收站不释放空间，确认无误后再手动清空");
+    }
+    status
+}
+
+#[cfg(windows)]
+mod recycling {
+    use std::{
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering::Relaxed},
+        },
+    };
+    use windows::Win32::{
+        Foundation::E_ABORT,
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize,
+        },
+        UI::Shell::{
+            FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FOFX_EARLYFAILURE,
+            FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IFileOperationProgressSink,
+            IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName,
+            TSF_DELETE_RECYCLE_IF_POSSIBLE,
+        },
+    };
+    use windows_core::{Error, HRESULT, HSTRING, PCWSTR, Ref, Result, implement};
+
+    #[implement(IFileOperationProgressSink)]
+    struct RecycleOnly {
+        completed: Arc<AtomicBool>,
+    }
+
+    fn refuse() -> Result<()> {
+        Err(Error::from_hresult(E_ABORT))
+    }
+    fn require_recycle(flags: u32) -> Result<()> {
+        if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+            refuse()
+        } else {
+            Ok(())
+        }
+    }
+
+    #[allow(non_snake_case)]
+    impl IFileOperationProgressSink_Impl for RecycleOnly_Impl {
+        // The shell reevaluates recycling for each item. Veto a fallback
+        // delete before it executes, even if the drive's policy changes.
+        fn PreDeleteItem(&self, flags: u32, _: Ref<IShellItem>) -> Result<()> {
+            require_recycle(flags)
+        }
+        fn PostDeleteItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            result: HRESULT,
+            new_item: Ref<IShellItem>,
+        ) -> Result<()> {
+            result.ok()?;
+            if new_item.is_null() {
+                return refuse();
+            }
+            self.completed.store(true, Relaxed);
+            Ok(())
+        }
+        fn StartOperations(&self) -> Result<()> {
+            Ok(())
+        }
+        fn FinishOperations(&self, hr: HRESULT) -> Result<()> {
+            hr.ok()
+        }
+        fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn ResetTimer(&self) -> Result<()> {
+            Ok(())
+        }
+        fn PauseTimer(&self) -> Result<()> {
+            Ok(())
+        }
+        fn ResumeTimer(&self) -> Result<()> {
+            Ok(())
+        }
+        fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
+            refuse()
+        }
+        fn PostRenameItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> Result<()> {
+            refuse()
+        }
+        fn PreMoveItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+        ) -> Result<()> {
+            refuse()
+        }
+        fn PostMoveItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> Result<()> {
+            refuse()
+        }
+        fn PreCopyItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+        ) -> Result<()> {
+            refuse()
+        }
+        fn PostCopyItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> Result<()> {
+            refuse()
+        }
+        fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
+            refuse()
+        }
+        fn PostNewItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+            _: &PCWSTR,
+            _: u32,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> Result<()> {
+            refuse()
+        }
+    }
+
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            // SAFETY: Created only after a successful CoInitializeEx on this thread.
+            unsafe { CoUninitialize() }
+        }
+    }
+
+    pub(super) fn send(path: &Path) -> Result<()> {
+        let completed = Arc::new(AtomicBool::new(false));
+        let path = HSTRING::from(path.as_os_str());
+        // SAFETY: The worker owns its STA and drops all COM references
+        // before the apartment guard. The shell borrows a valid wide path.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let _apartment = Apartment;
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            op.SetOperationFlags(
+                FOFX_RECYCLEONDELETE
+                    | FOF_WANTNUKEWARNING
+                    | FOF_NOERRORUI
+                    | FOFX_EARLYFAILURE
+                    | FOF_SILENT,
+            )?;
+            let item: IShellItem = SHCreateItemFromParsingName(&path, None)?;
+            let guard: IFileOperationProgressSink = RecycleOnly {
+                completed: completed.clone(),
+            }
+            .into();
+            op.DeleteItem(&item, &guard)?;
+            op.PerformOperations()?;
+            if op.GetAnyOperationsAborted()?.as_bool() || !completed.load(Relaxed) {
+                return refuse();
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_shell_fallback() {
+        assert!(require_recycle(0).is_err());
+        assert!(require_recycle(TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Temp {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let p = env::temp_dir().join(format!("lanhub-cleanup-{}-{nonce}", std::process::id()));
+            fs::create_dir(&p).unwrap();
+            Self(p)
+        }
+        fn cache(&self) -> Entry {
+            let p = self.0.join("__pycache__");
+            fs::create_dir(&p).unwrap();
+            fs::write(p.join("test.pyc"), vec![0; 8192]).unwrap();
+            usage::scan(&self.0, &AtomicBool::new(false), |_| {})
+                .unwrap()
+                .caches
+                .remove(0)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn confirmed_cache_removal_and_cancellation() {
+        let home = Temp::new();
+        let cache = home.cache();
+        let flag = AtomicBool::new(true);
+        assert_eq!(process(&home.0, &cache, true, &flag), Err(CANCELLED));
+        assert!(cache.path.exists());
+        flag.store(false, Relaxed);
+        process(&home.0, &cache, true, &flag).unwrap();
+        assert!(!cache.path.exists());
+    }
+
+    #[test]
+    fn changed_files_and_wrong_roots_are_refused() {
+        let home = Temp::new();
+        let other = Temp::new();
+        let cache = home.cache();
+        let flag = AtomicBool::new(false);
+        assert_eq!(process(&other.0, &cache, true, &flag), Err(UNSAFE));
+        assert!(protected(&home.0, &home.0));
+        assert!(protected(&home.0, &home.0.join(".ssh/id_rsa")));
+        assert!(protected(
+            &home.0,
+            &home.0.join("AppData/Local/LANHub/desktop")
+        ));
+        assert!(protected(&home.0, &home.0.join("a/../b")));
+        let file = usage::scan(&home.0, &flag, |_| {})
+            .unwrap()
+            .largest
+            .remove(0);
+        assert_eq!(process(&home.0, &file, true, &flag), Err(UNSUPPORTED));
+        fs::write(&file.path, b"changed").unwrap();
+        assert_eq!(process(&home.0, &file, false, &flag), Err(CHANGED));
+        assert_eq!(process(&home.0, &cache, true, &flag), Err(CHANGED));
+        assert!(file.path.exists());
+    }
+
+    #[test]
+    fn protects_unexpected_content_in_build_folders() {
+        let home = Temp::new();
+        let target = home.0.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(home.0.join("Cargo.toml"), b"").unwrap();
+        fs::write(target.join(".rustc_info.json"), b"{}").unwrap();
+        fs::write(target.join("delivery.zip"), vec![0; 8192]).unwrap();
+        let flag = AtomicBool::new(false);
+        let cache = usage::scan(&home.0, &flag, |_| {})
+            .unwrap()
+            .caches
+            .remove(0);
+        assert_eq!(process(&home.0, &cache, true, &flag), Err(UNSUPPORTED));
+        assert!(target.join("delivery.zip").exists());
+    }
+
+    #[test]
+    fn active_cargo_build_is_preserved() {
+        let home = Temp::new();
+        let target = home.0.join("target");
+        fs::create_dir_all(target.join("debug")).unwrap();
+        fs::write(home.0.join("Cargo.toml"), b"").unwrap();
+        fs::write(target.join(".rustc_info.json"), b"{}").unwrap();
+        let blob = target.join("debug/artifact");
+        fs::write(&blob, vec![1; 8192]).unwrap();
+        let lock = File::create(target.join("debug/.cargo-lock")).unwrap();
+        lock.try_lock().unwrap();
+        let flag = AtomicBool::new(false);
+        let entry = usage::scan(&home.0, &flag, |_| {})
+            .unwrap()
+            .caches
+            .remove(0);
+        assert_eq!(process(&home.0, &entry, true, &flag), Err(BUSY));
+        assert!(blob.exists());
+        drop(lock);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejects_substitution_with_symlink() {
+        let home = Temp::new();
+        let cache = home.cache();
+        let keep = home.0.join("keep");
+        fs::rename(&cache.path, &keep).unwrap();
+        std::os::unix::fs::symlink(&keep, &cache.path).unwrap();
+        assert_eq!(
+            process(&home.0, &cache, true, &AtomicBool::new(false)),
+            Err(CHANGED)
+        );
+        assert!(keep.join("test.pyc").exists());
+    }
+}

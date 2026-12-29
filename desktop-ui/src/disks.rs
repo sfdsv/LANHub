@@ -1,6 +1,7 @@
 //! Network disks. The worker owns the mount table and revalidates every
 //! operation. Viewing saved parameters never connects to a remote host.
 use super::*;
+use crate::{remote_space as space, usage::Volume};
 
 fn smb(entry: &Value) -> bool {
     entry["protocol"] == "smb"
@@ -187,6 +188,11 @@ fn last_used(entry: &Value) -> String {
 
 #[derive(Default)]
 pub(super) struct DiskState {
+    volumes: HashMap<String, space::Reply<Volume>>,
+    checking: Option<space::Job>,
+    home_alias: String,
+    scan: Option<space::Job>,
+    report: Option<space::Reply<space::Home>>,
     status: Value,
     aliases: Vec<String>,
     alias_error: String,
@@ -209,6 +215,14 @@ struct Draft {
 }
 
 impl DiskState {
+    fn analysis_alias<'a>(&self, entry: &'a Value) -> Option<&'a str> {
+        if entry["owned"] != true || smb(entry) {
+            return None;
+        }
+        let (alias, _) = entry["source"].as_str()?.split_once(':')?;
+        (space::safe_alias(alias) && self.aliases.iter().any(|a| a == alias)).then_some(alias)
+    }
+
     fn windows(&self) -> bool {
         self.status["windows"] == true
     }
@@ -295,13 +309,82 @@ impl DiskState {
 }
 
 impl Hub {
+    fn read_volumes(&mut self, cx: &mut Context<Self>) {
+        let d = &mut self.disks;
+        if !d
+            .rows("mounts")
+            .iter()
+            .any(|entry| d.analysis_alias(entry) == Some(d.home_alias.as_str()))
+        {
+            d.scan = None;
+            d.report = None;
+        }
+        let targets = std::iter::once(String::new())
+            .chain(d.rows("mounts").iter().filter_map(|item| {
+                item["target"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            }))
+            .collect();
+        let job = space::Job::default();
+        let rx = space::capacities(targets, &job);
+        let token = job.token();
+        d.volumes.clear();
+        d.checking = Some(job);
+        cx.spawn(async move |this, cx| {
+            while let Ok((target, result)) = rx.recv().await {
+                if this
+                    .update(cx, |h, cx| {
+                        if h.disks
+                            .checking
+                            .as_ref()
+                            .is_some_and(|job| job.matches(&token))
+                        {
+                            h.disks.volumes.insert(target, result);
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn analyze_home(&mut self, alias: String, cx: &mut Context<Self>) {
+        if self.disks.scan.is_some() || !self.disks.aliases.contains(&alias) {
+            return;
+        }
+        let job = space::Job::default();
+        let token = job.token();
+        let rx = space::analyze(alias.clone(), &job);
+        self.disks.home_alias = alias;
+        self.disks.report = None;
+        self.disks.scan = Some(job);
+        cx.spawn(async move |this, cx| {
+            let result = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("未能完成远端统计。".into()));
+            let _ = this.update(cx, |h, cx| {
+                if h.disks.scan.as_ref().is_some_and(|job| job.matches(&token)) {
+                    h.disks.report = Some(result);
+                    h.disks.scan = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn enter_disks(&mut self, cx: &mut Context<Self>) {
         if !self.disks.busy.is_empty() {
             return;
         }
         self.disks.busy = "正在读取本机挂载…".into();
-        self.disks.status = Value::Null;
-        self.disks.aliases.clear();
         self.disks.alias_error.clear();
         self.disks.message.clear();
         self.call("sshList", json!({}), cx, |hub, result, cx| {
@@ -313,16 +396,25 @@ impl Hub {
                         .filter(|v| !v.is_empty())
                         .collect()
                 }
-                Ok(_) => hub.disks.alias_error = "无法读取 SSH 主机。".into(),
-                Err(error) => hub.disks.alias_error = format!("读取 SSH 主机失败 · {error}"),
+                Ok(_) => {
+                    hub.disks.aliases.clear();
+                    hub.disks.alias_error = "无法读取 SSH 主机。".into();
+                }
+                Err(error) => {
+                    hub.disks.aliases.clear();
+                    hub.disks.alias_error = format!("读取 SSH 主机失败 · {error}");
+                }
             }
             // Host lookup is optional for SMB. Always read the OS inventory.
-            hub.call("sshMountStatus", json!({}), cx, |hub, reply, _| {
+            hub.call("sshMountStatus", json!({}), cx, |hub, reply, cx| {
                 let disks = &mut hub.disks;
                 disks.busy.clear();
                 disks.failed = reply.is_err();
                 match reply {
-                    Ok(status) => disks.status = status,
+                    Ok(status) => {
+                        disks.status = status;
+                        hub.read_volumes(cx);
+                    }
                     Err(error) => disks.message = error,
                 }
             });
@@ -347,7 +439,7 @@ impl Hub {
         };
         self.disks.busy = busy.into();
         self.disks.message.clear();
-        self.call(op, args, cx, move |hub, reply, _| {
+        self.call(op, args, cx, move |hub, reply, cx| {
             let state = &mut hub.disks;
             state.busy.clear();
             state.failed = reply.is_err();
@@ -361,6 +453,9 @@ impl Hub {
                         state.history = false;
                     }
                     state.message = done.into();
+                    if matches!(op, "sshMount" | "sshRemount" | "sshUnmount") {
+                        hub.read_volumes(cx);
+                    }
                 }
                 Err(error) => state.message = error,
             }
@@ -493,22 +588,103 @@ impl Hub {
         }
     }
 
+    fn volume_line(&self, target: &str) -> Div {
+        match self.disks.volumes.get(target) {
+            Some(Ok(v)) if v.total > 0 => {
+                let used = 1.0 - (v.available as f32 / v.total as f32).clamp(0., 1.);
+                let color = if used >= 0.9 { WARN } else { TEAL };
+                row()
+                    .gap(px(12.))
+                    .child(
+                        text(
+                            format!(
+                                "{} 可用，共 {}",
+                                size_label(v.available),
+                                size_label(v.total)
+                            ),
+                            13.,
+                            color,
+                        )
+                        .w(px(179.))
+                        .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(6.))
+                            .bg(rgb(0xe3ebed))
+                            .rounded_full()
+                            .child(
+                                div()
+                                    .w(gpui::relative(used))
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(rgb(color)),
+                            ),
+                    )
+            }
+            Some(Ok(_)) => text("容量不可用", 13., QUIET),
+            Some(Err(e)) => text(e.clone(), 13., WARN),
+            None => text("正在读取容量…", 13., QUIET),
+        }
+    }
+
     fn live_disk(&self, i: usize, entry: &Value, cx: &mut Context<Self>) -> Div {
         let owned = entry["owned"] == true;
+        let alias = self.disks.analysis_alias(entry);
         let mut head = row()
-            .gap(px(10.))
+            .gap(px(8.))
             .child(icon("inbox", 21., if owned { TEAL } else { QUIET }))
-            .child(strong(protocol(entry), 15.))
-            .child(text(
-                if owned {
-                    "LANHub 挂载"
+            .child(
+                strong(s(&entry["source"]), 15.)
+                    .min_w_0()
+                    .flex_1()
+                    .truncate(),
+            )
+            .child(
+                text(
+                    if owned {
+                        protocol(entry).to_owned()
+                    } else {
+                        format!("{} · 外部挂载", protocol(entry))
+                    },
+                    13.,
+                    QUIET,
+                )
+                .flex_shrink_0(),
+            );
+        let mut panel = None;
+        if let Some(alias) = alias {
+            let d = &self.disks;
+            let selected = d.home_alias == alias;
+            let name = alias.to_owned();
+            if d.scan.is_none() {
+                let label = if selected && d.report.is_some() {
+                    "重新分析"
                 } else {
-                    "外部挂载 · 仅展示"
-                },
-                13.,
-                QUIET,
-            ))
-            .child(spacer());
+                    "分析远端主目录"
+                };
+                head = head.child(button(("home-scan", i), label, cx, move |h, _, cx| {
+                    h.analyze_home(name.clone(), cx)
+                }));
+                if selected && let Some(result) = &d.report {
+                    head = head.child(button(("home-close", i), "收起", cx, |h, _, _| {
+                        h.disks.report = None
+                    }));
+                    panel = Some(match result {
+                        Ok(summary) => home_summary(summary),
+                        Err(error) => text(error.clone(), 13., WARN),
+                    });
+                }
+            } else if selected {
+                head = head.child(button(("home-cancel", i), "取消分析", cx, |h, _, _| {
+                    h.disks.scan = None;
+                    h.disks.report = Some(Err("已取消本次查询。".into()));
+                }));
+                panel = Some(text("正在远端统计当前账号的主目录…", 13., TEAL));
+            }
+        }
         if self.disks.busy.is_empty()
             && let Some(args) = manage_args(entry)
         {
@@ -528,10 +704,12 @@ impl Hub {
                 ));
         }
         surface()
-            .gap(px(6.))
+            .py(px(9.))
+            .gap(px(3.))
             .child(head)
-            .child(text(format!("远端  {}", s(&entry["source"])), 13., QUIET))
-            .child(text(format!("本机  {}", s(&entry["target"])), 14., INK))
+            .child(text(format!("本机  {}", s(&entry["target"])), 13., QUIET))
+            .child(self.volume_line(&s(&entry["target"])))
+            .children(panel)
     }
 
     fn history_disk(&self, i: usize, entry: &Value, cx: &mut Context<Self>) -> Div {
@@ -688,7 +866,24 @@ impl Hub {
         if disks.status.is_null() {
             return body;
         }
-        body = body.child(self.disk_status());
+        if !disks.history {
+            body = body.child(
+                surface()
+                    .py(px(9.))
+                    .gap(px(3.))
+                    .child(
+                        row()
+                            .gap(px(10.))
+                            .child(icon("devices", 21., TEAL))
+                            .child(strong("本机 · 用户主目录所在卷", 15.))
+                            .child(spacer())
+                            .child(button("local-analysis", "磁盘分析", cx, |h, _, cx| {
+                                h.navigate(4, cx)
+                            })),
+                    )
+                    .child(self.volume_line("")),
+            );
+        }
         let rows = disks.rows(if disks.history { "history" } else { "mounts" });
         if rows.is_empty() {
             let label = if disks.history {
@@ -698,7 +893,9 @@ impl Hub {
             } else {
                 "暂无网络磁盘。请检查上方提示后刷新。"
             };
-            return body.child(surface().child(text(label, 14., QUIET)));
+            return body
+                .child(self.disk_status())
+                .child(surface().child(text(label, 14., QUIET)));
         }
         if disks.history {
             body = body.child(text(
@@ -714,7 +911,7 @@ impl Hub {
                 self.live_disk(i, row, cx)
             });
         }
-        body
+        body.child(self.disk_status())
     }
 
     fn disk_aliases(&self, cx: &mut Context<Self>) -> Div {
@@ -897,6 +1094,68 @@ impl Hub {
             });
         form.child(footer)
     }
+}
+
+pub(super) fn size_label(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = "B";
+    for suffix in ["KB", "MB", "GB", "TB", "PB"] {
+        if value < 1000. {
+            break;
+        }
+        value /= 1000.;
+        unit = suffix;
+    }
+    format!("{value:.1} {unit}")
+}
+
+fn home_summary(home: &space::Home) -> Div {
+    let description = if home.windows {
+        "文件逻辑大小，跳过链接"
+    } else {
+        "实际占用，限同一文件系统"
+    };
+    let mut panel = column()
+        .gap(px(6.))
+        .p(px(12.))
+        .rounded(px(9.))
+        .bg(rgb(0xf4f8f9))
+        .child(strong(
+            format!("{}   ·   {}", home.path, size_label(home.total)),
+            14.,
+        ))
+        .child(text(
+            format!("{description}，显示占用最多的 12 项。"),
+            13.,
+            QUIET,
+        ));
+    if home.partial {
+        panel = panel.child(text("部分目录无法读取，以下为不完整统计。", 13., WARN));
+    }
+    for (amount, name) in &home.dirs {
+        let frac = (*amount as f32 / home.total.max(1) as f32).min(1.);
+        panel = panel.child(
+            row()
+                .gap(px(10.))
+                .child(text(name.clone(), 13., INK).flex_1().min_w_0().truncate())
+                .child(
+                    div()
+                        .w(gpui::relative(0.28))
+                        .h(px(5.))
+                        .rounded_full()
+                        .bg(rgb(0xd8e7e7))
+                        .child(
+                            div()
+                                .w(gpui::relative(frac))
+                                .h_full()
+                                .rounded_full()
+                                .bg(rgb(TEAL)),
+                        ),
+                )
+                .child(text(size_label(*amount), 13., TEAL).w(px(92.)).text_right()),
+        );
+    }
+    panel
 }
 
 #[cfg(test)]

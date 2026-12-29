@@ -7,6 +7,12 @@ pub struct Icons;
 impl AssetSource for Icons {
     fn load(&self, name: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let d = match name {
+            "usage" => {
+                r#"<path d="M10 3a9 9 0 1 0 11 11H10Z"/><path d="M14 2v8h8a9 9 0 0 0-8-8Z"/>"#
+            }
+            "remote" => {
+                r#"<path d="M3 6V4h7l2 3h9v3M2 10h20l-2 10H4Z"/><path d="M8 15h8m-3-3 3 3-3 3"/>"#
+            }
             "hub" => {
                 r#"<path d="M12 4v8L3 9m9 3 9-3m-9 3-6 8m6-8 6 8" /><g fill="black" stroke="none"><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="3" r="3"/><circle cx="3" cy="9" r="3"/><circle cx="21" cy="9" r="3"/><circle cx="6" cy="20" r="3"/><circle cx="18" cy="20" r="3"/></g>"#
             }

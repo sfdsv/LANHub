@@ -2,16 +2,25 @@
 
 | 包 | 用法 | 数据位置 |
 | --- | --- | --- |
-| `LANHub-0.4.0-windows-x64-setup.exe` | 双击安装，完成后从开始菜单打开 | `%LOCALAPPDATA%\LANHub` |
-| `LANHub-0.4.0-windows-x64-portable.zip` | 完整解压到自己的可写目录，双击根目录 `LANHub.exe` | 解压目录 |
+| `LANHub-0.5.0-windows-x64-setup.exe` | 双击安装，完成后从开始菜单打开 | `%LOCALAPPDATA%\LANHub` |
+| `LANHub-0.5.0-windows-x64-portable.zip` | 完整解压到自己的可写目录，双击根目录 `LANHub.exe` | 解压目录 |
 
 两种版本都以当前用户身份运行，包含 Rust 后端、原生托盘、GPUI 桌面界面、图标和所需的 x64 VC 运行库。无需另装 Rust 或开发工具。界面使用 Windows 自带的 Direct3D 11、DirectWrite 和 ICU。文件发送需要本机 OpenSSH 客户端和远端 SFTP 权限。SSHFS 挂载需要 WinFsp 和 SSHFS-Win。SMB 临时映射使用 Windows 自带的网络提供程序。安装 LANHub 不会启用 Windows SSH 服务。主动选择启用服务时，Windows 会单独请求管理员确认。
+
+## 终端、站点与磁盘
+
+- 在「我的设备」或「SSH 管理」中打开 SSH 或 SFTP 终端。优先使用 Windows Terminal，未检测到时尝试系统控制台。交互式登录优先使用系统 OpenSSH，找不到客户端时尝试标准安装目录下 Git for Windows 的 OpenSSH。首次连接请核对指纹。「SFTP 浏览」使用密钥或 SSH Agent，若终端可用但图形浏览失败，请检查两个客户端使用的配置和主机指纹。
+- 「远程文件 → 添加站点」支持 SFTP、FTP 与显式 FTPS。FTP/FTPS 调用 `%SystemRoot%\System32\curl.exe`，可在 PowerShell 执行 `& "$env:SystemRoot\System32\curl.exe" --version` 检查协议支持。匿名和账号密码均使用被动模式直连。FTP 明文发送密码和文件，发布时优先使用 SFTP 或显式 FTPS。FTP/FTPS 上传可能覆盖已有文件，中断后可能留下不完整的文件。
+- 「网络磁盘 → 已挂载」查看本机和挂载容量。由 LANHub 管理且仍能匹配 SSH 别名的 SSHFS 挂载可选「分析远端主目录」。需要本机 `System32\OpenSSH\ssh.exe`、免密登录和远程命令权限。Linux 目标需 GNU `du`，Windows 目标需 Windows PowerShell。只查看该账号主目录汇总，不提供远端清理。
+- 「磁盘分析」可逐层读取本地目录、定位大文件和筛选缓存。普通文件只能移入系统回收站。核对无误后再手动清空回收站释放空间。「永久清理缓存」不可恢复，仅可用于核验通过的缓存与构建产物。关闭窗口前请完成或取消磁盘操作和站点传输。
+
+两种版本的 `sites.json` 均位于上表的数据目录，明文记录站点名称、协议、主机、端口、用户名和目录，不保存密码。安装版可能缓存目录占用估算，便携版不持久化该缓存。详见[使用说明](../../README.md)。
 
 ## 安装、升级与卸载
 
 1. 先比对发布者提供的 SHA-256。此构建脚本未对安装程序和启动器执行代码签名。
 2. 升级时请先保存工作，完成传输、卸载 LANHub 创建的挂载，并从托盘选择「退出 LANHub」。关掉窗口仍会保留托盘。运行中的程序会阻止覆盖。
-3. 手工安装在 `%LOCALAPPDATA%\LANHub` 的旧版本可以原地升级。建议先在本机私有目录备份 `device.key`、`device.der`、`peer.der`、`devices.json`、`profile`、`endpoint` 和 `sent.json` 中已有的文件。不要把私钥移动到其他电脑。
+3. 手工安装在 `%LOCALAPPDATA%\LANHub` 的旧版本可以原地升级。建议先在本机私有目录备份 `device.key`、`device.der`、`peer.der`、`devices.json`、`sites.json`、`sshfs-history.json`、`profile`、`endpoint` 和 `sent.json` 中已有的文件。不要把私钥移动到其他电脑。
 4. 全新安装在首次打开前创建本机身份，已有身份会复用。如果密钥和证书只剩一份、文件为空，或存在旧配置却找不到身份，安装会停止。请从同一台电脑的备份恢复，不要重复初始化。
 5. 安装器将应用加入当前用户的开始菜单，并刷新已授权的「发送到」目标。原有登录自启偏好保留。使用系统 Windows PowerShell 处理安装和快捷方式，脚本使用的 `RemoteSigned` 设置仅对该进程生效。若组织策略禁止运行脚本，请联系系统管理员。
 6. 从 Windows「设置 → 应用 → 已安装的应用」卸载。卸载程序仅移除与内置清单哈希匹配的程序文件、经核实的 LANHub 快捷方式和卸载入口。用户改过的程序文件、配置、密钥、传输记录和收到的文件会保留。卸载不会撤销已有 SSH 公钥授权，也不会关闭已另行启用的 SSH 服务。
@@ -22,9 +31,11 @@
 - 不注册安装入口、登录自启或「发送到」快捷方式。使用应用窗口或托盘发送文件。SSH 配置、主机指纹和 SSH 密钥仍按当前系统用户管理，文件接收目录由设备设置决定。
 - 解压目录第一次使用后就包含私人身份信息。给其他电脑分发时请使用原始 ZIP。更新时先退出托盘，备份本机身份和配置，再将新 ZIP 解压到同一目录。请勿解压至安装版目录。
 
-## 在 Windows x64 上构建 0.4.0
+## 在 Windows x64 上构建 0.5.0
 
 准备 Rust 1.100.0 的 `x86_64-pc-windows-msvc` 工具链、Visual Studio Build Tools 的 x64 MSVC 工具集和 Windows SDK。`cargo.exe` 需要能在当前 PowerShell 中直接调用。SDK 的 `rc.exe` 编译图标资源，`fxc.exe` 编译 Direct3D 着色器。使用 64 位 PowerShell，从仓库根目录执行。
+
+**正式构建使用同一版本的完整仓库。** 如果仅将 GPUI 工程同步到 Windows 构建机，必须同时复制 `desktop-ui/`、`src/tray/sftp.rs` 和整个 `src/tray/sftp/` 子目录，保持仓库相对布局。`build-ui.ps1` 构建的界面直接引用这些 SFTP 源码。发行包按运行清单收录二进制和资源，系统 curl 在运行时调用。
 
 ```powershell
 $previous = $env:CARGO_ENCODED_RUSTFLAGS
@@ -75,5 +86,5 @@ packaging/windows/verify.sh
 在已登录的普通用户桌面上，先核对 ZIP 来自可信构建并匹配发行清单，再用 PowerShell 运行以下测试。它会在临时目录生成独立身份，打开 GPUI 窗口，验证再次启动会复用窗口，最后退出并移除测试目录。没有图形桌面的 SSH 会话不能执行这项测试。
 
 ```powershell
-.\packaging\windows\test-portable.ps1 -Archive .\dist\LANHub-0.4.0-windows-x64-portable.zip
+.\packaging\windows\test-portable.ps1 -Archive .\dist\LANHub-0.5.0-windows-x64-portable.zip
 ```

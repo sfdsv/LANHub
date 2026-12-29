@@ -113,6 +113,40 @@ impl SshState {
 }
 
 impl Hub {
+    pub(super) fn open_terminal(
+        &mut self,
+        client: terminal::Client,
+        device: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let host = s(&device["host"]);
+        let user = s(&device["user"]);
+        let port = device["port"].as_u64().unwrap_or_default();
+        let (tx, rx) = async_channel::bounded(1);
+        // Some launchers stay attached to the interactive process. Reap it on
+        // its own thread instead of tying up a GPUI executor until logout.
+        let start = std::thread::Builder::new()
+            .name("lanhub-terminal".into())
+            .spawn(move || {
+                if let Err(e) = terminal::launch(client, &host, &user, port) {
+                    let _ = tx.send_blocking(e);
+                }
+            });
+        if let Err(e) = start {
+            self.note = format!("无法创建终端任务 · {e}");
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            if let Ok(error) = rx.recv().await {
+                let _ = this.update(cx, |h, cx| {
+                    h.note = error;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn enter_ssh(&mut self, cx: &mut Context<Self>) {
         self.set(SEARCH, "", cx);
         if !self.ssh.busy.is_empty() {
@@ -409,7 +443,35 @@ impl Hub {
                 },
             )));
         }
-        surface().child(header)
+        let ssh = json!({"host":host["alias"]});
+        let sftp = ssh.clone();
+        let browse = ssh.clone();
+        surface().gap(px(12.)).child(header).child(
+            row()
+                .flex_wrap()
+                .gap(px(8.))
+                .border_t_1()
+                .border_color(rgb(BORDER))
+                .pt(px(10.))
+                .child(button(
+                    ("ssh-shell", i),
+                    "SSH 终端",
+                    cx,
+                    move |hub, _, cx| hub.open_terminal(terminal::Client::Ssh, &ssh, cx),
+                ))
+                .child(button(
+                    ("sftp-files", i),
+                    "SFTP 浏览",
+                    cx,
+                    move |hub, _, cx| hub.open_sftp(browse.clone(), cx),
+                ))
+                .child(button(
+                    ("sftp-shell", i),
+                    "SFTP 终端",
+                    cx,
+                    move |hub, _, cx| hub.open_terminal(terminal::Client::Sftp, &sftp, cx),
+                )),
+        )
     }
 
     pub(super) fn ssh_page(&self, cx: &mut Context<Self>) -> Div {

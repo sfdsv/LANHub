@@ -44,3 +44,8 @@ smb-mounts.json
 smb-mounts.lock
 smb-mounts.*.tmp
 ssh-enroll-*
+
+sites.json
+sites.lock
+.sites-*.tmp
+disk-estimates-v1.json

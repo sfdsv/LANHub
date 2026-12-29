@@ -1,10 +1,24 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod analyzer;
 mod bridge;
+mod cleanup;
+mod file_io;
+mod files;
+mod ftp;
+mod remote_space;
+mod sites;
+mod terminal;
+mod usage;
+mod usage_cache;
+// Use the same framing, host validation and pipelining as tray transfers.
 mod disks;
 mod editor;
 mod icons;
 mod input;
 mod pairing;
+#[path = "../../src/tray/sftp.rs"]
+#[allow(dead_code, unused_imports)]
+mod sftp;
 mod ssh;
 mod style;
 use gpui::{Entity, SharedString};
@@ -28,11 +42,13 @@ const TEAL: u32 = 0x00786c;
 const MINT: u32 = 0x67e4c7;
 const BORDER: u32 = 0xdde6e9;
 const WHITE: u32 = 0xffffff;
-const NAV: [(&str, &str); 6] = [
+const NAV: [(&str, &str); 8] = [
     ("devices", "我的设备"),
     ("tasks", "传输任务"),
     ("terminal", "SSH 管理"),
     ("disk", "网络磁盘"),
+    ("usage", "磁盘分析"),
+    ("remote", "远程文件"),
     ("settings", "设置"),
     ("inbox", "本机接收目录"),
 ];
@@ -62,6 +78,9 @@ struct Hub {
     fields: HashMap<&'static str, Entity<input::TextInput>>,
     ssh: ssh::SshState,
     disks: disks::DiskState,
+    analyzer: analyzer::Analyzer,
+    sites: sites::Sites,
+    browser: files::Browser,
     editor: editor::EditorState,
     pairing: pairing::PairState,
     selected: Value,
@@ -77,6 +96,11 @@ impl Hub {
         cx: &mut Context<Self>,
     ) -> Self {
         let root_focus = cx.focus_handle();
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |hub, cx| hub.allow_file_close(cx))
+                .unwrap_or(true)
+        });
         window.focus(&root_focus, cx);
         let mut state = Self {
             root_focus,
@@ -96,6 +120,9 @@ impl Hub {
             fields: HashMap::new(),
             ssh: Default::default(),
             disks: Default::default(),
+            analyzer: Default::default(),
+            sites: Default::default(),
+            browser: Default::default(),
             editor: Default::default(),
             pairing: Default::default(),
             selected: Value::Null,
@@ -278,7 +305,7 @@ impl Hub {
     }
     fn navigate(&mut self, page: usize, cx: &mut Context<Self>) {
         self.filter = 0;
-        if page == 5 {
+        if page == NAV.len() - 1 {
             self.inbox(cx);
             return;
         }
@@ -288,6 +315,12 @@ impl Hub {
         }
         if page == 3 {
             self.enter_disks(cx);
+        }
+        if page == 4 {
+            self.enter_analyzer(cx);
+        }
+        if page == 5 {
+            self.load_sites(cx);
         }
         if page == 0 || page == 1 {
             self.refresh(cx)
@@ -334,6 +367,7 @@ impl Hub {
                 "pairing" => self.pairing_dialog(cx),
                 "ssh" => self.ssh_dialog(cx),
                 "disk" => self.disk_dialog(cx),
+                "site" => self.site_dialog(cx),
                 _ => self.choices(cx),
             };
             (title.into(), panel)
@@ -400,6 +434,8 @@ impl Render for Hub {
             1 => self.transfers(cx),
             2 => self.ssh_page(cx),
             3 => self.disks_page(cx),
+            4 => self.analyzer_page(cx),
+            5 => self.files_page(cx),
             _ => self.settings(cx),
         };
         let content = div()
@@ -434,7 +470,7 @@ impl Render for Hub {
                     _ => (),
                 }
             }))
-            .child(self.sidebar(narrow, cx))
+            .child(self.sidebar(narrow, window.viewport_size().height < px(590.), cx))
             .child(
                 column()
                     .min_w_0()
@@ -484,6 +520,9 @@ impl Render for Hub {
 }
 
 fn main() -> anyhow::Result<()> {
+    if remote_space::capacity_helper()? {
+        return Ok(());
+    }
     let (client, data, events) = bridge::Client::connect()?;
     application()
         .with_assets(icons::Icons)
