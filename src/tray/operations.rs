@@ -109,17 +109,66 @@ impl Operations {
     }
 
     fn enable(&mut self, enabled: bool) -> Result<()> {
-        if enabled {
-            let Some(device) = active(&self.cfg) else {
-                emit(json!({"event":"show","page":"devices"}))?;
-                bail!("请先配对，再选择要同步的设备")
-            };
-            config::start(device)?;
-        } else if active(&self.cfg).is_some() {
+        ensure!(!self.standalone, "请从托盘管理剪贴板");
+        if !enabled {
+            // Always let the user stop the owned agent, including when the
+            // view has gone stale. Preserve newer device edits on disk.
+            if cfg!(any(windows, target_os = "macos")) || active(&self.cfg).is_some() {
+                config::stop()?;
+            }
+            let mut latest = config::load()?;
+            latest["enabled"] = json!(false);
+            config::save(&latest)?;
+            self.cfg = latest;
+            return Ok(());
+        }
+
+        if active(&self.cfg).is_none() {
+            emit(json!({"event":"show","page":"devices"}))?;
+            bail!("请先配对，再选择要同步的设备")
+        }
+        self.activate(&self.cfg["active"].clone())
+    }
+
+    /// The post-pairing prompt, device menu and clipboard switch must all
+    /// use the same consent transaction, including when switching peers.
+    fn activate(&mut self, id: &Value) -> Result<()> {
+        ensure!(!self.standalone, "请从托盘管理剪贴板");
+        ensure!(
+            config::load()? == self.cfg,
+            "设备配置已变化，请重新打开设置"
+        );
+        let device = find(&self.cfg, id)?;
+        ensure!(device["cert"] != "", "请先配对");
+        let was_enabled = self.cfg["enabled"] == true;
+        if was_enabled {
+            if &self.cfg["active"] == id {
+                return config::start(device);
+            }
+            // Never send to the old peer after committing a change of target.
             config::stop()?;
         }
-        self.cfg["enabled"] = json!(enabled);
-        config::save(&self.cfg)
+        let mut next = self.cfg.clone();
+        next["active"] = id.clone();
+        next["enabled"] = json!(true);
+        config::save(&next)?;
+        if let Err(error) = config::start(device) {
+            let stopped = config::stop();
+            if config::load()? == next {
+                // Keep the old selection but do not silently resume sending to it.
+                let mut fallback = self.cfg.clone();
+                fallback["enabled"] = json!(false);
+                config::save(&fallback).context("启动失败，无法还原剪贴板同步设置")?;
+                self.cfg = fallback;
+            }
+            stopped?;
+            if was_enabled {
+                return Err(error).context("切换失败，剪贴板同步已停止，请手动重新启用");
+            }
+            return Err(error);
+        }
+        self.cfg = next;
+        Ok(())
     }
 
     fn persist(&mut self, next: Value, restart: bool) -> Result<()> {
@@ -304,6 +353,13 @@ impl Operations {
             "enable" | "start" | "stop" | "toggle" | "reconnect" => self.enable(match op {
                 "enable" => boolean()?,
                 "toggle" => self.cfg["enabled"] != true,
+                "reconnect" => {
+                    ensure!(
+                        self.cfg["enabled"] == true,
+                        "剪贴板同步已关闭，请先手动启用"
+                    );
+                    true
+                }
                 _ => op != "stop",
             })?,
             "auto" | "toggle-auto" => {
@@ -356,26 +412,21 @@ impl Operations {
                 }
                 self.persist(next, restart)?;
             }
-            "remove" | "activate" | "unpair" => {
+            "activate" => self.activate(id)?,
+            "remove" | "unpair" => {
                 let d = find(&self.cfg, id)?;
                 let mut next = self.cfg.clone();
-                let restart = op == "activate" || &next["active"] == id;
-                if op == "activate" {
-                    ensure!(d["cert"] != "", "请先配对");
-                    next["active"] = id.clone();
-                    next["enabled"] = json!(true);
+                let restart = &next["active"] == id;
+                if restart {
+                    next["enabled"] = json!(false);
+                    next["active"] = json!("");
+                }
+                let devices = next["devices"].as_array_mut().unwrap();
+                let index = devices.iter().position(|old| old == d).unwrap();
+                if op == "remove" {
+                    devices.remove(index);
                 } else {
-                    if restart {
-                        next["enabled"] = json!(false);
-                        next["active"] = json!("");
-                    }
-                    let devices = next["devices"].as_array_mut().unwrap();
-                    let index = devices.iter().position(|old| old == d).unwrap();
-                    if op == "remove" {
-                        devices.remove(index);
-                    } else {
-                        devices[index]["cert"] = json!("");
-                    }
+                    devices[index]["cert"] = json!("");
                 }
                 self.persist(next, restart)?;
             }

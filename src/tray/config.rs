@@ -276,7 +276,9 @@ fn extension(action: &str) -> Result<bool> {
 
 pub fn stop() -> Result<()> {
     #[cfg(any(windows, target_os = "macos"))]
-    if Path::new("agent.pid").exists() {
+    // The tray owns the process handle. A missing PID observation must
+    // never be taken as proof that the clipboard child has stopped.
+    if crate::running()? {
         agent("stop")?
     }
     #[cfg(target_os = "linux")]
@@ -296,6 +298,8 @@ pub fn stop() -> Result<()> {
 }
 
 pub fn start(d: &Value) -> Result<()> {
+    #[cfg(any(windows, target_os = "macos"))]
+    ensure!(crate::running()?, "请先在桌面启动 LANHub");
     let m = mask(d)?;
     let send = if d["direction"] == "receive" { 0 } else { m };
     let recv = if d["direction"] == "send" { 0 } else { m };

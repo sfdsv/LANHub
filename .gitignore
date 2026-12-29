@@ -49,3 +49,13 @@ sites.json
 sites.lock
 .sites-*.tmp
 disk-estimates-v1.json
+
+input-share.json
+input-share.state
+.input-share-*.tmp
+input-follow-lg
+input-target
+input.lock
+input-target.read
+/vendor/*/Cargo.lock
+/vendor/*/target/

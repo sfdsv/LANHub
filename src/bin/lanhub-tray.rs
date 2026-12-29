@@ -3,6 +3,8 @@
 
 #[path = "../tray/bridge.rs"]
 mod bridge;
+#[path = "../tray/kvm.rs"]
+mod kvm;
 #[path = "../tray/records.rs"]
 mod records;
 #[path = "../tray/snapshot.rs"]
@@ -193,7 +195,11 @@ fn tick() -> Snapshot {
     });
     #[cfg(target_os = "linux")]
     let live = pid.is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists());
-    let mut state = if !enabled {
+    #[cfg(any(windows, target_os = "macos"))]
+    let running = RUNTIME.with_borrow(|runtime| runtime.agent.running());
+    #[cfg(target_os = "linux")]
+    let running = true;
+    let mut state = if !enabled || !running {
         "stopped"
     } else if !live {
         "waiting"
@@ -358,6 +364,8 @@ fn main() -> Result<()> {
         dispatch(&op);
     }
     let result = platform::run();
+    // Let a running input helper release control before the tray disappears.
+    RUNTIME.with_borrow_mut(|runtime| runtime.bridge.take());
     let _ = fs::remove_file("native.ui");
     let _ = fs::remove_file("native.pid");
     result

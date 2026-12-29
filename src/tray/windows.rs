@@ -187,7 +187,24 @@ impl Tray {
             (title.as_str(), "", MF_GRAYED),
             ("", "", MF_SEPARATOR),
             ("启用剪贴板同步", "toggle", checked(snapshot.enabled)),
-            ("重新连接", "reconnect", MF_STRING),
+            (
+                "重新连接剪贴板",
+                "reconnect",
+                if snapshot.enabled {
+                    MF_STRING
+                } else {
+                    MF_GRAYED
+                },
+            ),
+            (
+                "关闭键鼠共享",
+                "inputStop",
+                if std::path::Path::new("input-share.json").is_file() {
+                    MF_STRING
+                } else {
+                    MF_GRAYED
+                },
+            ),
             ("", "", MF_SEPARATOR),
             ("发送文件…", "pick-files", MF_STRING),
             ("发送文件夹…", "pick-folder", MF_STRING),

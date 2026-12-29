@@ -4,7 +4,7 @@ typedef void (*Action)(const char *);
 typedef void (*Poll)(void);
 @interface HubMenu : NSObject <NSApplicationDelegate>
 @property NSStatusItem *item;
-@property NSMenuItem *status, *clipboard, *startup;
+@property NSMenuItem *status, *clipboard, *startup, *stopInput, *reconnect;
 @property Action action;
 @property Poll poll;
 @end
@@ -28,7 +28,8 @@ typedef void (*Poll)(void);
     [self add:@"打开接收目录" command:@"inbox"];
     [self.item.menu addItem:NSMenuItem.separatorItem];
     self.clipboard = [self add:@"启用剪贴板同步" command:@"toggle"];
-    [self add:@"重新连接" command:@"reconnect"];
+    self.reconnect = [self add:@"重新连接剪贴板" command:@"reconnect"];
+    self.stopInput = [self add:@"关闭键鼠共享" command:@"inputStop"];
     self.startup = [self add:@"登录时启动" command:@"toggle-auto"];
     [self.item.menu addItem:NSMenuItem.separatorItem];
     [self add:@"退出 LANHub" command:@"quit"];
@@ -90,6 +91,8 @@ void hub_update(const char *title, const char *state, bool enabled, bool login, 
     hub.item.button.toolTip = hub.status.title;
     hub.item.button.title = strcmp(state,"busy")==0 ? @" ↕" : @"";
     hub.clipboard.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+    hub.reconnect.hidden = !enabled;
+    hub.stopInput.hidden = ![NSFileManager.defaultManager fileExistsAtPath:@"input-share.json"];
     hub.startup.state = login ? NSControlStateValueOn : NSControlStateValueOff;
     if (*notice) {
         until = [NSDate dateWithTimeIntervalSinceNow:12];

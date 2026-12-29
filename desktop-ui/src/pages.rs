@@ -94,17 +94,17 @@ impl Hub {
                     cx,
                     move |h, _, cx| h.start_pairing(pair.clone(), cx),
                 ));
+            #[cfg(any(windows, target_os = "macos"))]
+            if let Some(action) = self.input_share_action(d, cx) {
+                form = form.child(action);
+            }
             for (op, label, warning) in [
                 (
                     "activate",
                     "切换剪贴板到此设备",
                     "启用同步后，密码、令牌和截图也可能发送给这台设备。",
                 ),
-                (
-                    "unpair",
-                    "解除配对",
-                    "解除剪贴板配对，保留该设备的文件发送权限。",
-                ),
+                ("unpair", "解除配对", "解除设备配对，保留文件发送权限。"),
                 (
                     "remove",
                     "删除设备",
@@ -171,46 +171,39 @@ impl Hub {
         let devices = items(&self.data["devices"]);
         let active = devices.iter().find(|d| d["id"] == self.data["active"]);
         let enabled = self.data["enabled"] == true;
-        let state = match self.data["status"].as_str() {
-            Some("connected") => "已连接",
-            Some("waiting") => "连接中",
-            Some("stopped") => "已停止",
-            Some("disconnected") => "连接中断",
-            _ => "未连接",
-        };
-        let mut body = list()
-            .child(
-                surface().child(
-                    row()
-                        .gap(px(12.))
-                        .child(icon(
-                            "clipboard",
-                            22.,
-                            if state == "已连接" { TEAL } else { QUIET },
-                        ))
-                        .child(info(
-                            format!("剪贴板同步  ·  {state}"),
-                            active
-                                .map(|d| s(&d["name"]))
-                                .unwrap_or_else(|| "未选择剪贴板同步设备".into()),
-                        ))
-                        .when(active.is_some(), |v| {
-                            v.child(
-                                action("refresh", cx, |h, _, cx| {
-                                    h.run("enable", json!({"value":true}), cx)
-                                })
+        let state = connections::clipboard_state(&self.data);
+        let body = list().child(
+            surface().child(
+                row()
+                    .gap(px(12.))
+                    .child(icon(
+                        "clipboard",
+                        22.,
+                        if state == "已连接" { TEAL } else { QUIET },
+                    ))
+                    .child(info(
+                        format!("剪贴板同步  ·  {state}"),
+                        active
+                            .map(|d| s(&d["name"]))
+                            .unwrap_or_else(|| "未选择剪贴板同步设备".into()),
+                    ))
+                    .when(active.is_some() && enabled, |v| {
+                        v.child(
+                            action("refresh", cx, |h, _, cx| h.run("reconnect", json!({}), cx))
                                 .size(px(36.))
                                 .child(icon("refresh", 19., QUIET)),
-                            )
-                            .child(switch(
-                                "clip",
-                                enabled,
-                                cx,
-                                move |h, _, cx| h.run("enable", json!({"value":!enabled}), cx),
-                            ))
-                        }),
-                ),
-            )
+                        )
+                    })
+                    .when(active.is_some(), |v| {
+                        v.child(switch("clip", enabled, cx, move |h, _, cx| {
+                            h.run("enable", json!({"value":!enabled}), cx)
+                        }))
+                    }),
+            ),
+        );
+        #[cfg(any(windows, target_os = "macos"))]
+        let body = body.child(self.input_share_card(cx));
+        let mut body = body
             .child(
                 row()
                     .gap(px(10.))
@@ -219,7 +212,14 @@ impl Hub {
                     }))
                     .child(button("join", "输入配对码", cx, |h, _, cx| {
                         h.pair_device(json!({}), false, cx)
-                    })),
+                    }))
+                    .child(spacer())
+                    .child(button(
+                        "connection-details",
+                        "连接详情",
+                        cx,
+                        |h, _, cx| h.begin("connections-连接详情", cx),
+                    )),
             )
             .child(text(format!("已配置设备  ·  {}", devices.len()), 13., QUIET).mt(px(6.)));
         for (i, d) in devices.iter().enumerate() {
@@ -342,7 +342,7 @@ impl Hub {
         }
         body.when(devices.is_empty(), |v| {
             v.child(surface().child(text(
-                "点击「添加设备」配置文件发送目标，或发起剪贴板配对。",
+                "点击「添加设备」配置文件发送目标，或发起设备配对。",
                 14.,
                 QUIET,
             )))

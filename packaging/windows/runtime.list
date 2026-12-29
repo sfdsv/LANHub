@@ -1,6 +1,8 @@
 lanhub-agent.exe
 lanhub-tray.exe
 lanhub-worker.exe
+lanhub-kvm.exe
+LAN-MOUSE-LICENSE.txt
 lanhub.ico
 desktop/lanhub.png
 desktop/tray-busy.ico

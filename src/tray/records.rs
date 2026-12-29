@@ -39,15 +39,22 @@ pub(crate) fn document(path: &Path, limit: u64) -> Result<Value> {
     }
     let file = options.open(path)?;
     let opened = file.metadata()?;
-    ensure!(plain(&opened) && opened.is_file() && opened.len() == meta.len());
+    ensure!(plain(&opened) && opened.is_file());
+    // Atomic replacement is a read conflict, not evidence that a saved
+    // authorization has changed. Still reject this particular read.
+    let changed = || std::io::Error::new(std::io::ErrorKind::Interrupted, "读取时文件已变化");
+    ensure!(opened.len() == meta.len(), changed());
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        ensure!((meta.dev(), meta.ino()) == (opened.dev(), opened.ino()));
+        ensure!(
+            (meta.dev(), meta.ino()) == (opened.dev(), opened.ino()),
+            changed()
+        );
     }
     let mut data = Vec::with_capacity(meta.len() as usize);
     file.take(meta.len() + 1).read_to_end(&mut data)?;
-    ensure!(data.len() as u64 == meta.len());
+    ensure!(data.len() as u64 == meta.len(), changed());
     Ok(serde_json::from_slice(&data)?)
 }
 

@@ -2,6 +2,7 @@
 mod analyzer;
 mod bridge;
 mod cleanup;
+mod connections;
 mod file_io;
 mod files;
 mod ftp;
@@ -15,6 +16,8 @@ mod disks;
 mod editor;
 mod icons;
 mod input;
+#[cfg(any(windows, target_os = "macos"))]
+mod input_share;
 mod pairing;
 #[path = "../../src/tray/sftp.rs"]
 #[allow(dead_code, unused_imports)]
@@ -363,6 +366,7 @@ impl Hub {
                 .split_once('-')
                 .unwrap_or((self.modal, "设备配对"));
             let panel = match kind {
+                "connections" => self.connection_details(),
                 "editor" => self.editor_dialog(cx),
                 "pairing" => self.pairing_dialog(cx),
                 "ssh" => self.ssh_dialog(cx),

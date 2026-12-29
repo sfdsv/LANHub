@@ -7,6 +7,14 @@
 
 两种版本都以当前用户身份运行，包含 Rust 后端、原生托盘、GPUI 桌面界面、图标和所需的 x64 VC 运行库。无需另装 Rust 或开发工具。界面使用 Windows 自带的 Direct3D 11、DirectWrite 和 ICU。文件发送需要本机 OpenSSH 客户端和远端 SFTP 权限。SSHFS 挂载需要 WinFsp 和 SSHFS-Win。SMB 临时映射使用 Windows 自带的网络提供程序。安装 LANHub 不会启用 Windows SSH 服务。主动选择启用服务时，Windows 会单独请求管理员确认。
 
+## 键鼠共享
+
+使用本分支的 Windows 构建，在本机已解锁的普通桌面启动 LANHub。与 Mac 配对后，在两端的「我的设备」中分别开启「键鼠共享」。此项独立于剪贴板和 SSH。出现防火墙提示时，先核对程序路径和网络类型。仅监听端需要允许受信任对端访问 TCP 47524。
+
+显示「已就绪」后，从屏幕右侧移出鼠标即可控制对方。配置了 LG 联动时使用 `Ctrl + Alt + 1` 选择 Mac、`Ctrl + Alt + 2` 选择 Windows。在发出控制的 Windows 键盘上按 `Ctrl + Alt + Esc` 收回本机控制。点击托盘中的「关闭键鼠共享」可撤销本机授权。管理员窗口及 UAC 提示请使用本地键鼠操作。
+
+在程序目录执行 `.\lanhub-worker.exe input-status` 查看状态。第一次使用请按[键鼠共享指南](../../docs/input-sharing.md)完成 Mac 授权和两套实体键鼠测试。
+
 ## 终端、站点与磁盘
 
 - 在「我的设备」或「SSH 管理」中打开 SSH 或 SFTP 终端。优先使用 Windows Terminal，未检测到时尝试系统控制台。交互式登录优先使用系统 OpenSSH，找不到客户端时尝试标准安装目录下 Git for Windows 的 OpenSSH。首次连接请核对指纹。「SFTP 浏览」使用密钥或 SSH Agent，若终端可用但图形浏览失败，请检查两个客户端使用的配置和主机指纹。
@@ -60,7 +68,8 @@ try {
 | Windows 构建产物或资源 | 运行目录中的位置 |
 | --- | --- |
 | `target\x86_64-pc-windows-msvc\release\lanhub.exe` | `lanhub-agent.exe` |
-| 同目录的 `lanhub-tray.exe` 和 `lanhub-worker.exe` | 根目录，保留原名 |
+| 同目录的 `lanhub-tray.exe`、`lanhub-worker.exe` 和 `lanhub-kvm.exe` | 根目录，保留原名 |
+| [`vendor/input-capture/LICENSE`](../../vendor/input-capture/LICENSE) | `LAN-MOUSE-LICENSE.txt` |
 | `desktop-ui\target\x86_64-pc-windows-msvc\release\lanhub-ui.exe` | `ui/lanhub.exe` |
 | `desktop-ui\GPUI-LICENSE.txt` | `ui/GPUI-LICENSE.txt` |
 | `desktop-ui\lanhub.ico` | `lanhub.ico` |

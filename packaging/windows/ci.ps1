@@ -36,6 +36,7 @@ if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notm
 $out = Join-Path $PWD 'win-payload'
 New-Item -ItemType Directory -Path "$out\ui" -Force | Out-Null
 Copy-Item "target\$target\release\lanhub.exe" "$out\lanhub-agent.exe"
-Copy-Item "target\$target\release\lanhub-tray.exe","target\$target\release\lanhub-worker.exe" $out
+Copy-Item "target\$target\release\lanhub-tray.exe","target\$target\release\lanhub-worker.exe","target\$target\release\lanhub-kvm.exe" $out
+Copy-Item "vendor\input-capture\LICENSE" "$out\LAN-MOUSE-LICENSE.txt"
 Copy-Item "desktop-ui\target\$target\release\lanhub-ui.exe" "$out\ui\lanhub.exe"
 Copy-Item $crt.FullName "$out\ui\vcruntime140.dll"

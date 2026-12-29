@@ -1,6 +1,6 @@
 //! GPUI is a direct child of the native tray. The local view can load and
 //! refresh without an interpreter. Only business operations need a worker.
-use crate::snapshot;
+use crate::{kvm::InputShare, snapshot};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -26,7 +26,7 @@ enum Event {
     Closed(u64),
     Worker(u64, Value),
     Ended(u64),
-    Shutdown,
+    Shutdown(SyncSender<()>),
 }
 
 pub struct Bridge(SyncSender<Event>);
@@ -37,8 +37,26 @@ impl Bridge {
         let sender = tx.clone();
         thread::spawn(move || {
             let mut service = Service::new(root, home, sender, false);
-            for event in rx {
-                if matches!(event, Event::Shutdown) {
+            service.input.restore(&service.root);
+            loop {
+                // Check revocation even with the management window closed.
+                let event = if service.input.enabled() {
+                    match rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(event) => event,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            service.input.poll(&service.root);
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else if let Ok(event) = rx.recv() {
+                    event
+                } else {
+                    break;
+                };
+                if let Event::Shutdown(done) = event {
+                    service.input.shutdown(&service.root);
+                    let _ = done.send(());
                     break;
                 }
                 if let Err(err) = service.handle(event) {
@@ -53,7 +71,9 @@ impl Bridge {
         let event = match action {
             "settings" | "tasks" | "pick-files" | "pick-folder" => Event::Open(action.into()),
             "bootstrap" | "toggle" | "toggle-auto" | "start" | "stop" | "reconnect"
-            | "retry-sync" | "inbox" | "quit" | "refresh-meta" => Event::Menu(json!({"op":action})),
+            | "retry-sync" | "inbox" | "quit" | "refresh-meta" | "inputStop" => {
+                Event::Menu(json!({"op":action}))
+            }
             _ => return,
         };
         let _ = self.0.try_send(event);
@@ -83,7 +103,10 @@ pub fn standalone(root: PathBuf, home: PathBuf, device: &str, paths: &[String]) 
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        let _ = self.0.try_send(Event::Shutdown);
+        let (done, rx) = mpsc::sync_channel(1);
+        if self.0.try_send(Event::Shutdown(done)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        }
     }
 }
 
@@ -190,6 +213,7 @@ struct Service {
     root: PathBuf,
     home: PathBuf,
     sender: SyncSender<Event>,
+    input: InputShare,
     view: Option<View>,
     worker: Option<Worker>,
     generation: u64,
@@ -204,6 +228,7 @@ impl Service {
             root,
             home,
             sender,
+            input: InputShare::default(),
             standalone,
             view: None,
             worker: None,
@@ -346,6 +371,7 @@ impl Service {
         if request["op"] == "snapshot" {
             let mut model = snapshot::read(&self.root, &self.home)?;
             model["standalone"] = self.standalone.into();
+            model["inputShare"] = self.input.snapshot(&self.root, self.standalone);
             if !self.tasks.is_empty() {
                 let rows = model["tasks"].as_array_mut().context("任务列表无效")?;
                 rows.splice(..0, self.tasks.iter().cloned());
@@ -360,12 +386,31 @@ impl Service {
                     ),
                 "请从托盘管理设备"
             );
+            if matches!(request["op"].as_str(), Some("inputStart" | "inputStop")) {
+                ensure!(
+                    self.view
+                        .as_ref()
+                        .is_some_and(|v| v.id == session && v.socket.is_some()),
+                    "请从已连接的管理窗口操作"
+                );
+                if request["op"] == "inputStart" {
+                    self.input.start(
+                        &self.root,
+                        request["deviceId"].as_str().context("请选择已配对设备")?,
+                        request["retry"] == true,
+                    )?;
+                } else {
+                    self.input.disable(&self.root)?;
+                }
+                return self.send_view(json!({"id":id,"result":null}));
+            }
             ensure!(
                 matches!(
                     request["op"].as_str(),
                     Some(
                         "auto"
                             | "enable"
+                            | "reconnect"
                             | "aliases"
                             | "sshList"
                             | "sshSave"
@@ -412,10 +457,14 @@ impl Service {
     }
 
     fn handle(&mut self, event: Event) -> Result<()> {
+        self.input.poll(&self.root);
         let current = self.view.as_ref().map(|v| v.id);
         let worker = self.worker.as_ref().map(|w| w.id);
         match event {
             Event::Open(action) => self.show(action)?,
+            Event::Menu(request) if request["op"] == "inputStop" && !self.standalone => {
+                self.input.disable(&self.root)?;
+            }
             Event::Menu(request) => self.operation(0, request)?,
             Event::Connected(id, socket) if current == Some(id) => {
                 self.view.as_mut().unwrap().socket = Some(socket);
@@ -480,6 +529,18 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_requires_an_authenticated_non_standalone_view() {
+        for standalone in [false, true] {
+            let (tx, _rx) = mpsc::sync_channel(1);
+            let mut service = Service::new(PathBuf::new(), PathBuf::new(), tx, standalone);
+            for op in ["inputStart", "inputStop", "inputExec"] {
+                assert!(service.request(7, json!({"id":1, "op":op})).is_err());
+            }
+            assert!(service.worker.is_none() && !service.input.enabled());
+        }
+    }
 
     #[test]
     fn slow_first_request_still_requires_the_launch_token() -> Result<()> {

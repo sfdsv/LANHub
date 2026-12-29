@@ -191,7 +191,7 @@ try {
 
     $failure = 10
     # Never stop processes. Check only binaries from this installation.
-    foreach ($process in (Get-Process -Name 'lanhub','lanhub-agent','lanhub-worker','lanhub-tray' -ErrorAction SilentlyContinue)) {
+    foreach ($process in (Get-Process -Name 'lanhub','lanhub-agent','lanhub-kvm','lanhub-worker','lanhub-tray' -ErrorAction SilentlyContinue)) {
         if ($process.Path -and ($entries.Path -contains $process.Path)) { throw 'LANHub is running' }
     }
     [void][IO.Directory]::CreateDirectory($Root)

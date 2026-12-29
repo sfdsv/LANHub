@@ -9,20 +9,21 @@ fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
-/// Prefer the image representation when an application also supplies a caption.
-fn capture(clipboard: &mut Clipboard) -> Result<Clip> {
-    if let Ok(image) = clipboard.get_image() {
-        let mut png = Vec::new();
-        PngEncoder::new(&mut png).write_image(
-            &image.bytes,
-            image.width.try_into()?,
-            image.height.try_into()?,
-            image::ExtendedColorType::Rgba8,
-        )?;
-        Clip::new(2, png)
-    } else {
-        Clip::new(1, clipboard.get_text()?.into_bytes())
+/// Read exactly one permitted representation, without an implicit fallback.
+fn read_format(clipboard: &mut Clipboard, kind: u8) -> Result<Vec<u8>> {
+    if kind == 1 {
+        return Ok(clipboard.get_text()?.into_bytes());
     }
+    ensure!(kind == 2, "unknown clipboard format");
+    let image = clipboard.get_image()?;
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png).write_image(
+        &image.bytes,
+        image.width.try_into()?,
+        image.height.try_into()?,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(png)
 }
 
 /// Restrict decoded dimensions as compressed frames alone do not bound pixel memory.
@@ -50,27 +51,31 @@ fn apply(clipboard: &mut Clipboard, clip: &Clip) -> Result<()> {
 }
 
 /// Keep native clipboard ownership and PNG work off the network runtime.
-pub(super) async fn desktop(local: Publisher, mut remote: Changes) -> Result<()> {
+pub(super) async fn desktop(local: Publisher, mut remote: Changes, send: u8) -> Result<()> {
     tokio::task::spawn_blocking(move || -> Result<()> {
         let mut clipboard = Clipboard::new()?;
-        let mut seen = sequence();
+        // Receive-only sessions do not even poll the local revision counter.
+        let mut seen = (send != 0).then(sequence);
         while !local.is_closed() {
             if remote.has_changed()? {
                 let next = remote.borrow_and_update().clone();
                 if let Some(clip) = next {
                     if apply(&mut clipboard, &clip).is_ok() {
                         // Acknowledge our own write before polling for external writes.
-                        seen = sequence();
+                        seen = (send != 0).then(sequence);
                     } else {
                         eprintln!("clipboard write failed");
                     }
                 }
             }
-            let revision = sequence();
-            if revision != seen {
-                seen = revision;
-                if let Ok(clip) = capture(&mut clipboard) {
-                    if revision == sequence() {
+            if let Some(seen) = &mut seen {
+                let revision = sequence();
+                if revision != *seen {
+                    *seen = revision;
+                    if let Some(clip) =
+                        Clip::capture_windows(send, |kind| read_format(&mut clipboard, kind))
+                        && revision == sequence()
+                    {
                         local.send_replace(Some(clip));
                     }
                 }

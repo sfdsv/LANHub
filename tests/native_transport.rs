@@ -77,6 +77,9 @@ impl Agent {
     fn spawn(dir: &Path, mode: &str, addr: SocketAddr) -> Result<Self> {
         let mut child = Command::new(BIN)
             .current_dir(dir)
+            // An inherited tray flag must never steal the shell's framed stdin.
+            .env("LANHUB_TRAY_CLIPBOARD", "1")
+            .env_remove("LANHUB_MAC_CLIPBOARD")
             .arg(mode)
             .arg(addr.to_string())
             .stdin(Stdio::piped())

@@ -66,6 +66,42 @@ fn running() -> Result<bool> {
     }
 }
 
+/// Read only the active tray's diagnostics. A state file is never an authorization.
+fn input_status(root: &Path, tray_running: bool) -> Result<Value> {
+    ensure!(tray_running, "请先在桌面启动 LANHub");
+    let pid = records::document(&root.join("native.pid"), 16)?
+        .as_u64()
+        .filter(|pid| *pid > 0)
+        .context("托盘进程无效")?;
+    if !root.join("input-share.json").try_exists()? {
+        return Ok(json!({"trayPid":pid, "enabled":false, "running":false, "state":"stopped"}));
+    }
+    let mut data = records::document(&root.join("input-share.state"), 4096)
+        .context("暂无键鼠共享状态，请稍后重试")?;
+    ensure!(
+        data["trayPid"].as_u64() == Some(pid) && data["enabled"] == true,
+        "键鼠共享状态已过期"
+    );
+    data.as_object_mut()
+        .context("键鼠共享状态无效")?
+        .retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "trayPid"
+                    | "available"
+                    | "enabled"
+                    | "running"
+                    | "state"
+                    | "deviceId"
+                    | "latencyMs"
+                    | "peerIp"
+                    | "followDisplay"
+                    | "message"
+            )
+        });
+    Ok(data)
+}
+
 fn action(op: &str) -> Result<()> {
     ensure!(running()?, "请先在桌面启动 LANHub");
     let wait = matches!(op, "start" | "stop" | "quit" | "reconnect");
@@ -118,6 +154,10 @@ fn cli(args: &[String]) -> Result<()> {
     if args.len() == 2 && args[0] == "ssh-authorize" {
         return ssh_setup::authorize(&args[1]);
     }
+    if args.len() == 1 && args[0] == "input-status" {
+        println!("{}", input_status(Path::new("."), running()?)?);
+        return Ok(());
+    }
     let cfg = config::load()?;
     match args[0].as_str() {
         "status" => {
@@ -168,7 +208,7 @@ fn cli(args: &[String]) -> Result<()> {
             integration::menus(&cfg)?;
         }
         _ => bail!(
-            "lanhub-worker status|start|stop|quit|reconnect|settings|tasks|inbox|inboxes|hosts|probe HOST|send HOST PATH…|menus|integrate"
+            "lanhub-worker status|input-status|start|stop|quit|reconnect|settings|tasks|inbox|inboxes|hosts|probe HOST|send HOST PATH…|menus|integrate"
         ),
     }
     Ok(())
@@ -197,5 +237,31 @@ fn main() -> Result<()> {
         operations::run()
     } else {
         cli(&args)
+    }
+}
+
+#[cfg(test)]
+mod input_status_tests {
+    use super::*;
+
+    #[test]
+    fn stale_input_reports_are_not_live() -> Result<()> {
+        let root = env::temp_dir().join(format!("lanhub-state-{}", config::random_id()?));
+        fs::create_dir(&root)?;
+        fs::write(root.join("native.pid"), "9")?;
+        fs::write(root.join("input-share.json"), "{}")?;
+        fs::write(
+            root.join("input-share.state"),
+            r#"{"trayPid":8,"enabled":true,"state":"ready","cert":"redact"}"#,
+        )?;
+        assert!(input_status(&root, true).is_err());
+        fs::write(root.join("native.pid"), "8")?;
+        assert!(input_status(&root, false).is_err());
+        let live = input_status(&root, true)?;
+        assert!(live["state"] == "ready" && live.get("cert").is_none());
+        fs::remove_file(root.join("input-share.json"))?;
+        assert!(input_status(&root, true)?["enabled"] == false);
+        fs::remove_dir_all(&root)?;
+        Ok(())
     }
 }

@@ -2,25 +2,18 @@ use anyhow::{Result, bail, ensure};
 use std::{env, fs, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
     sync::watch,
     time::{sleep, timeout},
 };
-use tokio_rustls::{
-    TlsAcceptor, TlsConnector, TlsStream,
-    rustls::{
-        self,
-        pki_types::{CertificateDer, PrivatePkcs8KeyDer},
-    },
-};
+mod peer;
+use peer::{CLIPBOARD_DNS, Role};
+use tokio_rustls::rustls::pki_types::CertificateDer;
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
 mod windows;
 
-// Keep the certificate SAN and TLS server name stable for paired LANClip clients.
-const CLIPBOARD_DNS: &str = "lanclip.local";
 const LIMIT: usize = 16 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(15);
 
@@ -53,6 +46,16 @@ impl Clip {
             kind,
             data: data.into(),
         })
+    }
+
+    /// Windows may offer both an image and a caption. Filter before asking
+    /// the OS for any bytes, and prefer the image when both are allowed.
+    #[cfg(any(windows, test))]
+    fn capture_windows(send: u8, mut read: impl FnMut(u8) -> Result<Vec<u8>>) -> Option<Self> {
+        [2, 1]
+            .into_iter()
+            .filter(|kind| send & kind != 0)
+            .find_map(|kind| Self::new(kind, read(kind).ok()?).ok())
     }
 
     /// Framing is identical over the private shell pipes and inside TLS.
@@ -103,80 +106,6 @@ fn fingerprint(path: &Path) -> Result<()> {
     use sha2::{Digest, Sha256};
     println!("{:x}", Sha256::digest(fs::read(path)?));
     Ok(())
-}
-
-/// Role and credentials are fixed for the lifetime of the process.
-enum Role {
-    Listen(TcpListener, TlsAcceptor),
-    Connect(SocketAddr, TlsConnector),
-}
-
-impl Role {
-    /// Restrict trust to the manually exchanged certificate and TLS 1.3.
-    async fn load(
-        dir: &Path,
-        mode: &str,
-        addr: SocketAddr,
-    ) -> Result<(Self, CertificateDer<'static>)> {
-        let peer = CertificateDer::from(fs::read(dir.join("peer.der"))?);
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(peer.clone())?;
-        let chain = vec![CertificateDer::from(fs::read(dir.join("device.der"))?)];
-        let key = PrivatePkcs8KeyDer::from(fs::read(dir.join("device.key"))?).into();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let role = match mode {
-            "listen" => {
-                let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-                    Arc::new(roots),
-                    provider.clone(),
-                )
-                .build()?;
-                let config = rustls::ServerConfig::builder_with_provider(provider)
-                    .with_protocol_versions(&[&rustls::version::TLS13])?
-                    .with_client_cert_verifier(verifier)
-                    .with_single_cert(chain, key)?;
-                Self::Listen(TcpListener::bind(addr).await?, Arc::new(config).into())
-            }
-            "connect" => {
-                let config = rustls::ClientConfig::builder_with_provider(provider)
-                    .with_protocol_versions(&[&rustls::version::TLS13])?
-                    .with_root_certificates(roots)
-                    .with_client_auth_cert(chain, key)?;
-                Self::Connect(addr, Arc::new(config).into())
-            }
-            _ => bail!("expected listen or connect"),
-        };
-        Ok((role, peer))
-    }
-
-    /// Verify exact leaf identity as well as the chain before any clipboard I/O.
-    async fn open(&self, peer: &CertificateDer<'_>) -> Result<TlsStream<TcpStream>> {
-        let stream: TlsStream<_> = match self {
-            Self::Listen(listener, acceptor) => {
-                let (tcp, _) = listener.accept().await?;
-                timeout(DEADLINE, acceptor.accept(tcp)).await??.into()
-            }
-            Self::Connect(addr, connector) => {
-                let tcp = timeout(DEADLINE, TcpStream::connect(addr)).await??;
-                timeout(DEADLINE, connector.connect(CLIPBOARD_DNS.try_into()?, tcp))
-                    .await??
-                    .into()
-            }
-        };
-        let (socket, session) = stream.get_ref();
-        ensure!(
-            session.peer_certificates().and_then(|c| c.first()) == Some(peer),
-            "unpaired device"
-        );
-        socket.set_nodelay(true)?;
-        // Detect silent disconnects even when no clipboard traffic is flowing.
-        socket2::SockRef::from(socket).set_tcp_keepalive(
-            &socket2::TcpKeepalive::new()
-                .with_time(DEADLINE)
-                .with_interval(Duration::from_secs(3)),
-        )?;
-        Ok(stream)
-    }
 }
 
 /// Two format bitsets enforced at the network boundary, independent of the desktop.
@@ -314,21 +243,68 @@ async fn run() -> Result<()> {
     let lock = fs::File::create(dir.join("agent.lock"))?;
     lock.try_lock()?;
     let (mode, addr, policy) = Policy::load(&dir, mode, addr)?;
-    let (role, peer) = Role::load(&dir, &mode, addr).await?;
+    let peer = CertificateDer::from(fs::read(dir.join("peer.der"))?);
+    let role = Role::load(&dir, &mode, addr, &peer, None).await?;
     let (local, outgoing) = watch::channel(None);
     let (incoming, remote) = watch::channel(None);
-    #[cfg(windows)]
-    use windows::desktop;
+    // A native tray child has an otherwise unused stdin. The lifetime pipe
+    // closes even if the parent crashes and Agent::drop never runs. GNOME and
+    // standalone pipe sessions keep stdin exclusively for their framed data.
+    let native = cfg!(windows)
+        || (cfg!(target_os = "macos") && env::var("LANHUB_MAC_CLIPBOARD").as_deref() == Ok("1"));
+    let supervised = native && env::var("LANHUB_TRAY_CLIPBOARD").as_deref() == Ok("1");
+    let mut owner = tokio::io::stdin();
     #[cfg(target_os = "macos")]
-    if env::var("LANHUB_MAC_CLIPBOARD").as_deref() == Ok("1") {
-        let send = policy.send;
-        return tokio::select! {
-            result=network(role,peer,outgoing,incoming,policy)=>result,
-            result=macos::desktop(local,remote,send)=>result,
-        };
-    }
+    let send = policy.send;
+    #[cfg(windows)]
+    let desktop_session = windows::desktop(local, remote, policy.send);
+    #[cfg(not(windows))]
+    let desktop_session = async move {
+        #[cfg(target_os = "macos")]
+        if native {
+            return macos::desktop(local, remote, send).await;
+        }
+        desktop(local, remote).await
+    };
     tokio::select! {
+        _ = owner.read_u8(), if supervised => Ok(()),
         result = network(role, peer, outgoing, incoming, policy) => result,
-        result = desktop(local, remote) => result,
+        result = desktop_session => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_clipboard_does_not_read_disabled_formats() {
+        for (send, expected) in [(0, None), (1, Some(1)), (2, Some(2)), (3, Some(2))] {
+            let mut reads = vec![];
+            let clip = Clip::capture_windows(send, |kind| {
+                reads.push(kind);
+                Ok(if kind == 2 {
+                    b"\x89PNG\r\n\x1a\n".to_vec()
+                } else {
+                    b"caption".to_vec()
+                })
+            });
+            assert_eq!(clip.map(|c| c.kind), expected);
+            assert_eq!(reads, expected.into_iter().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn windows_clipboard_fallback_requires_text_consent() {
+        for (send, expected) in [(2, vec![2]), (3, vec![2, 1])] {
+            let mut reads = vec![];
+            let clip = Clip::capture_windows(send, |kind| {
+                reads.push(kind);
+                ensure!(kind == 1, "no image representation");
+                Ok(b"text".to_vec())
+            });
+            assert_eq!(reads, expected);
+            assert_eq!(clip.map(|c| c.kind), (send == 3).then_some(1));
+        }
     }
 }

@@ -36,6 +36,12 @@ try {
     $status = & "$folder\lanhub-worker.exe" status | ConvertFrom-Json
     if (!$status.tray -or $status.enabled -or !(Test-Path "$folder\device.der") -or
         !(Test-Path "$folder\device.key")) { throw 'Unexpected portable state.' }
+    $share = & "$folder\lanhub-worker.exe" input-status | ConvertFrom-Json
+    if ($LASTEXITCODE -or $share.enabled -ne $false -or $share.running -ne $false -or
+        $share.state -ne 'stopped' -or (Test-Path "$folder\input-share.json") -or
+        !(Test-Path "$folder\lanhub-kvm.exe") -or !(Test-Path "$folder\LAN-MOUSE-LICENSE.txt")) {
+        throw 'Invalid keyboard and mouse components or unexpected default grant.'
+    }
     Write-Output "Opened $($window.MainWindowTitle), session $($window.SessionId), PID $($window.Id)"
     Start-TestLauncher
     Start-Sleep -Seconds 2

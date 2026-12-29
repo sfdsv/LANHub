@@ -38,6 +38,7 @@ impl AssetSource for Icons {
             "server" => {
                 r#"<rect x="3" y="4" width="18" height="6" rx="1"/><rect x="3" y="14" width="18" height="6" rx="1"/><path d="M7 7h1m-1 10h1"/>"#
             }
+            "mouse" => r#"<rect x="5" y="2" width="14" height="20" rx="7"/><path d="M12 6v4"/>"#,
             "clipboard" => {
                 r#"<rect x="8" y="2" width="8" height="4" rx="1.5"/><path d="M7 4H5a1 1 0 0 0-1 1v15a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V5a1 1 0 0 0-1-1h-2"/>"#
             }

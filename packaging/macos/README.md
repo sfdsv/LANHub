@@ -24,6 +24,14 @@ open target/macos/LANHub.app
 - SSHFS 需要额外安装兼容的 macFUSE 与 SSHFS，挂载目标为个人目录内的已有空目录。SMB 使用 Finder 的登录提示。只允许管理能从系统挂载表核实归属的挂载。SFTP 不依赖 SSHFS。
 - 磁盘分析区分占用大小和逻辑大小，跳过链接与其他卷。APFS 克隆和共享数据块可能导致估算偏差。废纸篓操作失败时不会自动永久删除。
 
+## 键鼠共享
+
+1. 把 `LANHub.app` 放到固定位置并启动。在两台电脑上分别打开「我的设备」，完成配对并开启「键鼠共享」。不需要开启剪贴板同步或远程登录。
+2. 若提示权限不足，点击卡片上的「辅助功能」和「输入监控」，或打开「系统设置 → 隐私与安全性」，在这两项中分别允许当前安装的 LANHub。系统要求验证身份时，请在 Mac 本机确认。按系统提示重新打开应用，或回到卡片点「重试」。
+3. 两端均就绪后，从屏幕右侧移出鼠标即可控制对方。在 Mac 键盘上按 `Control + Option + Esc` 收回本机控制。启用 LG 联动后改用 `Control + Option + 1` 选 Mac，`Control + Option + 2` 选 Windows。菜单栏的「关闭键鼠共享」会撤销本机授权。
+
+从项目根目录运行 `target/macos/LANHub.app/Contents/MacOS/lanhub-worker input-status` 查看键鼠状态。应用包内的独立组件位于 `Contents/MacOS/lanhub-kvm`，Lan Mouse 依赖的许可证位于 `Contents/Resources/LAN-MOUSE-LICENSE.txt`。详见[键鼠共享指南](../../docs/input-sharing.md)。
+
 ## 配置与验证
 
 设备身份和私钥、站点、历史保存在 `~/Library/Application Support/LANHub`，目录权限为 0700。请勿分享此目录或提交到 Git。接收目录默认位于 `~/LANHub`。可通过绝对路径 `LANHUB_HOME` 指向独立的私有测试目录。
@@ -43,4 +51,4 @@ worker=target/macos/LANHub.app/Contents/MacOS/lanhub-worker
 "$worker" send TARGET "/path/to/test folder"
 ```
 
-本轮完成了与 Windows 11 的 SFTP 双向文件夹往返和内容比对。尚需在实际共享环境验证 SMB、SSHFS、访达服务、登录重启以及两台电脑系统剪贴板之间的同步。未在 Intel Mac 上验证。
+本轮完成了与 Windows 11 的 SFTP 双向文件夹往返和内容比对，以及两台电脑系统剪贴板的双向中文和小图片测试。实体键鼠切换、SMB、SSHFS、访达服务和登录重启仍需在实际环境验证。未在 Intel Mac 上验证。

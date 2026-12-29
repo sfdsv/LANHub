@@ -28,3 +28,11 @@ libc = "0.2"
 arboard = "3.6"
 image = { version = "0.25", default-features = false, features = ["png"] }
 windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_WNet", "Win32_Security_Authentication_Identity", "Win32_System_DataExchange", "Win32_System_Time", "Win32_System_SystemInformation", "Win32_System_Registry", "Win32_System_Console","Win32_Security", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_UI_Shell_Common", "Win32_System_Com", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse"] }
+
+# Only the separate, opt-in lanhub-kvm executable links the Lan Mouse libraries.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+input-capture = { path = "vendor/input-capture", version = "=0.5.0", default-features = false }
+input-emulation = { path = "vendor/input-emulation", version = "=0.5.0", default-features = false }
+input-event = "=0.5.0"
+lan-mouse-proto = "=0.4.0"
+futures-util = "=0.3.32"

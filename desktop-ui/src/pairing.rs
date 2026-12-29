@@ -84,7 +84,7 @@ impl Hub {
         if replacing {
             self.confirm(
                 "替换已有配对？",
-                format!("配对成功后将替换「{name}」的剪贴板证书。文件发送权限保持不变。"),
+                format!("配对成功后将替换「{name}」的设备证书。文件发送权限保持不变。"),
                 cx,
                 start,
             );

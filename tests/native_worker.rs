@@ -14,13 +14,12 @@ struct Profile(PathBuf);
 
 impl Profile {
     fn new() -> Self {
+        // Parallel tests can start within the same system clock tick.
+        let mut id = [0; 16];
+        getrandom::getrandom(&mut id).unwrap();
         let root = std::env::temp_dir().join(format!(
-            "lanhub-worker-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "lanhub-worker-test-{:032x}",
+            u128::from_le_bytes(id)
         ));
         fs::create_dir(&root).unwrap();
         #[cfg(target_os = "macos")]
@@ -221,4 +220,137 @@ fn sshfs_history_survives_restart_without_mounting_or_detaching() {
         serde_json::from_slice::<Value>(&fs::read(history).unwrap()).unwrap(),
         json!([stored[1]])
     );
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn disabled_clipboard(profile: &Profile) -> Value {
+    let id = "a".repeat(32);
+    let config = json!({
+        "active":id, "enabled":false,
+        "devices":[{"id":id,"name":"fixture","cert":"YQ==","role":"connect",
+            "endpoint":"127.0.0.1:47521","direction":"both","text":true,
+            "image":true,"reconnect":true}]
+    });
+    fs::write(profile.0.join("devices.json"), config.to_string()).unwrap();
+    config
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn disabled_clipboard_requires_explicit_consent_and_preserves_newer_config() {
+    let profile = Profile::new();
+    let path = profile.0.join("devices.json");
+    let mut config = disabled_clipboard(&profile);
+    let read = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+    let mut worker = profile.worker();
+    let denied = worker.request(json!({"op":"reconnect"}));
+    assert!(
+        denied["error"].as_str().unwrap().contains("手动启用"),
+        "{denied}"
+    );
+    assert_eq!(read(), config);
+    // No native tray owns this profile. Both the pairing prompt and the
+    // on/off switch must roll back consent when we cannot start.
+    let activation = worker.request(json!({"op":"activate","deviceId":config["active"]}));
+    assert!(
+        activation["error"].as_str().unwrap().contains("桌面启动"),
+        "{activation}"
+    );
+    assert_eq!(read(), config);
+    let failed = worker.request(json!({"op":"enable","value":true}));
+    assert!(
+        failed["error"].as_str().unwrap().contains("桌面启动"),
+        "{failed}"
+    );
+    assert_eq!(read(), config);
+    config["devices"][0]["name"] = json!("newer");
+    fs::write(&path, config.to_string()).unwrap();
+    let stale = worker.request(json!({"op":"start"}));
+    assert!(
+        stale["error"].as_str().unwrap().contains("配置已变化"),
+        "{stale}"
+    );
+    assert_eq!(read(), config);
+    config["enabled"] = json!(true);
+    fs::write(&path, config.to_string()).unwrap();
+    let stopped = worker.request(json!({"op":"stop"}));
+    assert!(stopped["error"].is_null(), "{stopped}");
+    config["enabled"] = json!(false);
+    assert_eq!(read(), config);
+    worker.stop();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn clipboard_consent_precedes_launch_and_missing_pid_does_not_bypass_stop() {
+    let profile = Profile::new();
+    let root = profile.0.clone();
+    disabled_clipboard(&profile);
+    // Pretend to be the tray using only disposable files. Never launch an agent.
+    let lock = fs::File::create(root.join("native.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let tray = thread::spawn(move || {
+        for expected in ["stop", "start", "stop"] {
+            let started = std::time::Instant::now();
+            while fs::rename(root.join("agent.cmd"), root.join("agent.processing")).is_err() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(6),
+                    "missing {expected}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            let msg = fs::read_to_string(root.join("agent.processing")).unwrap();
+            let (id, action) = msg.split_once(' ').unwrap();
+            assert_eq!(action, expected);
+            assert!(!root.join("agent.pid").exists());
+            if action == "start" {
+                let cfg: Value =
+                    serde_json::from_slice(&fs::read(root.join("devices.json")).unwrap()).unwrap();
+                assert_eq!(cfg["enabled"], true);
+            }
+            fs::write(root.join("reply.tmp"), format!("{id} ok")).unwrap();
+            fs::rename(root.join("reply.tmp"), root.join("agent.reply")).unwrap();
+        }
+    });
+    let mut worker = profile.worker();
+    for op in ["start", "stop"] {
+        let response = worker.request(json!({"op":op}));
+        assert!(response["error"].is_null(), "{response}");
+    }
+    tray.join().unwrap();
+    worker.stop();
+    let cfg: Value =
+        serde_json::from_slice(&fs::read(profile.0.join("devices.json")).unwrap()).unwrap();
+    assert_eq!(cfg["enabled"], false);
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn failed_peer_switch_keeps_previous_selection_without_resuming_sync() {
+    let profile = Profile::new();
+    let path = profile.0.join("devices.json");
+    let mut config = disabled_clipboard(&profile);
+    let mut other = config["devices"][0].clone();
+    other["id"] = json!("b".repeat(32));
+    other["cert"] = json!("Yg==");
+    config["devices"].as_array_mut().unwrap().push(other);
+    config["enabled"] = json!(true);
+    fs::write(&path, config.to_string()).unwrap();
+    let mut worker = profile.worker();
+    let failed = worker.request(json!({"op":"activate","deviceId":"b".repeat(32)}));
+    assert!(
+        failed["error"].as_str().unwrap().contains("切换失败"),
+        "{failed}"
+    );
+    config["enabled"] = json!(false);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+        config
+    );
+    let denied = worker.request(json!({"op":"reconnect"}));
+    assert!(
+        denied["error"].as_str().unwrap().contains("手动启用"),
+        "{denied}"
+    );
+    worker.stop();
 }

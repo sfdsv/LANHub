@@ -14,8 +14,9 @@ trap 'rm -rf "$stage"' EXIT
 app="$stage/LANHub.app"
 bin="$app/Contents/MacOS"
 mkdir -p "$bin/ui" "$app/Contents/Resources"
-cp target/"$profile"/{lanhub,lanhub-tray,lanhub-worker} "$bin/"
+cp target/"$profile"/{lanhub,lanhub-tray,lanhub-worker,lanhub-kvm} "$bin/"
 cp desktop-ui/target/"$profile"/lanhub-ui "$bin/ui/lanhub"
+cp vendor/input-capture/LICENSE "$app/Contents/Resources/LAN-MOUSE-LICENSE.txt"
 cp packaging/macos/Info.plist "$app/Contents/"
 icons="$stage/LANHub.iconset"
 mkdir -p "$icons"
@@ -25,7 +26,7 @@ for size in 16 32 128 256 512; do
   sips -z "$twice" "$twice" desktop/lanhub.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/LANHub.icns"
-for exe in "$bin"/{lanhub,lanhub-worker,ui/lanhub}; do
+for exe in "$bin"/{lanhub,lanhub-worker,lanhub-kvm,ui/lanhub}; do
   codesign -f -s - "$exe"
 done
 codesign -f -s - "$app"
