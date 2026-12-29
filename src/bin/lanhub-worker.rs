@@ -163,12 +163,26 @@ fn cli(args: &[String]) -> Result<()> {
         "status" => {
             let text = fs::read_to_string("tray.state").unwrap_or_default();
             let fields: Vec<_> = text.lines().collect();
+            let tray = running()?;
+            let clipboard = if cfg!(target_os = "linux") || tray {
+                records::status(Path::new("."))
+            } else {
+                None
+            };
+            let jobs = if tray {
+                fields
+                    .get(2)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or_default()
+            } else {
+                0
+            };
             println!(
                 "{}",
                 json!({
-                    "clipboard":records::status(Path::new(".")).as_deref().unwrap_or("stopped"),
-                    "enabled":cfg["enabled"],"jobs":fields.get(2).and_then(|s|s.parse::<usize>().ok()).unwrap_or_default(),
-                    "last":fields.get(4).unwrap_or(&""),"tray":running()?
+                    "clipboard":clipboard.as_deref().unwrap_or("stopped"),
+                    "enabled":cfg["enabled"],"jobs":jobs,
+                    "last":fields.get(4).unwrap_or(&""),"tray":tray
                 })
             );
         }

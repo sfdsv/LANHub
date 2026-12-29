@@ -362,6 +362,10 @@ impl Pairing {
         self.0 = None;
     }
 
+    pub fn deadline(&self) -> Option<Instant> {
+        self.0.as_ref()?.running.as_ref().map(|r| r.deadline)
+    }
+
     pub fn busy(&self) -> bool {
         self.0.as_ref().is_some_and(|s| {
             s.running

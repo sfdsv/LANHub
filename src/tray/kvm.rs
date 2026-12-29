@@ -17,6 +17,9 @@ use std::{
 #[path = "input_grant.rs"]
 mod input_grant;
 use input_grant::{GRANT, Grant};
+#[path = "input_monitor.rs"]
+mod input_monitor;
+pub(crate) use input_monitor::InputMonitor;
 
 const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
 const PERMISSION_CHANGED: &str = "键鼠授权或配对信息已变化，请重新确认共享设备。";
@@ -93,7 +96,7 @@ fn helper() -> Option<PathBuf> {
     (meta.is_file() && records::plain(&meta)).then_some(path)
 }
 
-fn follows_display(root: &Path) -> bool {
+pub(crate) fn follows_display(root: &Path) -> bool {
     let path = root.join("input-follow-lg");
     let expected = if cfg!(windows) { "windows" } else { "mac" };
     SUPPORTED
@@ -106,6 +109,7 @@ fn follows_display(root: &Path) -> bool {
 // Keep helper output independent of the GUI IPC. Only status lines pass through.
 enum Status {
     Live(&'static str),
+    Permission(String),
     Ping(u16, IpAddr),
     Stopped,
     Error(String),
@@ -122,6 +126,15 @@ impl Status {
         Some(match line.strip_suffix('\r').unwrap_or(line) {
             "waiting" => Self::Live("waiting"),
             "ready" => Self::Live("ready"),
+            "peer-permissions" => Self::Live("peer-permissions"),
+            "display-check" => Self::Live("display-check"),
+            text if text.starts_with("permissions ") => {
+                let msg = text.strip_prefix("permissions ")?;
+                if msg.is_empty() || !records::printable(msg) {
+                    return None;
+                }
+                Self::Permission(msg.into())
+            }
             "sending" => Self::Live("sending"),
             "receiving" => Self::Live("receiving"),
             "stopped" => Self::Stopped,
@@ -199,8 +212,10 @@ pub(crate) struct InputShare {
     session: Option<Session>,
     live: Option<&'static str>,
     error: Option<String>,
+    permission: Option<String>,
     ping: Option<(u16, IpAddr)>,
     published: Option<Vec<u8>>,
+    verified_devices: Vec<u8>,
 }
 
 impl InputShare {
@@ -224,7 +239,10 @@ impl InputShare {
 
     pub fn start(&mut self, root: &Path, id: &str, retry: bool) -> Result<()> {
         ensure!(helper().is_some(), "未找到键鼠共享组件");
-        ensure!(self.session.is_none(), "请先停止当前的键鼠共享");
+        ensure!(
+            self.session.is_none() || (retry && self.live == Some("permissions")),
+            "请先停止当前的键鼠共享"
+        );
         let grant = if retry {
             // A retry is not permission to pin a replacement certificate.
             let current = checked_grant(root).context(PERMISSION_CHANGED)?;
@@ -232,6 +250,7 @@ impl InputShare {
                 current.device_id == id && self.grant.as_ref() == Some(&current),
                 PERMISSION_CHANGED
             );
+            self.release();
             current
         } else {
             ensure!(!self.enabled(), "请先关闭当前的键鼠共享");
@@ -248,6 +267,7 @@ impl InputShare {
         let result = helper()
             .context("未找到键鼠共享组件")
             .and_then(|path| Session::launch(&path, root, &grant.device_id));
+        self.verified_devices = Vec::new();
         self.grant = Some(grant);
         match result {
             Ok(session) => {
@@ -289,6 +309,7 @@ impl InputShare {
     fn release(&mut self) {
         self.session = None;
         self.live = None;
+        self.permission = None;
         self.ping = None;
     }
 
@@ -302,6 +323,7 @@ impl InputShare {
             return Err(e).context("无法删除键鼠授权");
         }
         self.grant = None;
+        self.verified_devices = Vec::new();
         self.error = None;
         Ok(())
     }
@@ -326,54 +348,92 @@ impl InputShare {
         }
     }
 
+    // Reopen both regular files at every deadline. Never infer ongoing
+    // authority from timestamps or lengths. Reuse the parsed result only
+    // when all bytes match a previously verified config for this grant.
+    fn verify(&mut self, root: &Path) -> Result<()> {
+        let grant = self.grant.as_ref().context(PERMISSION_CHANGED)?;
+        ensure!(&Grant::read(root)? == grant);
+        let bytes = records::document_bytes(&root.join("devices.json"), 16 << 20)?;
+        if bytes != self.verified_devices {
+            let cfg = serde_json::from_slice(&bytes)?;
+            ensure!(&Grant::from_config(&cfg, &grant.device_id)? == grant);
+            // Don't permanently retain a multi-megabyte config for an edge case.
+            self.verified_devices = if bytes.len() <= 1 << 20 {
+                bytes
+            } else {
+                Vec::new()
+            };
+        }
+        Ok(())
+    }
+
     pub fn poll(&mut self, root: &Path) {
-        let Some(grant) = &self.grant else {
+        if !self.enabled() {
             return;
-        };
-        match checked_grant(root) {
-            Ok(current) if &current == grant => {
-                self.drain_events();
-                self.report(root);
+        }
+        let validated = self.verify(root).or_else(|e| {
+            if transient(&e) {
+                self.verify(root)
+            } else {
+                Err(e)
             }
-            Ok(_) => self.revoke(root),
-            Err(e) => self.invalid(root, e),
+        });
+        if let Err(e) = validated {
+            self.invalid(root, e);
+            return;
+        }
+        if self.drain_events() || self.published.is_none() {
+            self.report(root);
         }
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self) -> bool {
         let Some(session) = self.session.as_ref() else {
-            return;
+            return false;
         };
+        let mut changed = false;
         for _ in 0..16 {
             match session.events.try_recv() {
+                Ok(Status::Permission(msg)) => {
+                    changed |=
+                        self.live != Some("permissions") || self.permission.as_ref() != Some(&msg);
+                    self.live = Some("permissions");
+                    self.permission = Some(msg);
+                    self.ping = None;
+                }
                 Ok(Status::Live(state)) => {
-                    if state == "waiting" {
+                    self.permission = None;
+                    changed |= self.live != Some(state);
+                    if matches!(state, "waiting" | "peer-permissions" | "display-check") {
                         self.ping = None;
                     }
                     self.live = Some(state);
                 }
                 Ok(Status::Ping(ms, ip)) => {
                     if matches!(self.live, Some("ready" | "sending" | "receiving")) {
+                        changed |= self.ping != Some((ms, ip));
                         self.ping = Some((ms, ip));
                     }
                 }
-                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Empty) => break,
                 Ok(Status::Stopped) => {
                     self.release();
-                    return;
+                    return true;
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.release();
                     self.error = Some("键鼠共享组件意外退出，请重试。".into());
-                    return;
+                    return true;
                 }
                 Ok(Status::Error(message)) => {
                     self.release();
                     self.error = Some(message);
-                    return;
+                    return true;
                 }
             }
         }
+        changed
     }
 
     pub fn snapshot(&self, root: &Path, standalone: bool) -> Value {
@@ -384,9 +444,9 @@ impl InputShare {
             self.live.unwrap_or("stopped")
         };
         json!({
-            "available":available, "enabled":self.enabled(), "running":self.session.is_some(),
+            "available":available, "enabled":self.enabled(), "running":self.session.is_some() && state!="permissions",
             "deviceId":self.grant.as_ref().map(|g| g.device_id.as_str()).unwrap_or(""),
-            "state":state, "message":self.error.as_deref().unwrap_or(""),
+            "state":state, "message":self.error.as_deref().or(self.permission.as_deref()).unwrap_or(""),
             "latencyMs":self.ping.map(|(ms, _)| ms),
             "peerIp":self.ping.map(|(_, ip)| ip.to_string()).unwrap_or_default(),
             "followDisplay":available && follows_display(root)
@@ -421,6 +481,97 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// Run with cargo test --release --locked --bin lanhub-tray
+    /// profile_authorization_checks -- --ignored --nocapture
+    #[test]
+    #[ignore = "timing comparison on isolated files"]
+    fn profile_authorization_checks() -> Result<()> {
+        let profile = Profile::new();
+        let root = &profile.0;
+        let grant = Grant::paired(root, ID)?;
+        grant.save(root)?;
+        let mut share = InputShare {
+            grant: Some(grant),
+            ..Default::default()
+        };
+        let path = root.join("devices.json");
+        let mut cfg = records::document(&path, 1024)?;
+        for count in [1, 128] {
+            for i in 1..count {
+                let mut item = cfg["devices"][0].clone();
+                item["id"] = format!("{i:032x}").into();
+                item["cert"] = "AAAA".repeat(160).into();
+                cfg["devices"].as_array_mut().unwrap().push(item);
+            }
+            fs::write(&path, cfg.to_string())?;
+            share.poll(root);
+            // Reproduce the former poll path on the same profile and binary.
+            let mut before = [Duration::ZERO; 5];
+            let mut after = [Duration::ZERO; 5];
+            for i in 0..5 {
+                let start = Instant::now();
+                for _ in 0..500 {
+                    ensure!(share.grant.as_ref() == Some(&checked_grant(root)?));
+                    share.drain_events();
+                    share.report(root);
+                }
+                before[i] = start.elapsed();
+                let start = Instant::now();
+                for _ in 0..500 {
+                    share.poll(root);
+                    assert!(share.enabled());
+                }
+                after[i] = start.elapsed();
+            }
+            before.sort_unstable();
+            after.sort_unstable();
+            eprintln!(
+                "devices={count}, bytes={}, median of 5x500 checks: before={:?}, after={:?}",
+                path.metadata()?.len(),
+                before[2],
+                after[2]
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn monitor_revokes_without_ui_even_if_size_and_timestamp_stay_the_same() -> Result<()> {
+        let p = Profile::new();
+        let root = &p.0;
+        let grant = Grant::paired(root, ID)?;
+        grant.save(root)?;
+        let mut input = InputShare {
+            grant: Some(grant),
+            ..Default::default()
+        };
+        input.poll(root);
+        let mut monitor = InputMonitor::default();
+        monitor.watch(root, input);
+        let file = root.join("devices.json");
+        let original = fs::metadata(&file)?;
+        let bytes = fs::read_to_string(&file)?.replace(CERT, "YWJjZGVmZ2hp");
+        assert_eq!(bytes.len() as u64, original.len());
+        fs::write(&file, bytes)?;
+        fs::File::options()
+            .write(true)
+            .open(&file)?
+            .set_modified(original.modified()?)?;
+        // No monitor messages at all: revocation must not depend on the UI.
+        let start = Instant::now();
+        while root.join(GRANT).exists() {
+            ensure!(
+                start.elapsed() < Duration::from_secs(2),
+                "revocation did not run"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!monitor.enabled() && !root.join(STATE).exists());
+        monitor.shutdown();
+        Ok(())
     }
 
     #[test]
@@ -501,7 +652,21 @@ mod tests {
             parse("error 缺少辅助功能授权\n"),
             Some(Status::Error(_))
         ));
+        assert!(matches!(
+            parse("permissions 请开启输入监控\n"),
+            Some(Status::Permission(_))
+        ));
+        assert!(matches!(
+            parse("peer-permissions\n"),
+            Some(Status::Live("peer-permissions"))
+        ));
+        assert!(matches!(
+            parse("display-check\n"),
+            Some(Status::Live("display-check"))
+        ));
         for bad in [
+            "permissions \n",
+            "permissions x\ty\n",
             "ping 1 peer.invalid\n",
             "ping 65536 ::1\n",
             "execute\n",

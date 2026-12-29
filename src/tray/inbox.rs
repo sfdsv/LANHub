@@ -134,6 +134,16 @@ fn sign(sender: &Identity, pkcs8: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+// A slow SSH login may outlive an edit or unpair. Recheck before writing
+// to the destination, in addition to suppressing stale controller results.
+fn still_allowed(device: &Value) -> Result<()> {
+    ensure!(
+        config::find(&config::load()?, &device["id"])? == device,
+        "设备或目录权限已变化"
+    );
+    Ok(())
+}
+
 fn publish(device: &Value) -> Result<()> {
     ensure!(device["send"] == true, "仅支持有发送权限的配对设备");
     sftp::validate_target(device)?;
@@ -143,6 +153,7 @@ fn publish(device: &Value) -> Result<()> {
         sender.fingerprint != recipient.fingerprint,
         "设备身份不匹配"
     );
+    still_allowed(device)?;
     let mut s = Sftp::connect(device)?;
     let receipts = s.folder(
         device["receipt_dir"]
@@ -162,6 +173,7 @@ fn publish(device: &Value) -> Result<()> {
         .map(|bytes| sender.verify(&recipient, serde_json::from_slice(bytes)?))
         .transpose()?;
     let path = s.folder(device["folder"].as_str().context("接收目录无效")?)?;
+    still_allowed(device)?;
     s.mkdirs(&path)?;
     let mut fields =
         json!({"v":1,"sender":sender.fingerprint,"recipient":recipient.fingerprint,"path":path});
@@ -183,6 +195,7 @@ fn publish(device: &Value) -> Result<()> {
                 .is_some_and(|a| a.is_file() && a.size == bytes.len() as u64),
             "接收目录声明写入不完整"
         );
+        still_allowed(device)?;
         if old.is_none() {
             return s.rename(&temp, &target);
         }
@@ -240,7 +253,7 @@ pub fn locations(cfg: &Value) -> Result<Vec<Value>> {
 #[derive(Default)]
 pub struct Publisher {
     pending: std::collections::VecDeque<Value>,
-    running: Option<(Value, thread::JoinHandle<bool>)>,
+    running: Option<Value>,
     statuses: Value,
     dirty: bool,
 }
@@ -268,29 +281,29 @@ impl Publisher {
             }
         }
     }
-    pub fn tick(&mut self, cfg: &Value) -> Result<()> {
-        if self
-            .running
-            .as_ref()
-            .is_some_and(|(_, handle)| handle.is_finished())
+    pub fn completed(&mut self, cfg: &Value, success: bool) {
+        if let Some(d) = self.running.take()
+            && config::find(cfg, &d["id"]).ok() == Some(&d)
         {
-            let (d, handle) = self.running.take().unwrap();
-            let success = handle.join().unwrap_or(false);
-            if config::find(cfg, &d["id"]).ok() == Some(&d) {
-                self.statuses[d["id"].as_str().unwrap()] = json!(if success {
-                    "目录已同步"
-                } else {
-                    "待同步"
-                });
-                self.pending.retain(|v| v != &d);
-                self.dirty = true;
-            }
+            self.statuses[d["id"].as_str().unwrap()] = json!(if success {
+                "目录已同步"
+            } else {
+                "待同步"
+            });
+            self.pending.retain(|v| v != &d);
+            self.dirty = true;
         }
+    }
+
+    pub fn tick(&mut self, cfg: &Value, done: impl FnOnce(bool) + Send + 'static) -> Result<()> {
         if self.running.is_none()
             && let Some(d) = self.pending.pop_front()
         {
             let item = d.clone();
-            self.running = Some((d, thread::spawn(move || publish(&item).is_ok())));
+            thread::Builder::new().spawn(move || {
+                done(std::panic::catch_unwind(|| publish(&item).is_ok()).unwrap_or(false));
+            })?;
+            self.running = Some(d);
         }
         if !self.dirty {
             return Ok(());
@@ -318,6 +331,25 @@ impl Publisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_publish_completion_does_not_consume_newer_work() {
+        let d = json!({"id":"id","name":"test","send":true,"cert":"c","folder":"old","receipt_dir":"receipts"});
+        let mut controller = Publisher {
+            running: Some(d.clone()),
+            ..Default::default()
+        };
+        let mut cfg = json!({"devices":[d]});
+        cfg["devices"][0]["folder"] = "new".into();
+        controller.schedule(&cfg);
+        controller.completed(&cfg, true);
+        assert_eq!(controller.statuses["id"], "同步中");
+        assert_eq!(controller.pending.len(), 1);
+        controller.running = controller.pending.pop_front();
+        controller.completed(&cfg, false);
+        assert_eq!(controller.statuses["id"], "待同步");
+        assert!(!controller.busy());
+    }
+
     #[test]
     fn legacy_p384_identity() {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();

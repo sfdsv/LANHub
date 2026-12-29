@@ -54,8 +54,8 @@ pub struct Agent {
 }
 
 impl Agent {
-    pub fn running(&self) -> bool {
-        self.child.is_some()
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
     }
 
     /// Reclaim the published PID only if it still identifies our own worker.

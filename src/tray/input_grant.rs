@@ -21,6 +21,10 @@ impl Grant {
         ensure!(records::identifier(id), "无效的设备编号");
         let cfg =
             records::document(&root.join("devices.json"), 16 << 20).context("无法读取设备列表")?;
+        Self::from_config(&cfg, id)
+    }
+
+    pub(super) fn from_config(cfg: &serde_json::Value, id: &str) -> Result<Self> {
         let mut matches = cfg["devices"]
             .as_array()
             .context("设备列表无效")?
@@ -46,7 +50,7 @@ impl Grant {
         })
     }
 
-    pub(crate) fn load(root: &Path) -> Result<Self> {
+    pub(super) fn read(root: &Path) -> Result<Self> {
         let path = root.join(GRANT);
         #[cfg(unix)]
         {
@@ -55,7 +59,11 @@ impl Grant {
             // SAFETY: geteuid takes no arguments.
             ensure!(m.mode() & 0o077 == 0 && m.uid() == unsafe { libc::geteuid() });
         }
-        let grant: Self = serde_json::from_value(records::document(&path, 65536)?)?;
+        Ok(serde_json::from_value(records::document(&path, 65536)?)?)
+    }
+
+    pub(crate) fn load(root: &Path) -> Result<Self> {
+        let grant = Self::read(root)?;
         ensure!(grant == Self::paired(root, &grant.device_id)?);
         Ok(grant)
     }

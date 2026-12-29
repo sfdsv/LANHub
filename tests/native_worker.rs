@@ -354,3 +354,32 @@ fn failed_peer_switch_keeps_previous_selection_without_resuming_sync() {
     );
     worker.stop();
 }
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn status_ignores_stale_native_process_and_transfer_records() {
+    let profile = Profile::new();
+    let root = &profile.0;
+    let mut cfg = disabled_clipboard(&profile);
+    cfg["enabled"] = true.into();
+    fs::write(root.join("devices.json"), cfg.to_string()).unwrap();
+    fs::write(root.join("tray.state"), "1\n0\n2\npeer\n完成").unwrap();
+    fs::write(root.join("native.lock"), "").unwrap(); // present, but no owner
+    fs::write(root.join("connection"), "123 connected").unwrap();
+    fs::write(root.join("agent.pid"), "123").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_lanhub-worker"))
+        .arg("status")
+        .current_dir(root)
+        .env("LANHUB_HOME", root)
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .env("APPDATA", root)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let state: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(state["tray"], false);
+    assert_eq!(state["enabled"], true);
+    assert_eq!(state["jobs"], 0);
+    assert_eq!(state["clipboard"], "stopped");
+}

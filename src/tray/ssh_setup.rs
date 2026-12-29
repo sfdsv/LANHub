@@ -63,12 +63,14 @@ fn confirmed(req: &Value) -> Result<Value> {
 }
 
 fn private_dir(path: &Path) -> Result<()> {
-    let mut dir = fs::DirBuilder::new();
+    let dir = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let dir = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut dir = dir;
         dir.mode(0o700);
-    }
+        dir
+    };
     if let Err(e) = dir.create(path)
         && e.kind() != io::ErrorKind::AlreadyExists
     {

@@ -106,7 +106,7 @@ fn login(site: &Site<'_>) -> Result<String> {
     Ok(format!("user = \"{}:{}\"\n", quote(user), quote(password)))
 }
 
-fn curl() -> Result<Command> {
+pub(super) fn curl_path() -> Result<PathBuf> {
     #[cfg(windows)]
     let path = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
@@ -116,7 +116,11 @@ fn curl() -> Result<Command> {
     #[cfg(not(windows))]
     let path = PathBuf::from("/usr/bin/curl");
     ensure!(path.is_file(), "找不到系统 curl，请先安装 curl");
-    let mut c = Command::new(path);
+    Ok(path)
+}
+
+fn curl() -> Result<Command> {
+    let mut c = Command::new(curl_path()?);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -136,7 +140,8 @@ fn curl() -> Result<Command> {
         "*",
         "--proxy",
         "",
-        "--ftp-pasv",
+        // Passive mode is curl's default. Some macOS builds advertise
+        // --ftp-pasv in their help but reject it during option parsing.
         "--ftp-skip-pasv-ip",
         "--connect-timeout",
         "12",
@@ -511,3 +516,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "ftp_loopback.rs"]
+mod loopback;

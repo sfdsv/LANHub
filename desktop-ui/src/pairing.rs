@@ -84,7 +84,7 @@ impl Hub {
         if replacing {
             self.confirm(
                 "替换已有配对？",
-                format!("配对成功后将替换「{name}」的设备证书。文件发送权限保持不变。"),
+                format!("配对成功后将更新「{name}」的配对信息。证书或连接地址变化时需重新开启剪贴板和键鼠共享。文件发送权限保持不变。"),
                 cx,
                 start,
             );
@@ -181,7 +181,13 @@ impl Hub {
                 return h.pairing.failed("配对会话已变更，请重新发起。".into());
             }
             if op == "pairBegin" {
-                h.set("pair-address", s(&result["address"]), cx);
+                // Keep the manually entered address on retry, never the old PIN.
+                let address = if hosting {
+                    s(&result["address"])
+                } else {
+                    h.get("pair-address", cx)
+                };
+                h.set("pair-address", address, cx);
                 h.set("pair-pin", "", cx);
             }
             if op == "pairStart" {
@@ -206,9 +212,9 @@ impl Hub {
             return;
         }
         self.confirm("配对成功 · 启用剪贴板同步？",
-            format!("已与「{name}」配对。启用后将切换到此设备，剪贴板中的密码、令牌和截图也可能发送给对方。"),
+            format!("已与「{name}」配对。启用后将切换到此设备，密码、令牌和截图也可能发送给对方。\n\n两端都开启且显示「已连接」后，再复制新内容。键鼠共享需单独开启。"),
             cx,move|h,cx|h.call("activate",json!({"deviceId":id}),cx,|h,r,cx|{
-                h.note=match r{Ok(_)=>"已启用剪贴板同步".into(),Err(e)=>e};
+                h.note=match r{Ok(_)=>"本机已开启同步，请在对方也开启。".into(),Err(e)=>e};
                 h.refresh(cx);
             }));
     }
@@ -222,7 +228,7 @@ impl Hub {
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let hint = if p.state["discovery"] != true {
-                "附近设备发现不可用，请手动输入 IP。"
+                "附近设备发现不可用（UDP 47523），可直接输入对方的 IP。"
             } else if peers.is_empty() {
                 "正在查找附近设备，也可以直接输入 IP。"
             } else {
@@ -399,7 +405,9 @@ impl Hub {
         body = body.child(match stage {
             "loading" => text("正在准备配对…", 14., QUIET),
             "ready" => self.pair_fields(hosting, cx),
-            "error" => text(s(&p.state["error"]), 14., 0xad312c),
+            "error" => column().gap(px(6.))
+                .child(text(s(&p.state["error"]), 14., 0xad312c))
+                .child(text("请用新的配对码重试。若无法连接，核对发起端的局域网 IP 和 TCP 47522。搜不到设备时可手动输入 IP。",13.,QUIET)),
             _ => self.pair_progress(hosting, cx),
         });
         let mut buttons = row().gap(px(10.)).justify_end().child(button(
@@ -415,7 +423,14 @@ impl Hub {
         let action = match stage {
             "ready" => Some((if hosting { "等待连接" } else { "连接" }, "pairStart")),
             "verify" => Some(("一致，确认配对", "pairConfirm")),
-            "error" => Some(("重新发起", "pairBegin")),
+            "error" => Some((
+                if hosting {
+                    "重新发起"
+                } else {
+                    "重新加入"
+                },
+                "pairBegin",
+            )),
             _ => None,
         };
         if let Some((label, op)) = action {
@@ -443,6 +458,20 @@ mod tests {
         }
         assert!(check_pair_inputs("192.168.1.2", "000012").is_ok());
     }
+    #[test]
+    fn failed_pairing_clears_the_pin_and_any_queued_approval() {
+        let mut p = PairState {
+            state: json!({"stage":"verify","pin":"123456","session":"old"}),
+            queued: Some("pairConfirm"),
+            ..Default::default()
+        };
+        p.failed("连接失败".into());
+        assert_eq!(p.state["pin"], "");
+        assert!(p.queued.is_none());
+        assert!(!p.valid_action("pairConfirm"));
+        assert!(p.valid_action("pairBegin"));
+    }
+
     #[test]
     fn confirmation_only_after_identity_check() {
         for stage in ["ready", "waiting", "verify", "confirmed", "error", "done"] {

@@ -59,3 +59,5 @@ input.lock
 input-target.read
 /vendor/*/Cargo.lock
 /vendor/*/target/
+input-lg-*
+.input-lg-*.tmp

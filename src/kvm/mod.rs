@@ -1,12 +1,16 @@
+mod desktop;
+mod link;
 mod wire;
 
 use crate::{input_grant::Grant, peer::Role};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::StreamExt;
-use input_capture::{CaptureEvent, InputCapture, Position};
-use input_emulation::InputEmulation;
-use input_event::{Event, scancode::Linux as Key};
+#[cfg(test)]
+use desktop::await_release;
+#[cfg(target_os = "macos")]
+use desktop::permission_check;
+use desktop::{Desktop, desktop_error};
+use input_event::Event;
 use std::{
     fs,
     net::{IpAddr, SocketAddr},
@@ -20,19 +24,12 @@ use tokio::{
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use wire::{ALPN, Frame, Reader};
 
-const HANDLE: u64 = 1;
 const PORT: u16 = 47524;
 const DISPLAY: &str = "input-follow-lg";
 const TARGET: &str = "input-target";
 const MAC: u8 = 1;
 const WINDOWS: u8 = 2;
 const NATIVE: u8 = if cfg!(windows) { WINDOWS } else { MAC };
-const DENIED: &str = if cfg!(target_os = "macos") {
-    "请在「系统设置 → 隐私与安全性」中允许 LANHub 的辅助功能和输入监控，再点重试。"
-} else {
-    "无法访问 Windows 本地桌面，请在本机解锁后重试。"
-};
-
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Mode {
     Ready,
@@ -112,47 +109,6 @@ fn screen(name: &str) -> Option<u8> {
     }
 }
 
-fn escape(c: &InputCapture) -> bool {
-    let down = |key| c.keys_pressed(&[key]);
-    down(Key::KeyEsc)
-        && (down(Key::KeyLeftCtrl) || down(Key::KeyRightCtrl))
-        && (down(Key::KeyLeftAlt) || down(Key::KeyRightAlt))
-}
-
-// Keep both halves of the display shortcut local. Starting capture while the
-// user is still holding Control+Option/Alt can swallow its local key-up.
-#[cfg(target_os = "macos")]
-fn display_keys_down() -> bool {
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGEventSourceKeyState(source: i32, key: u16) -> bool;
-    }
-    // HIDSystemState, ANSI 1/2 and both sides of Option and Control.
-    [0x12, 0x13, 0x3a, 0x3b, 0x3d, 0x3e]
-        .into_iter()
-        .any(|key| unsafe { CGEventSourceKeyState(1, key) })
-}
-
-#[cfg(windows)]
-fn display_keys_down() -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_1, VK_2, VK_CONTROL, VK_MENU,
-    };
-    [VK_1, VK_2, VK_CONTROL, VK_MENU]
-        .into_iter()
-        .any(|key| unsafe { GetAsyncKeyState(key.into()) < 0 })
-}
-
-async fn await_release(mut pressed: impl FnMut() -> bool, limit: Duration) -> Result<()> {
-    timeout(limit, async {
-        while pressed() {
-            sleep(Duration::from_millis(12)).await;
-        }
-    })
-    .await?;
-    Ok(())
-}
-
 // Test endpoints use synthetic data and never access the logged-in desktop.
 trait Endpoint {
     async fn set_mode(&mut self, focus: &Focus) -> Result<()>;
@@ -164,103 +120,6 @@ enum Action {
     Select(u8),
     Input(Event),
     Edge,
-}
-
-struct Desktop {
-    capture: InputCapture,
-    output: InputEmulation,
-    registered: bool,
-}
-impl Desktop {
-    async fn new() -> Result<Self> {
-        #[cfg(windows)]
-        let backends = (
-            input_capture::Backend::Windows,
-            input_emulation::Backend::Windows,
-        );
-        #[cfg(target_os = "macos")]
-        let backends = (
-            input_capture::Backend::MacOs,
-            input_emulation::Backend::MacOs,
-        );
-        let capture = InputCapture::new(Some(backends.0), Default::default()).await?;
-        let output = InputEmulation::new(Some(backends.1), Default::default()).await?;
-        Ok(Self {
-            capture,
-            output,
-            registered: false,
-        })
-    }
-    async fn release(&mut self) -> Result<()> {
-        self.output.destroy(HANDLE).await;
-        self.capture.release().await?;
-        if self.registered {
-            self.registered = false;
-            self.capture.destroy(HANDLE).await?;
-        }
-        Ok(())
-    }
-    async fn stop(&mut self) {
-        let _ = self.release().await;
-        self.output.terminate().await;
-        let _ = self.capture.terminate().await;
-    }
-}
-impl Endpoint for Desktop {
-    async fn next(&mut self) -> Result<Action> {
-        loop {
-            if !self.registered {
-                return std::future::pending().await;
-            }
-            let Some(Ok((HANDLE, ev))) = self.capture.next().await else {
-                bail!("capture unavailable")
-            };
-            match ev {
-                CaptureEvent::Begin => return Ok(Action::Edge),
-                CaptureEvent::Input(_) if escape(&self.capture) => return Ok(Action::Select(0)),
-                CaptureEvent::Input(e) if wire::supported(e) => return Ok(Action::Input(e)),
-                _ => (),
-            }
-        }
-    }
-    async fn apply(&mut self, ev: Event) -> Result<()> {
-        self.output.consume(ev, HANDLE).await?;
-        Ok(())
-    }
-    async fn set_mode(&mut self, focus: &Focus) -> Result<()> {
-        // Keep a screen-edge capture active from Begin until explicit release.
-        if focus.mode == Mode::Sending && !focus.linked {
-            ensure!(self.registered);
-        } else {
-            self.release().await?;
-            match focus.mode {
-                Mode::Ready if !focus.linked => {
-                    self.capture.create(HANDLE, Position::Right).await?;
-                    self.registered = true;
-                }
-                Mode::Sending => {
-                    // A stuck chord must end the session instead of switching
-                    // later when an unrelated user releases a key.
-                    await_release(display_keys_down, Duration::from_millis(1500)).await?;
-                    self.capture.select(HANDLE, Position::Right).await?;
-                    self.registered = true;
-                }
-                Mode::Receiving => {
-                    self.output.create(HANDLE).await;
-                }
-                _ => (),
-            }
-        }
-        println!(
-            "{}",
-            match focus.mode {
-                Mode::Ready => "ready",
-                Mode::Sending => "sending",
-                Mode::Receiving => "receiving",
-            }
-        );
-        Ok(())
-    }
 }
 
 async fn hello(
@@ -349,48 +208,6 @@ async fn session(
     }
 }
 
-// Check only. The user controls both privacy switches from the dashboard.
-#[cfg(target_os = "macos")]
-fn permission_check() -> Result<(), &'static str> {
-    #[link(name = "ApplicationServices", kind = "framework")]
-    unsafe extern "C" {
-        fn AXIsProcessTrusted() -> bool;
-        fn CGPreflightListenEventAccess() -> bool;
-        fn CGPreflightPostEventAccess() -> bool;
-    }
-    // SAFETY: these parameterless system preflights neither prompt nor read events.
-    match unsafe {
-        (
-            AXIsProcessTrusted() && CGPreflightPostEventAccess(),
-            CGPreflightListenEventAccess(),
-        )
-    } {
-        (true, true) => Ok(()),
-        (false, true) => Err("请为 LANHub 开启「辅助功能」，然后点重试。"),
-        (true, false) => Err("请为 LANHub 开启「输入监控」，然后点重试。"),
-        (false, false) => Err(DENIED),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn desktop_error(error: anyhow::Error) -> &'static str {
-    // The peer may have been offline since startup. Recheck the current
-    // grants before offering the dashboard's privacy shortcuts.
-    if let Err(message) = permission_check() {
-        return message;
-    }
-    if error.is::<input_capture::CaptureCreationError>() {
-        "无法启动 Mac 的键鼠事件监听，请解锁本机并重试。"
-    } else {
-        "无法初始化 Mac 的键鼠输入，请解锁本机并重试。"
-    }
-}
-
-#[cfg(windows)]
-fn desktop_error(_: anyhow::Error) -> &'static str {
-    DENIED
-}
-
 async fn connect(
     role: Role,
     peer: CertificateDer<'static>,
@@ -398,14 +215,31 @@ async fn connect(
     linked: bool,
     owner: &mut (impl AsyncRead + Unpin),
 ) -> Result<(), &'static str> {
-    println!("waiting");
+    let mut backoff = 1;
+    #[cfg(target_os = "macos")]
+    let mut permission = permission_check().err();
+    #[cfg(windows)]
+    let permission: Option<&str> = None;
     loop {
+        if let Some(message) = permission {
+            println!("permissions {message}");
+        } else {
+            println!("waiting");
+        }
         let opened = tokio::select! {
             biased;
             _=owner.read_u8()=>return Ok(()),
             r=role.open(&peer)=>r,
         };
         if let Ok(mut socket) = opened {
+            backoff = 1;
+            #[cfg(target_os = "macos")]
+            if permission.is_none() {
+                permission = permission_check().err();
+                if let Some(message) = permission {
+                    println!("permissions {message}");
+                }
+            }
             if socket.get_ref().1.alpn_protocol() != Some(ALPN) {
                 return Err("两端键鼠共享版本不一致，请更新后重试。");
             }
@@ -424,23 +258,62 @@ async fn connect(
                     continue;
                 }
             }
+            let root = Path::new(".");
+            let panel = linked.then(|| crate::display::Panel::local(root));
+            let negotiated = tokio::select! {
+                biased;
+                _=owner.read_u8()=>return Ok(()),
+                r=timeout(Duration::from_secs(4),link::negotiate(&mut socket,root,panel.as_ref(),permission.is_none()))=>r
+            };
+            let gate = match negotiated {
+                Ok(Ok(gate)) => gate,
+                Ok(Err(e))
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                {
+                    return Err("无法保存显示器接线，请检查 LANHub 数据目录的写入权限。");
+                }
+                _ => {
+                    sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+            };
+            if gate != link::Gate::Ready {
+                match gate {
+                    link::Gate::Peer => println!("peer-permissions"),
+                    link::Gate::Display => println!("display-check"),
+                    _ => (),
+                }
+                tokio::select! {
+                    biased;
+                    _=owner.read_u8()=>return Ok(()),
+                    _=link::changed(panel.as_ref())=>(),
+                    _=link::standby(socket)=>(),
+                }
+                continue;
+            }
             // No desktop hooks before both the pinned TLS handshake and mode check.
             let addr = socket.get_ref().0.peer_addr().map_err(|_| "对端已断开")?;
             let mut desk = Desktop::new().await.map_err(desktop_error)?;
             let finished = tokio::select! {
                 biased;
                 _=owner.read_u8()=>true,
+                _=link::changed(panel.as_ref())=>false,
                 _=session(socket, addr.ip(), Focus::new(seat, linked), &mut desk, linked)=>false,
             };
             desk.stop().await;
             if finished {
                 return Ok(());
             }
-            println!("waiting");
-            #[cfg(target_os = "macos")]
-            permission_check()?;
+            continue;
         }
-        sleep(Duration::from_secs(1)).await;
+        tokio::select! {
+            _=owner.read_u8()=>return Ok(()),
+            _=sleep(Duration::from_secs(backoff))=>(),
+        }
+        if matches!(role, Role::Connect(..)) {
+            backoff = (backoff * 2).min(5);
+        }
     }
 }
 
@@ -481,8 +354,6 @@ pub(super) async fn run() -> Result<(), &'static str> {
     } else {
         2
     };
-    #[cfg(target_os = "macos")]
-    permission_check()?;
     let role = Role::load(root, &grant.role, addr, &cert, Some(ALPN))
         .await
         .map_err(|_| "无法初始化键鼠连接，请检查配对地址和端口 47524。")?;

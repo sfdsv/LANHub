@@ -1,5 +1,6 @@
 //! Keyboard and mouse sharing has its own persistent device grant.
 //! Selecting a clipboard target never changes this grant.
+use super::pages::{current_pair, paired};
 use super::*;
 
 const RELEASE: &str = if cfg!(target_os = "macos") {
@@ -39,14 +40,6 @@ pub(super) fn connection(share: &Value) -> Option<String> {
     })
 }
 
-fn paired(data: &Value) -> impl Iterator<Item = &Value> {
-    data["devices"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|d| d["paired"] == true && d["id"].as_str().is_some_and(|id| !id.is_empty()))
-}
-
 // Keep the assigned peer visible when a permission failure stops the helper.
 pub(super) fn target(data: &Value) -> Option<&Value> {
     let mut peers = paired(data);
@@ -64,12 +57,20 @@ fn may_start(data: &Value, id: &Value) -> bool {
     share["available"] == true
         && share["running"] == false
         && (share["enabled"] == false || (share["enabled"] == true && share["deviceId"] == *id))
+        && data["standalone"] != true
         && paired(data).any(|d| d["id"] == *id)
 }
 
 pub(super) fn status(data: &Value, peer: Option<&Value>) -> (&'static str, String, u32) {
     let share = &data["inputShare"];
     let state = share["state"].as_str();
+    if share["available"] == true && state == Some("permissions") {
+        let hint = share["message"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("请在 Mac 上完成键鼠授权，再重新检测。");
+        return ("等待授权", hint.to_owned(), 0xb85a13);
+    }
     if state == Some("error") || share["available"] != true {
         let (label, fallback) = if share["available"] == true {
             ("共享异常", "请检查两端的键鼠共享设置。")
@@ -89,9 +90,24 @@ pub(super) fn status(data: &Value, peer: Option<&Value>) -> (&'static str, Strin
     }
     if share["running"] == true {
         return match state {
+            Some("peer-permissions") => (
+                "等待对方授权",
+                "请在对方 Mac 的「我的设备」中完成键鼠授权，再点「重新检测并连接」。".into(),
+                0xb85a13,
+            ),
+            Some("display-check") => (
+                "等待校准显示器",
+                "两端已连接。请在「我的设备 → 显示器」校准输入源，确认两台电脑使用不同端口。"
+                    .into(),
+                0xb85a13,
+            ),
             Some("waiting") => (
                 "等待连接",
-                "请在另一台电脑上开启键鼠共享，确保两端在同一局域网。".into(),
+                match peer.and_then(|d|d["role"].as_str()) {
+                    Some("listen")=>"请确认对端已开启共享，核对本机防火墙对 lanhub-kvm 的传入连接提示（TCP 47524）。",
+                    Some("connect")=>"请确认对方已开启共享，并在对方电脑上检查 lanhub-kvm 的传入连接（TCP 47524）。",
+                    _=>"请在另一台电脑上开启键鼠共享，确认两端在同一局域网且 TCP 47524 可达。"
+                }.into(),
                 QUIET,
             ),
             Some("ready") => ("已就绪", controls_hint(share), TEAL),
@@ -130,7 +146,8 @@ pub(super) fn status(data: &Value, peer: Option<&Value>) -> (&'static str, Strin
 }
 
 impl Hub {
-    fn confirm_input_share(&mut self, id: Value, name: String, cx: &mut Context<Self>) {
+    fn confirm_input_share(&mut self, peer: Value, cx: &mut Context<Self>) {
+        let name = s(&peer["name"]);
         let share = &self.data["inputShare"];
         let guide = if share["followDisplay"] == true {
             format!(
@@ -145,8 +162,9 @@ impl Hub {
             cx,
             move |h, cx| {
                 h.close(cx);
-                if may_start(&h.data, &id) && paired(&h.data).any(|d| d["id"] == id && d["name"] == name) {
-                    h.run("inputStart", json!({"deviceId":id}), cx);
+                if h.data["inputShare"]["enabled"] == false
+                    && may_start(&h.data, &peer["id"]) && current_pair(&h.data,&peer).is_some() {
+                    h.run("inputStart", json!({"deviceId":peer["id"]}), cx);
                 } else {
                     h.note = "共享状态或配对信息已变化，请重新选择设备。".into();
                 }
@@ -174,16 +192,15 @@ impl Hub {
                 },
             ));
         }
-        let id = device["id"].clone();
-        if !may_start(&self.data, &id) {
+        if !may_start(&self.data, &device["id"]) {
             return None;
         }
-        let name = s(&device["name"]);
+        let peer = device.clone();
         Some(button(
             "device-input",
             "开启键鼠共享",
             cx,
-            move |h, _, cx| h.confirm_input_share(id.clone(), name.clone(), cx),
+            move |h, _, cx| h.confirm_input_share(peer.clone(), cx),
         ))
     }
 
@@ -214,6 +231,12 @@ impl Hub {
             .gap(px(12.))
             .child(icon("mouse", 22., color))
             .child(details);
+        #[cfg(windows)]
+        {
+            controls = controls.child(button("input-guide", "连接向导", cx, |h, _, cx| {
+                h.open_windows_input_guide(cx)
+            }));
+        }
         let start = device.filter(|d| may_start(&self.data, &d["id"]));
         if enabled {
             if let Some(d) = start {
@@ -233,10 +256,9 @@ impl Hub {
                 h.run("inputStop", json!({}), cx)
             }));
         } else if let Some(d) = start {
-            let id = d["id"].clone();
-            let name = s(&d["name"]);
+            let peer = d.clone();
             controls = controls.child(switch("input-share", false, cx, move |h, _, cx| {
-                h.confirm_input_share(id.clone(), name.clone(), cx)
+                h.confirm_input_share(peer.clone(), cx)
             }));
         }
         surface().child(controls)
@@ -282,6 +304,34 @@ mod tests {
         data["devices"][1]["paired"] = json!(false);
         assert!(!may_start(&data, &json!("b")));
         assert!(target(&data).is_none());
+    }
+
+    #[test]
+    fn local_permissions_and_display_calibration_are_distinct() {
+        let mut data = json!({"devices":[{"id":"a","paired":true}],
+            "inputShare":{"deviceId":"a","available":true,"enabled":true,"running":false,
+            "state":"permissions","message":"请允许控制这台 Mac"}});
+        let (label, hint, _) = status(&data, target(&data));
+        assert_eq!(label, "等待授权");
+        assert_eq!(hint, "请允许控制这台 Mac");
+        assert!(may_start(&data, &json!("a")));
+        data["inputShare"]["state"] = "display-check".into();
+        data["inputShare"]["running"] = true.into();
+        let (label, hint, _) = status(&data, target(&data));
+        assert!(label.contains("校准"));
+        assert!(hint.contains("显示器"));
+        assert!(!hint.contains("请允许控制"));
+        assert!(!may_start(&data, &json!("a")));
+    }
+
+    #[test]
+    fn remote_permission_request_does_not_suggest_fixing_the_local_firewall() {
+        let data = json!({"inputShare":{"available":true,"enabled":true,"running":true,
+            "state":"peer-permissions"}});
+        let (label, hint, _) = status(&data, None);
+        assert_eq!(label, "等待对方授权");
+        assert!(hint.contains("对方 Mac"));
+        assert!(!hint.contains("47524"));
     }
 
     #[test]

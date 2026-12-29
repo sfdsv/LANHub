@@ -238,3 +238,42 @@ fn paired_agents_reject_strangers_and_never_replay_offline_copies() -> Result<()
         thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn offline_retries_leave_the_same_disconnected_record_in_place() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let sandbox = Sandbox::new()?;
+    let root = sandbox.identity("client")?;
+    let peer = sandbox.identity("peer")?;
+    fs::copy(peer.join("device.der"), root.join("peer.der"))?;
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    socket.set_nonblocking(true)?;
+    let client = Agent::spawn(&root, "connect", socket.local_addr()?)?;
+    let reject = || -> Result<()> {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match socket.accept() {
+                Ok((stream, _)) => {
+                    drop(stream);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    ensure!(Instant::now() < deadline, "missing connection attempt");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        client.event("connection failed")?;
+        // stderr is written just before the atomic status publication.
+        client.silent(100);
+        Ok(())
+    };
+    reject()?;
+    let record = root.join("connection");
+    let first = fs::File::open(&record)?;
+    assert!(fs::read_to_string(&record)?.ends_with(" disconnected"));
+    reject()?;
+    assert_eq!(first.metadata()?.ino(), fs::metadata(record)?.ino());
+    Ok(())
+}

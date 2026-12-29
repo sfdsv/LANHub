@@ -63,6 +63,8 @@ fn notify(err: &anyhow::Error) -> Result<()> {
 enum Event {
     Request(Value),
     Done(Value, Result<Value>),
+    Jobs,
+    Published(bool),
     Closed,
 }
 
@@ -181,6 +183,7 @@ impl Operations {
             config::stop()?;
         }
         config::save(&next)?;
+        self.jobs.enforce_permissions(&next);
         self.cfg = next;
         if restart && active(&self.cfg).is_none() {
             for path in ["peer.der", "profile"] {
@@ -266,7 +269,9 @@ impl Operations {
                 .into_iter()
                 .find(|r| r["id"] == req["record"])
                 .context("找不到发送记录")?;
-            let d = find(&self.cfg, &record["deviceId"])?;
+            // A long-running transfer may keep this worker's old config in memory.
+            let current = config::load()?;
+            let d = find(&current, &record["deviceId"])?;
             ensure!(
                 d["send"] == true && record["destination"] == jobs::destination(d),
                 "文件权限已撤销或原 SSH 目标已更改"
@@ -435,7 +440,7 @@ impl Operations {
         Ok(Value::Null)
     }
 
-    fn tick(&mut self) -> Result<()> {
+    fn tick(&mut self, tx: &SyncSender<Event>) -> Result<()> {
         for note in self.jobs.poll() {
             emit(json!({"event":"notify","message":note}))?;
         }
@@ -447,7 +452,10 @@ impl Operations {
         if self.standalone {
             return Ok(());
         }
-        self.publisher.tick(&self.cfg)?;
+        let notify = tx.clone();
+        self.publisher.tick(&self.cfg, move |success| {
+            let _ = notify.send(Event::Published(success));
+        })?;
         let label = active(&self.cfg)
             .and_then(|d| d["name"].as_str())
             .unwrap_or_default()
@@ -530,15 +538,34 @@ pub fn run() -> Result<()> {
     let mut ops = Operations::new()?;
     let (tx, rx) = mpsc::sync_channel(64);
     let input = tx.clone();
+    let wake = tx.clone();
+    ops.jobs.on_change(move || {
+        // A full queue already guarantees that tick() will drain the jobs.
+        let _ = wake.try_send(Event::Jobs);
+    });
     thread::spawn(move || reader(input));
+    const IDLE: Duration = Duration::from_millis(1250);
     let mut last_seq = 0;
     let mut idle: Option<Instant> = None;
     loop {
-        let event = if ops.busy() || idle.is_some() {
-            rx.recv_timeout(Duration::from_millis(100)).ok()
+        // SSH results and transfer progress wake the owner directly. Paused
+        // jobs and a ready pairing dialog can wait indefinitely for input.
+        let wait = if let Some(since) = idle {
+            Some(IDLE.saturating_sub(since.elapsed()))
         } else {
-            Some(rx.recv()?)
+            ops.pairing
+                .deadline()
+                .map(|t| t.saturating_duration_since(Instant::now()))
         };
+        let event = match wait {
+            Some(wait) => rx.recv_timeout(wait).ok(),
+            None => Some(rx.recv()?),
+        };
+        if event.is_none() && idle.is_some() {
+            emit(json!({"event":"idle","_seq":last_seq}))?;
+            idle = None;
+            continue;
+        }
         let reply = match event {
             Some(Event::Closed) => {
                 ops.pairing.close();
@@ -568,20 +595,25 @@ pub fn run() -> Result<()> {
                     Some((req, result))
                 }
             }
-            None => None,
+            Some(Event::Published(success)) => {
+                ops.publisher.completed(&ops.cfg, success);
+                None
+            }
+            None => {
+                // The only remaining timer is pairing expiry. Release it
+                // even when an unrelated paused job keeps the worker alive.
+                ops.pairing.close();
+                None
+            }
+            Some(Event::Jobs) => None,
         };
-        ops.tick()?;
+        ops.tick(&tx)?;
         if let Some((req, result)) = reply {
             answer(&req, result)?;
         }
         if ops.busy() {
             idle = None;
-        } else if let Some(since) = idle {
-            if since.elapsed() >= Duration::from_millis(1250) {
-                emit(json!({"event":"idle","_seq":last_seq}))?;
-                idle = None;
-            }
-        } else {
+        } else if idle.is_none() {
             idle = Some(Instant::now());
         }
     }

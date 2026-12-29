@@ -185,11 +185,13 @@ async fn network(
     policy: Policy,
 ) -> Result<()> {
     status("waiting")?;
+    let mut disconnected = false;
     loop {
         match role.open(&peer).await {
             Ok(socket) => {
                 local.mark_unchanged();
                 status("connected")?;
+                disconnected = false;
                 eprintln!("paired connection established");
                 let (reader, writer) = tokio::io::split(socket);
                 let result = tokio::select! {
@@ -202,7 +204,12 @@ async fn network(
             }
             Err(err) => eprintln!("connection failed: {err}"),
         }
-        status("disconnected")?;
+        // Keep retrying offline peers without replacing an unchanged status
+        // file every two seconds. Restore it if it was removed externally.
+        if !disconnected || !Path::new("connection").try_exists()? {
+            status("disconnected")?;
+            disconnected = true;
+        }
         if !policy.reconnect {
             return Ok(());
         }

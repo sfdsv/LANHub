@@ -11,6 +11,31 @@ use std::{
 };
 const LIMIT: usize = 2 * 1024 * 1024;
 
+pub(super) fn fast_poll(page: usize, data: &Value) -> bool {
+    page == 1
+        && data["tasks"]
+            .as_array()
+            .is_some_and(|tasks| tasks.iter().any(|task| task["state"] == "传输中"))
+}
+
+// Always keep the whole snapshot current for the next navigation. A changing
+// ping must not recreate large file lists or the disk analysis UI every poll.
+pub(super) fn visible_change(page: usize, modal: &str, old: &Value, new: &Value) -> bool {
+    if modal.starts_with("send-") || modal.starts_with("inbox-") {
+        return old != new;
+    }
+    match page {
+        1 => {
+            old["tasks"] != new["tasks"]
+                || old["standalone"] != new["standalone"]
+                || (modal.starts_with("setup-") && old["devices"] != new["devices"])
+        }
+        2..=5 => false, // Independent workers notify on completion.
+        6 => old["portable"] != new["portable"] || old["auto"] != new["auto"],
+        _ => old != new,
+    }
+}
+
 pub struct Client {
     tx: async_channel::Sender<Value>,
 }
@@ -55,7 +80,7 @@ impl Client {
         let mut writer = socket.try_clone()?;
         let mut reader = BufReader::new(socket);
         writer.write_all(&encode(json!({"id":1,"op":"snapshot"}), &token)?)?;
-        let first = receive(&mut reader)?;
+        let mut first = receive(&mut reader)?;
         ensure!(
             first["id"] == 1 && first["result"].is_object(),
             "无法读取托盘状态"
@@ -85,7 +110,7 @@ impl Client {
             }
             let _ = events.send_blocking(json!({"event":"disconnected"}));
         });
-        Ok((Self { tx }, first["result"].clone(), rx))
+        Ok((Self { tx }, first["result"].take(), rx))
     }
     pub fn submit(&self, op: &str, id: u64, mut args: Value) -> bool {
         if !args.is_object() {
@@ -100,6 +125,28 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn polling_and_redraw_follow_visible_work() {
+        let mut old = json!({"tasks":[{"state":"已暂停"}],"inputShare":{"latencyMs":4}});
+        assert!(!fast_poll(1, &old));
+        old["tasks"][0]["state"] = "传输中".into();
+        assert!(fast_poll(1, &old));
+        assert!(!fast_poll(2, &old));
+        let mut new = old.clone();
+        new["inputShare"]["latencyMs"] = 5.into();
+        assert!(visible_change(0, "wininput-向导", &old, &new));
+        for page in 1..=6 {
+            assert!(!visible_change(page, "", &old, &new));
+        }
+        new["devices"] = json!([]);
+        assert!(visible_change(1, "setup-传输", &old, &new));
+        assert!(visible_change(5, "send-目标", &old, &new));
+        new["tasks"][0]["progress"] = 52.into();
+        assert!(visible_change(1, "", &old, &new));
+        new["auto"] = true.into();
+        assert!(visible_change(6, "", &old, &new));
+    }
+
     #[test]
     fn queued_action_and_chinese_paths_survive_framing() {
         let mut both = encode(json!({"result":"文档 1"}), "secret").unwrap();

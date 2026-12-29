@@ -181,6 +181,44 @@ impl TestUser {
 
 async fn simulate(mut socket: impl AsyncRead + AsyncWrite + Unpin, seat: u8, linked: bool) {
     hello(&mut socket, seat, linked).await.unwrap();
+    // Exercise the production handshake with synthetic monitor records.
+    let mut nonce = [0; 16];
+    getrandom::getrandom(&mut nonce).unwrap();
+    let root = std::env::temp_dir().join(format!("lanhub-panel-{:x}", u128::from_le_bytes(nonce)));
+    fs::create_dir(&root).unwrap();
+    if linked {
+        let record = if seat == MAC {
+            "LAB dp1 edid"
+        } else {
+            "LAB hdmi unknown"
+        };
+        fs::write(root.join("input-lg-local"), record).unwrap();
+        if seat == WINDOWS {
+            fs::write(root.join("input-lg-override"), "LAB hdmi1").unwrap();
+        }
+    }
+    let panel = linked.then(|| crate::display::Panel::local(&root));
+    assert_eq!(
+        link::negotiate(&mut socket, &root, panel.as_ref(), true)
+            .await
+            .unwrap(),
+        link::Gate::Ready
+    );
+    if linked {
+        assert_eq!(
+            fs::read_to_string(root.join("input-lg-peer"))
+                .unwrap()
+                .trim(),
+            if seat == MAC {
+                "LAB hdmi1 manual"
+            } else {
+                "LAB dp1 edid"
+            }
+        );
+    } else {
+        assert!(!root.join("input-lg-peer").exists());
+    }
+    fs::remove_dir_all(root).unwrap();
     let (mut d, mut u) = fixture();
     let mut stream = std::pin::pin!(session(
         socket,

@@ -3,6 +3,7 @@ mod analyzer;
 mod bridge;
 mod cleanup;
 mod connections;
+mod display_link;
 mod file_io;
 mod files;
 mod ftp;
@@ -20,7 +21,10 @@ mod input;
 mod input_permissions;
 #[cfg(any(windows, target_os = "macos"))]
 mod input_share;
+#[cfg(any(windows, all(test, target_os = "macos")))]
+mod input_windows;
 mod pairing;
+mod setup;
 #[path = "../../src/tray/sftp.rs"]
 #[allow(dead_code, unused_imports)]
 mod sftp;
@@ -88,6 +92,9 @@ struct Hub {
     browser: files::Browser,
     editor: editor::EditorState,
     pairing: pairing::PairState,
+    setup: setup::Checks,
+    #[cfg(windows)]
+    input_desktop_error: Option<i32>,
     #[cfg(target_os = "macos")]
     permissions: input_permissions::Guide,
     selected: Value,
@@ -108,6 +115,13 @@ impl Hub {
             weak.update(cx, |hub, cx| hub.allow_file_close(cx))
                 .unwrap_or(true)
         });
+        #[cfg(target_os = "macos")]
+        cx.observe_window_activation(window, |hub, window, cx| {
+            if window.is_window_active() {
+                hub.refresh_permissions(cx);
+            }
+        })
+        .detach();
         window.focus(&root_focus, cx);
         let mut state = Self {
             root_focus,
@@ -132,6 +146,9 @@ impl Hub {
             browser: Default::default(),
             editor: Default::default(),
             pairing: Default::default(),
+            setup: Default::default(),
+            #[cfg(windows)]
+            input_desktop_error: None,
             #[cfg(target_os = "macos")]
             permissions: Default::default(),
             selected: Value::Null,
@@ -141,7 +158,7 @@ impl Hub {
         #[cfg(target_os = "macos")]
         state.update_permission_guide(cx);
         cx.spawn_in(window, async move |this, cx| {
-            while let Ok(msg) = events.recv().await {
+            while let Ok(mut msg) = events.recv().await {
                 if this
                     .update_in(cx, |hub, window, cx| match msg["event"].as_str() {
                         Some("disconnected") => window.remove_window(),
@@ -157,7 +174,7 @@ impl Hub {
                                 let result = if let Some(error) = msg["error"].as_str() {
                                     Err(error.to_string())
                                 } else {
-                                    Ok(msg["result"].clone())
+                                    Ok(msg.get_mut("result").map(Value::take).unwrap_or_default())
                                 };
                                 cb(hub, result, cx);
                                 if repaint {
@@ -198,7 +215,7 @@ impl Hub {
                         if hub.modal == "pairing" {
                             hub.poll_pairing(cx);
                         }
-                        if hub.page == 1 || tick.is_multiple_of(4) {
+                        if tick.is_multiple_of(4) || bridge::fast_poll(hub.page, &hub.data) {
                             hub.refresh(cx);
                         }
                     })
@@ -238,15 +255,17 @@ impl Hub {
         self.call("snapshot", json!({}), cx, |hub, result, cx| {
             hub.refreshing = false;
             match result {
-                Ok(data) if data != hub.data => {
+                Ok(data) => {
+                    let repaint = bridge::visible_change(hub.page, hub.modal, &hub.data, &data);
                     hub.data = data;
-                    cx.notify()
+                    if repaint {
+                        cx.notify()
+                    }
                 }
                 Err(e) => {
                     hub.note = e;
                     cx.notify()
                 }
-                _ => (),
             }
             #[cfg(target_os = "macos")]
             hub.update_permission_guide(cx);
@@ -340,6 +359,9 @@ impl Hub {
         }
     }
     fn open(&mut self, action: &str, cx: &mut Context<Self>) {
+        if self.modal.starts_with("permissions-") && matches!(action, "settings" | "open" | "") {
+            return;
+        }
         if !self.modal.is_empty() || self.confirm_box.is_some() {
             self.note = "请先完成当前操作。".into();
             return;
@@ -378,6 +400,10 @@ impl Hub {
             let panel = match kind {
                 #[cfg(target_os = "macos")]
                 "permissions" => self.permission_dialog(cx),
+                #[cfg(windows)]
+                "wininput" => self.windows_input_guide(cx),
+                "setup" => self.setup_dialog(cx),
+                "display" => self.display_dialog(cx),
                 "connections" => self.connection_details(),
                 "editor" => self.editor_dialog(cx),
                 "pairing" => self.pairing_dialog(cx),
@@ -440,6 +466,11 @@ impl Render for Hub {
             .flex_shrink_0()
             .child(strong(NAV[self.page].1, 25.))
             .child(spacer())
+            .when((1..=5).contains(&self.page), |v| {
+                v.child(button("setup", "权限与依赖", cx, |h, _, cx| {
+                    h.open_setup(cx)
+                }))
+            })
             .when(self.page == 0, |v| {
                 v.child(primary("add", "＋  添加设备", cx, |h, _, cx| {
                     h.edit_device(json!({}), cx)

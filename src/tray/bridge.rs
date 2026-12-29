@@ -1,6 +1,6 @@
 //! GPUI is a direct child of the native tray. The local view can load and
 //! refresh without an interpreter. Only business operations need a worker.
-use crate::{kvm::InputShare, snapshot};
+use crate::{kvm::InputMonitor, snapshot};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -38,24 +38,9 @@ impl Bridge {
         thread::spawn(move || {
             let mut service = Service::new(root, home, sender, false);
             service.input.restore(&service.root);
-            loop {
-                // Check revocation even with the management window closed.
-                let event = if service.input.enabled() {
-                    match rx.recv_timeout(Duration::from_millis(250)) {
-                        Ok(event) => event,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            service.input.poll(&service.root);
-                            continue;
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                } else if let Ok(event) = rx.recv() {
-                    event
-                } else {
-                    break;
-                };
+            while let Ok(event) = rx.recv() {
                 if let Event::Shutdown(done) = event {
-                    service.input.shutdown(&service.root);
+                    service.input.shutdown();
                     let _ = done.send(());
                     break;
                 }
@@ -79,10 +64,12 @@ impl Bridge {
         let _ = self.0.try_send(event);
     }
 
-    pub fn send_files(&self, device: &str, paths: &[String]) {
-        let _ = self.0.try_send(Event::Menu(
-            json!({"op":"send-id","deviceId":device,"paths":paths}),
-        ));
+    pub fn send_files(&self, device: &str, paths: &[String]) -> bool {
+        self.0
+            .try_send(Event::Menu(
+                json!({"op":"send-id","deviceId":device,"paths":paths}),
+            ))
+            .is_ok()
     }
 }
 
@@ -213,7 +200,7 @@ struct Service {
     root: PathBuf,
     home: PathBuf,
     sender: SyncSender<Event>,
-    input: InputShare,
+    input: InputMonitor,
     view: Option<View>,
     worker: Option<Worker>,
     generation: u64,
@@ -228,7 +215,7 @@ impl Service {
             root,
             home,
             sender,
-            input: InputShare::default(),
+            input: InputMonitor::default(),
             standalone,
             view: None,
             worker: None,
@@ -372,6 +359,9 @@ impl Service {
             let mut model = snapshot::read(&self.root, &self.home)?;
             model["standalone"] = self.standalone.into();
             model["inputShare"] = self.input.snapshot(&self.root, self.standalone);
+            if model["inputShare"]["followDisplay"] == true {
+                model["displayLink"] = crate::display::snapshot(&self.root);
+            }
             if !self.tasks.is_empty() {
                 let rows = model["tasks"].as_array_mut().context("任务列表无效")?;
                 rows.splice(..0, self.tasks.iter().cloned());
@@ -386,14 +376,23 @@ impl Service {
                     ),
                 "请从托盘管理设备"
             );
-            if matches!(request["op"].as_str(), Some("inputStart" | "inputStop")) {
+            if matches!(
+                request["op"].as_str(),
+                Some("inputStart" | "inputStop" | "displaySet")
+            ) {
                 ensure!(
                     self.view
                         .as_ref()
                         .is_some_and(|v| v.id == session && v.socket.is_some()),
                     "请从已连接的管理窗口操作"
                 );
-                if request["op"] == "inputStart" {
+                if request["op"] == "displaySet" {
+                    ensure!(
+                        crate::kvm::follows_display(&self.root),
+                        "请先启用显示器联动"
+                    );
+                    crate::display::calibrate(&self.root, &request)?;
+                } else if request["op"] == "inputStart" {
                     self.input.start(
                         &self.root,
                         request["deviceId"].as_str().context("请选择已配对设备")?,
@@ -457,7 +456,6 @@ impl Service {
     }
 
     fn handle(&mut self, event: Event) -> Result<()> {
-        self.input.poll(&self.root);
         let current = self.view.as_ref().map(|v| v.id);
         let worker = self.worker.as_ref().map(|w| w.id);
         match event {
@@ -531,11 +529,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shell_dispatch_reports_queue_pressure() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let bridge = Bridge(tx);
+        assert!(bridge.send_files("fixture", &["a".into()]));
+        assert!(!bridge.send_files("fixture", &["b".into()]));
+        assert!(matches!(rx.recv().unwrap(), Event::Menu(request) if request["paths"][0] == "a"));
+        drop(rx);
+    }
+
+    #[test]
     fn sharing_requires_an_authenticated_non_standalone_view() {
         for standalone in [false, true] {
             let (tx, _rx) = mpsc::sync_channel(1);
             let mut service = Service::new(PathBuf::new(), PathBuf::new(), tx, standalone);
-            for op in ["inputStart", "inputStop", "inputExec"] {
+            for op in ["inputStart", "inputStop", "displaySet", "inputExec"] {
                 assert!(service.request(7, json!({"id":1, "op":op})).is_err());
             }
             assert!(service.worker.is_none() && !service.input.enabled());

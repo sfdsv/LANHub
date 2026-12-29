@@ -23,6 +23,10 @@ pub(crate) fn plain(meta: &Metadata) -> bool {
 
 /// Restrict reads to bounded, regular JSON files, including after open.
 pub(crate) fn document(path: &Path, limit: u64) -> Result<Value> {
+    Ok(serde_json::from_slice(&document_bytes(path, limit)?)?)
+}
+
+pub(crate) fn document_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let meta = path.symlink_metadata()?;
     ensure!(plain(&meta) && meta.is_file() && (1..=limit).contains(&meta.len()));
     let mut options = OpenOptions::new();
@@ -52,10 +56,10 @@ pub(crate) fn document(path: &Path, limit: u64) -> Result<Value> {
             changed()
         );
     }
-    let mut data = Vec::with_capacity(meta.len() as usize);
+    let mut data = Vec::with_capacity(meta.len() as usize + 1);
     file.take(meta.len() + 1).read_to_end(&mut data)?;
     ensure!(data.len() as u64 == meta.len(), changed());
-    Ok(serde_json::from_slice(&data)?)
+    Ok(data)
 }
 
 /// Match the worker's local-time labels so incoming and outgoing rows sort together.

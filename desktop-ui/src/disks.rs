@@ -775,13 +775,25 @@ impl Hub {
         card
     }
 
-    fn disk_status(&self) -> Div {
+    pub(super) fn disk_status(&self) -> Div {
         let disks = &self.disks;
         let status = &disks.status;
+        if status.is_null() {
+            let line = if disks.busy.is_empty() {
+                "挂载状态未知，请返回页面检查错误后刷新。"
+            } else {
+                "正在读取本机挂载…"
+            };
+            return surface().child(text(line, 14., QUIET));
+        }
         let mut head = row().gap(px(12.)).child(icon("devices", 21., TEAL));
         for (kind, key) in [("SSHFS", "available"), ("SMB", "smbAvailable")] {
             if let Some(ready) = status[key].as_bool() {
-                let title = format!("本机 {kind} {}", if ready { "可用" } else { "不可用" });
+                let title = if cfg!(target_os = "macos") && key == "available" && ready {
+                    "已找到 SSHFS 命令".to_owned()
+                } else {
+                    format!("本机 {kind} {}", if ready { "可用" } else { "不可用" })
+                };
                 head = head.child(
                     text(title, 15., if ready { TEAL } else { QUIET })
                         .font_weight(FontWeight::BOLD),
@@ -791,7 +803,10 @@ impl Hub {
         let mut card = surface().gap(px(6.)).child(head);
         if let Some(problem) = disks.ssh_problem() {
             card = card.child(text(problem.to_owned(), 13., WARN));
-        } else if let Some(info) = status["message"].as_str().filter(|v| !v.is_empty()) {
+        } else if let Some(info) = status["message"]
+            .as_str()
+            .filter(|v| !v.is_empty() && *v != "SSHFS 可用")
+        {
             card = card.child(text(
                 info.trim_start_matches("SSHFS 可用，").to_owned(),
                 13.,

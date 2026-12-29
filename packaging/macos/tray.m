@@ -86,19 +86,27 @@ typedef void (*Poll)(void);
 static HubMenu *hub;
 void hub_update(const char *title, const char *state, bool enabled, bool login, bool quit, const char *notice) {
     static NSDate *until;
-    if (!until || until.timeIntervalSinceNow <= 0)
-        hub.status.title = [NSString stringWithUTF8String:title];
-    hub.item.button.toolTip = hub.status.title;
-    hub.item.button.title = strcmp(state,"busy")==0 ? @" ↕" : @"";
-    hub.clipboard.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
-    hub.reconnect.hidden = !enabled;
-    hub.stopInput.hidden = ![NSFileManager.defaultManager fileExistsAtPath:@"input-share.json"];
-    hub.startup.state = login ? NSControlStateValueOn : NSControlStateValueOff;
+    // NSStatusItem redraws a menu bar snapshot even on identical title writes.
+    // Preserve a temporary notice while still updating the underlying controls.
+    NSString *label = hub.status.title;
     if (*notice) {
         until = [NSDate dateWithTimeIntervalSinceNow:12];
-        hub.status.title = [NSString stringWithUTF8String:notice];
-        hub.item.button.toolTip = hub.status.title;
+        label = [NSString stringWithUTF8String:notice];
+    } else if (!until || until.timeIntervalSinceNow <= 0) {
+        until = nil;
+        label = [NSString stringWithUTF8String:title];
     }
+    if (![hub.status.title isEqualToString:label]) hub.status.title = label;
+    if (![hub.item.button.toolTip isEqualToString:label]) hub.item.button.toolTip = label;
+    NSString *badge = strcmp(state,"busy")==0 ? @" ↕" : @"";
+    if (![hub.item.button.title isEqualToString:badge]) hub.item.button.title = badge;
+    NSControlStateValue clip = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+    NSControlStateValue start = login ? NSControlStateValueOn : NSControlStateValueOff;
+    BOOL hideStop = ![NSFileManager.defaultManager fileExistsAtPath:@"input-share.json"];
+    if (hub.clipboard.state != clip) hub.clipboard.state = clip;
+    if (hub.reconnect.hidden != !enabled) hub.reconnect.hidden = !enabled;
+    if (hub.stopInput.hidden != hideStop) hub.stopInput.hidden = hideStop;
+    if (hub.startup.state != start) hub.startup.state = start;
     if (quit) {
         [NSApp stop:nil];
         // A timer is not an NSEvent. Wake nextEvent so run returns immediately.

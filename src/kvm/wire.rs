@@ -6,7 +6,7 @@ use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub(super) const ALPN: &[u8] = b"lanhub-input/1";
+pub(super) const ALPN: &[u8] = b"lanhub-input/2";
 pub(super) const SIZE: usize = 5 + MAX_EVENT_SIZE;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Frame {

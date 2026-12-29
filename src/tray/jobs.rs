@@ -160,7 +160,14 @@ enum Event {
 }
 
 /// Blocking SFTP and persistence happen outside the controller thread.
-fn worker(index: u32, device: Value, paths: Vec<String>, stop: Arc<AtomicBool>, tx: Sender<Event>) {
+fn worker(
+    index: u32,
+    device: Value,
+    paths: Vec<String>,
+    stop: Arc<AtomicBool>,
+    tx: &Sender<Event>,
+    wake: &dyn Fn(),
+) {
     let started = Instant::now();
     let mut last: Option<Instant> = None;
     let mut report = |done: u64, total: u64, name: &str| {
@@ -177,6 +184,7 @@ fn worker(index: u32, device: Value, paths: Vec<String>, stop: Arc<AtomicBool>, 
             total as f64 / 1048576.
         );
         let _ = tx.send(Event::Progress(index, pct, text));
+        wake();
     };
     let mut result = transfer::upload(&device, &paths, &mut report, &|| {
         stop.load(Ordering::Relaxed)
@@ -200,6 +208,7 @@ pub struct Jobs {
     rows: Vec<Task>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
+    wake: Arc<dyn Fn() + Send + Sync>,
     next: Option<u32>,
     notices: Vec<String>,
     pub last: String,
@@ -210,6 +219,7 @@ impl Default for Jobs {
         let (tx, rx) = mpsc::channel();
         Self {
             rows: Vec::new(),
+            wake: Arc::new(|| ()),
             tx,
             rx,
             next: None,
@@ -220,6 +230,32 @@ impl Default for Jobs {
 }
 
 impl Jobs {
+    /// Deliver progress to the owner without polling or coupling jobs to its IPC.
+    pub fn on_change(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.wake = Arc::new(wake);
+    }
+
+    /// Existing uploads must also honor explicit revocation. A changed folder
+    /// applies to later batches, whereas changing the SSH target revokes this one.
+    pub fn enforce_permissions(&mut self, cfg: &Value) {
+        for row in &mut self.rows {
+            if row.state != "传输中" {
+                continue;
+            }
+            let authorized = config::find(cfg, &row.device["id"]).is_ok_and(|d| {
+                d["send"] == true
+                    && (!row.menu || d["menu"] == true)
+                    && ["host", "port", "user"]
+                        .iter()
+                        .all(|&field| row.device[field] == d[field])
+            });
+            if !authorized {
+                row.pausing = false;
+                row.stop.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     pub fn active(&self) -> usize {
         self.rows.iter().filter(|t| t.state == "传输中").count()
     }
@@ -282,7 +318,21 @@ impl Jobs {
         };
         let stop = task.stop.clone();
         let tx = self.tx.clone();
-        thread::Builder::new().spawn(move || worker(index, device, paths, stop, tx))?;
+        let wake = self.wake.clone();
+        thread::Builder::new().spawn(move || {
+            // A failed transfer thread must not leave a permanently busy tray.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker(index, device, paths, stop, &tx, &*wake)
+            }));
+            if result.is_err() {
+                let _ = tx.send(Event::Done(
+                    index,
+                    Err(anyhow::anyhow!("文件发送线程意外退出")),
+                    false,
+                ));
+            }
+            wake();
+        })?;
         if let Some(row) = resume {
             self.rows[row] = task;
         } else {
@@ -468,6 +518,28 @@ mod tests {
             warning: String::new(),
         });
         index
+    }
+
+    #[test]
+    fn active_jobs_honor_current_device_and_menu_grants() {
+        let mut jobs = Jobs::default();
+        fake_task(&mut jobs);
+        fake_task(&mut jobs);
+        for job in &mut jobs.rows {
+            job.device["id"] = json!("sample");
+        }
+        jobs.rows[1].menu = false;
+        let mut cfg = json!({"devices":[jobs.rows[0].device]});
+        cfg["devices"][0]["folder"] = json!("~/new");
+        jobs.enforce_permissions(&cfg);
+        assert!(jobs.rows.iter().all(|r| !r.stop.load(Ordering::Relaxed)));
+        cfg["devices"][0]["menu"] = json!(false);
+        jobs.enforce_permissions(&cfg);
+        assert!(jobs.rows[0].stop.load(Ordering::Relaxed));
+        assert!(!jobs.rows[1].stop.load(Ordering::Relaxed));
+        cfg["devices"][0]["send"] = json!(false);
+        jobs.enforce_permissions(&cfg);
+        assert!(jobs.rows[1].stop.load(Ordering::Relaxed));
     }
 
     #[test]

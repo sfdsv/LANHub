@@ -4,6 +4,10 @@
 fn main() {}
 
 #[cfg(any(windows, target_os = "macos"))]
+#[path = "../tray/display.rs"]
+#[allow(dead_code)]
+mod display;
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "../tray/input_grant.rs"]
 mod input_grant;
 #[cfg(any(windows, target_os = "macos"))]

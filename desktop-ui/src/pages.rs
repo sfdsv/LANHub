@@ -5,7 +5,63 @@ fn items(data: &Value) -> &[Value] {
     data.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
+pub(super) fn paired(data: &Value) -> impl Iterator<Item = &Value> {
+    items(&data["devices"])
+        .iter()
+        .filter(|d| d["paired"] == true && d["id"].as_str().is_some_and(|id| !id.is_empty()))
+}
+
+// Recheck public pairing fields before granting access. Only the tray has the
+// certificate. Ignore unrelated activity like inbox status changes.
+pub(super) fn current_pair<'a>(data: &'a Value, peer: &Value) -> Option<&'a Value> {
+    if data["standalone"] == true || peer["paired"] != true {
+        return None;
+    }
+    paired(data).find(|d| {
+        ["id", "name", "role", "endpoint"]
+            .iter()
+            .all(|&key| d[key] == peer[key])
+    })
+}
+
+fn clipboard_matches(data: &Value, peer: &Value) -> bool {
+    current_pair(data, peer).is_some_and(|d| {
+        ["direction", "text", "image"]
+            .iter()
+            .all(|&key| d[key] == peer[key])
+    })
+}
+
+fn clipboard_route(peer: &Value) -> String {
+    let side = match peer["role"].as_str() {
+        Some("listen") => "本机监听",
+        Some("connect") => "连接对方",
+        _ => return "请核对配对信息".into(),
+    };
+    match s(&peer["endpoint"]).parse::<std::net::SocketAddr>() {
+        Ok(endpoint) => format!("{side} {endpoint}"),
+        Err(_) => "配对地址无效，请重新配对".into(),
+    }
+}
+
 impl Hub {
+    fn confirm_clipboard(&mut self, peer: Value, cx: &mut Context<Self>) {
+        self.confirm(
+            format!("启用剪贴板同步 · {}", s(&peer["name"])),
+            "密码、令牌和截图也可能传给对方。请在两端都开启同步，连接后再复制新内容。键鼠共享需单独开启。",
+            cx,
+            move |h, cx| {
+                h.close(cx);
+                if clipboard_matches(&h.data, &peer) {
+                    h.run("activate", json!({"deviceId":peer["id"]}), cx);
+                } else {
+                    h.note = "配对或同步设置已变化，请重新选择设备。".into();
+                    h.refresh(cx);
+                }
+            },
+        )
+    }
+
     pub(super) fn inbox(&mut self, cx: &mut Context<Self>) {
         let entries = items(&self.data["inboxes"]);
         if let Some(first) = entries.first() {
@@ -64,6 +120,25 @@ impl Hub {
 
     pub(super) fn choices(&self, cx: &mut Context<Self>) -> Div {
         let mut form = column().gap(px(9.));
+        if self.modal.starts_with("clipboard-") {
+            if paired(&self.data).next().is_none() {
+                return form.child(text("没有可用的配对设备，请先完成配对。", 14., QUIET));
+            }
+            for (i, d) in paired(&self.data).enumerate() {
+                let target = d.clone();
+                form = form.child(
+                    action(("clip-target", i), cx, move |h, _, cx| {
+                        h.confirm_clipboard(target.clone(), cx)
+                    })
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .p(px(12.))
+                    .child(info(s(&d["name"]), clipboard_route(d)))
+                    .child(text("选择", 14., TEAL)),
+                );
+            }
+            return form;
+        }
         if self.modal.starts_with("device-") {
             let d = &self.selected;
             let edit = d.clone();
@@ -98,17 +173,25 @@ impl Hub {
             if let Some(action) = self.input_share_action(d, cx) {
                 form = form.child(action);
             }
-            for (op, label, warning) in [
-                (
+            if d["paired"] == true {
+                let peer = d.clone();
+                form = form.child(button(
                     "activate",
                     "切换剪贴板到此设备",
-                    "启用同步后，密码、令牌和截图也可能发送给这台设备。",
+                    cx,
+                    move |h, _, cx| h.confirm_clipboard(peer.clone(), cx),
+                ));
+            }
+            for (op, label, warning) in [
+                (
+                    "unpair",
+                    "解除配对",
+                    "停止与此设备的剪贴板和键鼠共享，保留文件发送权限。",
                 ),
-                ("unpair", "解除配对", "解除设备配对，保留文件发送权限。"),
                 (
                     "remove",
                     "删除设备",
-                    "从本机移除设备和配对信息，保留 SSH 配置。",
+                    "从本机移除设备和配对信息，停止与此设备的共享，保留 SSH 配置。",
                 ),
             ] {
                 if op != "remove" && d["paired"] != true {
@@ -169,9 +252,23 @@ impl Hub {
 
     pub(super) fn devices(&self, cx: &mut Context<Self>) -> Div {
         let devices = items(&self.data["devices"]);
-        let active = devices.iter().find(|d| d["id"] == self.data["active"]);
+        let active = paired(&self.data).find(|d| d["id"] == self.data["active"]);
+        let standalone = self.data["standalone"] == true;
+        let can_select = !standalone && paired(&self.data).any(|d| d["id"] != self.data["active"]);
         let enabled = self.data["enabled"] == true;
         let state = connections::clipboard_state(&self.data);
+        let detail = match active {
+            _ if standalone => "请从 LANHub 托盘管理同步。".into(),
+            Some(d) if enabled && state != "已连接" => format!(
+                "{}  ·  {}。请确认对方已开启同步。",
+                s(&d["name"]),
+                clipboard_route(d)
+            ),
+            Some(d) => s(&d["name"]),
+            None if enabled => "原设备不可用，请关闭同步或选择其他设备。".into(),
+            None if can_select => "选择已配对设备，在两端分别开启同步。".into(),
+            None => "请先完成设备配对。".into(),
+        };
         let body = list().child(
             surface().child(
                 row()
@@ -181,22 +278,32 @@ impl Hub {
                         22.,
                         if state == "已连接" { TEAL } else { QUIET },
                     ))
-                    .child(info(
-                        format!("剪贴板同步  ·  {state}"),
-                        active
-                            .map(|d| s(&d["name"]))
-                            .unwrap_or_else(|| "未选择剪贴板同步设备".into()),
-                    ))
-                    .when(active.is_some() && enabled, |v| {
-                        v.child(
-                            action("refresh", cx, |h, _, cx| h.run("reconnect", json!({}), cx))
-                                .size(px(36.))
-                                .child(icon("refresh", 19., QUIET)),
-                        )
+                    .child(info(format!("剪贴板同步  ·  {state}"), detail))
+                    .when(can_select, |v| {
+                        v.child(button(
+                            "clip-choose",
+                            if active.is_some() {
+                                "切换设备"
+                            } else {
+                                "选择设备"
+                            },
+                            cx,
+                            |h, _, cx| h.begin("clipboard-选择剪贴板同步设备", cx),
+                        ))
                     })
-                    .when(active.is_some(), |v| {
+                    .when(!standalone && active.is_some() && enabled, |v| {
+                        v.child(button("refresh", "重连", cx, |h, _, cx| {
+                            h.run("reconnect", json!({}), cx)
+                        }))
+                    })
+                    .when(!standalone && (active.is_some() || enabled), |v| {
+                        let selected = active.cloned();
                         v.child(switch("clip", enabled, cx, move |h, _, cx| {
-                            h.run("enable", json!({"value":!enabled}), cx)
+                            if enabled {
+                                h.run("enable", json!({"value":false}), cx)
+                            } else if let Some(peer) = selected.clone() {
+                                h.confirm_clipboard(peer, cx)
+                            }
                         }))
                     }),
             ),
@@ -214,6 +321,11 @@ impl Hub {
                         h.pair_device(json!({}), false, cx)
                     }))
                     .child(spacer())
+                    .when(self.data["inputShare"]["followDisplay"] == true, |v| {
+                        v.child(button("display-link", "显示器", cx, |h, _, cx| {
+                            h.begin("display-显示器接线", cx)
+                        }))
+                    })
                     .child(button(
                         "connection-details",
                         "连接详情",
@@ -501,5 +613,39 @@ impl Hub {
           .child(surface().py(px(28.)).child(row().gap(px(14.)).child(icon("shield",22.,QUIET))
             .child(info("剪贴板隐私","同步期间，密码、令牌和截图也可能发送至当前设备。可在设备菜单中限制方向、文字和图片。"))))
           .child(text(format!("LANHub {}   ·   Rust / GPUI",env!("CARGO_PKG_VERSION")),13.,QUIET))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_peers_rechecks_visible_grants_but_ignores_unrelated_activity() {
+        let peer = json!({"id":"paired","name":"Mac","paired":true,"role":"connect",
+            "endpoint":"192.0.2.2:47521","text":true,"direction":"both","image":false});
+        let mut data =
+            json!({"devices":[peer,{"id":"other","paired":false},{"id":"","paired":true}]});
+        assert_eq!(paired(&data).count(), 1);
+        data["devices"][0]["inboxStatus"] = "ok".into();
+        assert!(clipboard_matches(&data, &peer));
+        data["devices"][0]["image"] = true.into();
+        assert!(!clipboard_matches(&data, &peer));
+        assert!(current_pair(&data, &peer).is_some());
+        data["devices"][0]["endpoint"] = "192.0.2.8:47521".into();
+        assert!(current_pair(&data, &peer).is_none());
+        data["devices"][0] = peer.clone();
+        data["standalone"] = true.into();
+        assert!(!clipboard_matches(&data, &peer));
+    }
+
+    #[test]
+    fn clipboard_uses_the_pairing_endpoint_instead_of_the_ssh_port() {
+        let mut peer = json!({"role":"listen","endpoint":"192.0.2.1:47521","port":22});
+        assert_eq!(clipboard_route(&peer), "本机监听 192.0.2.1:47521");
+        peer["role"] = "connect".into();
+        assert_eq!(clipboard_route(&peer), "连接对方 192.0.2.1:47521");
+        peer["endpoint"] = "unexpected data".into();
+        assert!(!clipboard_route(&peer).contains("unexpected"));
     }
 }

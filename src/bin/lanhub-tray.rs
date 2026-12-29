@@ -3,6 +3,9 @@
 
 #[path = "../tray/bridge.rs"]
 mod bridge;
+#[path = "../tray/display.rs"]
+#[allow(dead_code)]
+mod display;
 #[path = "../tray/kvm.rs"]
 mod kvm;
 #[path = "../tray/records.rs"]
@@ -47,7 +50,7 @@ struct Snapshot {
 #[derive(Default)]
 struct Runtime {
     bridge: Option<bridge::Bridge>,
-    inbox_version: Option<SystemTime>,
+    shell_version: Option<(SystemTime, Instant)>,
     receipts: PathBuf,
     modified: Option<SystemTime>,
     seen: HashSet<String>,
@@ -71,15 +74,38 @@ fn dispatch(action: &str) {
 
 /// Consume only local SendTo requests. The worker rechecks destination grants.
 fn shell_requests() {
+    // Shell requests are atomically renamed into place. Keep a bounded
+    // fallback for filesystems with coarse directory timestamps.
+    let Ok(version) = fs::symlink_metadata("shell-outbox").and_then(|m| {
+        if m.is_dir() && records::plain(&m) {
+            m.modified()
+        } else {
+            Err(std::io::ErrorKind::InvalidData.into())
+        }
+    }) else {
+        return;
+    };
+    let unchanged = RUNTIME.with_borrow(|r| {
+        r.shell_version
+            .is_some_and(|(v, t)| v == version && t.elapsed() < Duration::from_secs(5))
+    });
+    if unchanged {
+        return;
+    }
     let Ok(entries) = fs::read_dir("shell-outbox") else {
         return;
     };
-    for item in entries.flatten().take(64) {
+    let mut count = 0;
+    for item in entries.flatten() {
         let path = item.path();
         if path.extension().is_none_or(|ext| ext != "json")
             || !item.file_type().is_ok_and(|kind| kind.is_file())
         {
             continue;
+        }
+        count += 1;
+        if count > 64 {
+            return;
         }
         let claimed = path.with_extension("processing");
         if fs::rename(&path, &claimed).is_err() {
@@ -94,14 +120,23 @@ fn shell_requests() {
             && let Ok(args) = serde_json::from_slice::<Vec<String>>(&data)
             && args.len() >= 2
         {
-            RUNTIME.with_borrow(|runtime| {
-                if let Some(bridge) = &runtime.bridge {
-                    bridge.send_files(&args[0], &args[1..]);
-                }
+            let accepted = RUNTIME.with_borrow(|runtime| {
+                runtime
+                    .bridge
+                    .as_ref()
+                    .is_some_and(|bridge| bridge.send_files(&args[0], &args[1..]))
             });
+            if !accepted {
+                // A busy worker queue must not silently swallow "Send to".
+                if fs::rename(&claimed, &path).is_err() {
+                    let _ = fs::write("tray.message", "文件发送请求未提交，请重新选择发送");
+                }
+                return;
+            }
         }
         let _ = fs::remove_file(claimed);
     }
+    RUNTIME.with_borrow_mut(|r| r.shell_version = Some((version, Instant::now())));
 }
 
 impl Runtime {
@@ -138,9 +173,12 @@ impl Runtime {
 
 /// Consume a single, atomically published control or notification record.
 fn take(path: &str) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    fs::remove_file(path).ok()?;
-    Some(text)
+    // A second atomic publication between read and remove must survive.
+    let claimed = format!("{path}.consumed");
+    fs::rename(path, &claimed).ok()?;
+    let body = records::document_bytes(Path::new(&claimed), 1 << 20).ok();
+    let _ = fs::remove_file(claimed);
+    String::from_utf8(body?).ok()
 }
 
 /// Refresh the platform icon and labels without keeping a UI or network client loaded.
@@ -148,24 +186,23 @@ fn tick() -> Snapshot {
     let (received, retry) = RUNTIME.with_borrow_mut(|runtime| {
         #[cfg(any(windows, target_os = "macos"))]
         runtime.agent.poll();
-        let modified = fs::metadata(&runtime.receipts)
-            .and_then(|m| m.modified())
-            .ok();
-        if runtime.inbox_version != modified {
-            runtime.inbox_version = modified;
-            if let Some(bridge) = &runtime.bridge {
-                bridge.dispatch("refresh-meta");
-            }
+        let previous = runtime.modified;
+        let received = runtime.incoming();
+        if previous != runtime.modified
+            && let Some(bridge) = &runtime.bridge
+        {
+            bridge.dispatch("refresh-meta");
         }
-        let retry = Path::new("inbox.pending").exists()
-            && !Path::new("tray.lock").exists()
-            && runtime
-                .last_retry
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
-        if retry {
+        let due = runtime
+            .last_retry
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if due {
             runtime.last_retry = Some(Instant::now());
         }
-        (runtime.incoming(), retry)
+        (
+            received,
+            due && Path::new("inbox.pending").exists() && !Path::new("tray.lock").exists(),
+        )
     });
     shell_requests();
     if let Some(action) = take("tray.action") {
@@ -186,20 +223,24 @@ fn tick() -> Snapshot {
         .next()
         .filter(|name| !name.is_empty())
         .unwrap_or("未选择设备");
-    let connection = fs::read_to_string("connection").unwrap_or_default();
+    #[cfg(any(windows, target_os = "macos"))]
+    let owner = RUNTIME.with_borrow(|runtime| runtime.agent.pid());
+    #[cfg(any(windows, target_os = "macos"))]
+    let running = enabled && owner.is_some();
+    #[cfg(target_os = "linux")]
+    let running = enabled;
+    let connection = if running {
+        fs::read_to_string("connection").unwrap_or_default()
+    } else {
+        String::new()
+    };
     let mut record = connection.split_whitespace();
     let pid = record.next().and_then(|text| text.parse::<u32>().ok());
     #[cfg(any(windows, target_os = "macos"))]
-    let live = pid.is_some_and(|pid| {
-        fs::read_to_string("agent.pid").is_ok_and(|v| v.trim() == pid.to_string())
-    });
+    let live = pid.is_some() && pid == owner;
     #[cfg(target_os = "linux")]
     let live = pid.is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists());
-    #[cfg(any(windows, target_os = "macos"))]
-    let running = RUNTIME.with_borrow(|runtime| runtime.agent.running());
-    #[cfg(target_os = "linux")]
-    let running = true;
-    let mut state = if !enabled || !running {
+    let mut state = if !running {
         "stopped"
     } else if !live {
         "waiting"
@@ -353,7 +394,6 @@ fn main() -> Result<()> {
     RUNTIME.with_borrow_mut(|runtime| {
         runtime.receipts = home.join("LANHub/.receipts");
         runtime.incoming();
-        runtime.inbox_version = runtime.modified;
         runtime.bridge = Some(bridge::Bridge::start(root.to_owned(), home));
         runtime.last_retry = Some(Instant::now());
     });

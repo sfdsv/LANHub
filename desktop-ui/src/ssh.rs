@@ -266,15 +266,32 @@ impl Hub {
         {
             return;
         }
-        self.confirm("在本机启用 OpenSSH 服务？",
-            "这会启用 Windows SSH 登录及 SFTP，允许有权限的账号远程登录本机。服务将设为自动启动，默认端口为 22。\n\n新增防火墙规则只放行专用或域网络的本地子网，已有配置和规则保留。请在 Windows 用户账户控制（UAC）窗口中确认。",
+        self.confirm("以管理员权限启用本机 OpenSSH 服务？",
+            "这会允许有权限的账号通过 SSH 和 SFTP 访问本机。服务将设为自动启动，默认端口为 22。仅连接其他电脑时无需安装。\n\n新增防火墙规则只放行专用或域网络的本地子网，已有配置和规则保留。确认后请在 Windows 用户账户控制（UAC）窗口核对并批准本次操作。",
             cx, |hub,cx| {
-                if !hub.ssh.busy.is_empty() {return;}
+                if !hub.ssh.busy.is_empty() || hub.ssh.server["windows"] != true || hub.ssh.server["running"] == true {return;}
+                if hub.modal.starts_with("setup-") {
+                    hub.close(cx);
+                }
                 hub.ssh.start("正在启用本机 OpenSSH 服务，请确认 UAC。安装可能需要几分钟。");
-                hub.call("sshServerInstall",json!({"confirm":true}),cx, |hub,reply,_| {
+                hub.call("sshServerInstall",json!({"confirm":true}),cx, |hub,reply,cx| {
                     match reply {
-                        Ok(status)=>{hub.ssh.server=status;hub.ssh.finish(Ok(String::new()));}
-                        Err(error)=>hub.ssh.finish(Err(error)),
+                        Ok(status)=>{hub.ssh.server=status;hub.ssh.finish(Ok("已确认本机 OpenSSH 服务正在运行。".into()));}
+                        Err(error)=>{
+                            // An interrupted setup may have installed a component before
+                            // failing. Check status again without ever repeating elevation.
+                            hub.ssh.start("正在重新核对本机 SSH 服务状态…");
+                            hub.call("sshServerStatus",json!({}),cx, move |hub,result,_|{
+                                match result {
+                                    Ok(status) => hub.ssh.server=status,
+                                    Err(reason) => {
+                                        hub.ssh.server=Value::Null;
+                                        hub.ssh.server_error=reason;
+                                    }
+                                }
+                                hub.ssh.finish(Err(error));
+                            })
+                        }
                     }
                 });
             });
@@ -296,7 +313,7 @@ impl Hub {
         });
     }
 
-    fn server_card(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn server_card(&self, cx: &mut Context<Self>) -> Div {
         let server = &self.ssh.server;
         if !self.ssh.server_error.is_empty() {
             return surface().child(text(
@@ -304,6 +321,9 @@ impl Hub {
                 14.,
                 0xb84233,
             ));
+        }
+        if server.is_null() {
+            return surface().child(text("正在读取 SSH 状态…", 14., QUIET));
         }
         let windows = server["windows"] == true;
         let installed = server["installed"] == true;
@@ -318,9 +338,9 @@ impl Hub {
                         r.child(button(
                             "ssh-install",
                             if installed {
-                                "启用服务"
+                                "启用服务（管理员）"
                             } else {
-                                "安装并启用"
+                                "安装并启用（管理员）"
                             },
                             cx,
                             |hub, _, cx| hub.install_openssh(cx),
@@ -330,7 +350,14 @@ impl Hub {
         );
         if !windows {
             return card.child(text(
-                "若目标是 Windows，请在对方的 LANHub「SSH 管理」中启用 OpenSSH 服务。",
+                "连接对方需要对方开启 SSH 服务。本机只检测了客户端。",
+                13.,
+                QUIET,
+            ));
+        }
+        if server["running"] != true {
+            card = card.child(text(
+                "只有别人需要通过 SSH 或 SFTP 访问本机时才需启用。安装或启动服务须经管理员确认。",
                 13.,
                 QUIET,
             ));
