@@ -47,7 +47,7 @@ impl Sftp<'_> {
 pub fn inspect_inbox(device: &Value) -> Result<Value> {
     let endpoint = resolve(device)?;
     let started = Instant::now();
-    let mut session = Sftp::connect(device)?;
+    let mut session = Sftp::connect_pinned(device, &endpoint, None)?;
     let elapsed = started.elapsed().as_millis() as u64;
     let mut report = session.inspect_folder(target_folder(device)?)?;
     report["endpoint"] = json!(endpoint);

@@ -36,6 +36,8 @@ cargo build --locked --release --bins --target $target --jobs 2
 if ($LASTEXITCODE) { throw 'Backend build failed' }
 cargo test --locked --release --bin lanhub --target $target --jobs 2
 if ($LASTEXITCODE) { throw 'Windows clipboard tests failed' }
+cargo test --locked --release --bin lanhub-worker --target $target --jobs 2 -- 'jobs::recovery::tests::'
+if ($LASTEXITCODE) { throw 'Windows transfer recovery tests failed' }
 Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
 & "$PSScriptRoot\build-ui.ps1" -Jobs 2
 

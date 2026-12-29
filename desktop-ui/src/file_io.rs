@@ -11,10 +11,10 @@ use std::{
 };
 
 // The shared SFTP client pipelines up to 64 requests of 32 KiB each.
-const BLOCK: usize = 1024 * 1024;
+pub(super) const BLOCK: usize = 1024 * 1024;
 type Listing = (String, Vec<(String, bool, u64)>);
 
-fn check(cancel: &AtomicBool) -> Result<()> {
+pub(super) fn check(cancel: &AtomicBool) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "已取消");
     Ok(())
 }
@@ -25,7 +25,7 @@ fn temporary_name() -> Result<String> {
     Ok(format!(".lanhub-{:032x}.part", u128::from_ne_bytes(bytes)))
 }
 
-fn ftp_site<'a>(site: &'a Site, password: &'a str) -> Result<ftp::Site<'a>> {
+pub(super) fn ftp_site<'a>(site: &'a Site, password: &'a str) -> Result<ftp::Site<'a>> {
     ensure!(
         matches!(site.protocol.as_str(), "ftp" | "ftps"),
         "未知文件协议"
@@ -50,7 +50,7 @@ fn connect<'a>(site: &Site, browse_cancel: Option<&'a AtomicBool>) -> Result<Sft
     session.context("SFTP 连接失败，请核对 SSH 主机指纹、密钥和登录权限")
 }
 
-fn valid_part(part: &str) -> bool {
+pub(super) fn valid_part(part: &str) -> bool {
     !matches!(part, "" | "." | "..")
         && part.len() <= 4096
         && !part.contains(['/', '\\'])
@@ -139,13 +139,32 @@ pub fn upload(
 
 fn upload_ssh(session: &mut Sftp, remote: &str, local: &Path, cancel: &AtomicBool) -> Result<()> {
     check(cancel)?;
-    let dir = file_parent(remote)?;
-    session.require_dir(dir)?;
+    let mut file = File::open(local).context("无法打开本机文件")?;
     ensure!(
-        session.lstat(remote)?.is_none(),
+        upload_open(session, remote, &mut file, cancel, |_| {}, |_, _, _| Ok(()))?,
         "远端已有同名文件，请先更改文件名"
     );
-    let mut file = File::open(local).context("无法打开本机文件")?;
+    Ok(())
+}
+
+/// Both single-file uploads and directory publishing use exclusive temporary
+/// creation and SFTP v3 non-replacing rename. The latter additionally checks
+/// the uploaded bytes against the already-open local file before committing.
+/// Returns false if a destination already exists, without creating a stage.
+pub(super) fn upload_open(
+    session: &mut Sftp,
+    remote: &str,
+    file: &mut File,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(usize),
+    verify: impl FnOnce(&mut Sftp, &str, &mut File) -> Result<()>,
+) -> Result<bool> {
+    check(cancel)?;
+    let dir = file_parent(remote)?;
+    session.require_dir(dir)?;
+    if session.lstat(remote)?.is_some() {
+        return Ok(false);
+    }
     let before = file.metadata()?;
     ensure!(before.is_file(), "请选择普通文件");
     let mut buffer = vec![0; before.len().min(BLOCK as u64) as usize];
@@ -161,6 +180,7 @@ fn upload_ssh(session: &mut Sftp, remote: &str, local: &Path, cancel: &AtomicBoo
                 .context("读取本机文件失败")?;
             session.write(&handle, offset, &buffer[..len])?;
             offset += len as u64;
+            progress(len);
         }
         let after = file.metadata()?;
         ensure!(
@@ -172,20 +192,28 @@ fn upload_ssh(session: &mut Sftp, remote: &str, local: &Path, cancel: &AtomicBoo
     let close = session.close(&handle);
     let result = transfer.and(close).and_then(|_| {
         check(cancel)?;
+        session.require_dir(dir)?;
         verify_size(session, &tmp, before.len())?;
+        verify(session, &tmp, file)?;
+        session.require_dir(dir)?;
         check(cancel)?;
         // SFTP v3 RENAME, not posix-rename, also rejects a racing writer.
         session
             .rename(&tmp, remote)
             .context("发布失败，请检查是否存在同名文件")
     });
-    if result.is_err() {
+    if result.is_err()
+        && session.require_dir(dir).is_ok()
+        && session
+            .lstat(&tmp)
+            .is_ok_and(|a| a.is_some_and(|a| a.is_file()))
+    {
         let _ = session.remove(&tmp);
     }
-    result
+    result.map(|_| true)
 }
 
-fn verify_size(session: &mut Sftp, path: &str, size: u64) -> Result<()> {
+pub(super) fn verify_size(session: &mut Sftp, path: &str, size: u64) -> Result<()> {
     ensure!(
         session
             .lstat(path)?

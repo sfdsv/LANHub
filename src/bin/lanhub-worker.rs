@@ -22,6 +22,8 @@ mod operations;
 mod pair;
 #[path = "../tray/records.rs"]
 mod records;
+#[path = "../tray/jobs/recovery_format.rs"]
+mod recovery_format;
 use lanhub_sftp as sftp;
 #[path = "../tray/ssh_config.rs"]
 mod ssh_config;

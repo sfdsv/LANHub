@@ -1,6 +1,8 @@
 //! A single foreground browser session with one bounded background operation.
 //! Listing, authentication, uploads and downloads never run on the GPUI thread.
 use super::*;
+#[path = "publish_view.rs"]
+mod publish_view;
 use crate::sites::Site;
 use gpui::{ClipboardItem, PathPromptOptions};
 use std::{
@@ -36,6 +38,7 @@ impl Drop for Running {
 
 #[derive(Default)]
 pub(super) struct Browser {
+    publication: Option<publish_view::Publication>,
     site: Option<Site>,
     password: Arc<String>,
     folder: String,
@@ -262,7 +265,7 @@ impl Hub {
                 .is_some_and(|tasks| tasks.iter().any(|t| t["state"] == "已暂停"))
         {
             self.open("tasks", cx);
-            self.note = "独立窗口关闭后会丢失暂停任务，请先在「传输任务」中继续或取消。".into();
+            self.note = "有暂停的传输，请先在「传输任务」中继续或取消。".into();
             cx.notify();
             return false;
         }
@@ -573,6 +576,9 @@ impl Hub {
         let Some(site) = b.site.as_ref() else {
             return self.site_list(cx);
         };
+        if let Some(state) = &b.publication {
+            return state.render(site, &b.folder, b.busy.as_ref(), cx);
+        }
         let idle = b.busy.is_none() && !b.picker;
         let last = site.clone();
         let mut body = list().child(
@@ -632,6 +638,16 @@ impl Hub {
                                 h.change_dir(h.browser.folder.clone(), cx)
                             }))
                             .child(spacer())
+                            .child(button(
+                                "compare-dir",
+                                if site.protocol == "sftp" {
+                                    "增量发布"
+                                } else {
+                                    "目录对比"
+                                },
+                                cx,
+                                |h, _, cx| h.choose_publish(cx),
+                            ))
                             .child(primary("push-file", "上传文件", cx, |h, _, cx| {
                                 h.choose_upload(cx)
                             })),

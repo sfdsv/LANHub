@@ -14,6 +14,7 @@ pub(super) struct TaskView {
     page: usize,
     path_page: Option<(String, usize)>,
     device: Option<(String, String)>,
+    deciding: Option<String>,
 }
 
 fn items(data: &Value) -> &[Value] {
@@ -22,6 +23,10 @@ fn items(data: &Value) -> &[Value] {
 
 fn pending(t: &Value) -> bool {
     matches!(t["state"].as_str(), Some("传输中" | "已暂停" | "排队中"))
+}
+
+fn recovery(t: &Value) -> bool {
+    t.get("index").is_none() && t["recoveryId"].is_string() && t["revision"].is_string()
 }
 
 fn needs_attention(t: &Value) -> bool {
@@ -52,6 +57,7 @@ impl TaskView {
             2 => t["direction"] == "in",
             3 => t["direction"] != "in",
             4 => needs_attention(t),
+            5 => recovery(t),
             _ => true,
         }
     }
@@ -64,9 +70,18 @@ impl TaskView {
                     return None;
                 }
                 let all = q.is_empty()
-                    || ["target", "detail", "state", "warning", "when"]
-                        .iter()
-                        .any(|key| contains(&t[*key], q));
+                    || [
+                        "target",
+                        "detail",
+                        "state",
+                        "warning",
+                        "when",
+                        "firstName",
+                        "source",
+                        "folder",
+                    ]
+                    .iter()
+                    .any(|key| contains(&t[*key], q));
                 (all || items(&t["paths"]).iter().any(|v| contains(v, q))).then_some((i, t, all))
             })
             .collect()
@@ -85,6 +100,81 @@ fn matching_paths<'a>(
 }
 
 impl Hub {
+    fn recovery_actions(&self, t: &Value, i: usize, cx: &mut Context<Self>) -> Div {
+        let mut actions = row().gap(px(9.)).flex_wrap();
+        if self.data["standalone"] == true {
+            return actions.child(text("请从托盘打开传输任务以处理这条记录", 13., QUIET));
+        }
+        if let Some(id) = &self.tasks.deciding {
+            return actions.child(text(
+                if t["recoveryId"] == *id {
+                    "正在核对记录…"
+                } else {
+                    "请等待上一项处理完成"
+                },
+                13.,
+                QUIET,
+            ));
+        }
+        for resume in [true, false] {
+            if resume && t["canRecover"] != true {
+                continue;
+            }
+            let id = s(&t["recoveryId"]);
+            let args = json!({"recoveryId":id, "revision":t["revision"], "confirmed":true});
+            let (op, label, message) = if resume {
+                (
+                    "recoverTransfer",
+                    "恢复发送",
+                    format!(
+                        "将剩余 {} 项发往 {} 的 {}。下一项为 {}。已确认送达的项目将跳过。请先核对目标，若已手动重发，请取消并移除记录。",
+                        t["itemCount"],
+                        s(&t["target"]),
+                        s(&t["folder"]),
+                        s(&t["firstName"])
+                    ),
+                )
+            } else {
+                (
+                    "forgetTransfer",
+                    "移除记录",
+                    format!(
+                        "移除发往 {} 的中断记录（{}）后，无法再从这里恢复。源文件、已送达的文件和远端临时文件均会保留。",
+                        s(&t["target"]),
+                        s(&t["firstName"])
+                    ),
+                )
+            };
+            let click = move |h: &mut Hub, _: &mut Window, cx: &mut Context<Hub>| {
+                let args = args.clone();
+                let id = id.clone();
+                h.confirm(label, message.clone(), cx, move |h, cx| {
+                    h.tasks.deciding = Some(id.clone());
+                    h.call(op, args, cx, move |h, result, cx| {
+                        if h.tasks.deciding.as_ref() == Some(&id) {
+                            h.tasks.deciding = None;
+                            if result.is_ok() && resume {
+                                h.tasks.start(0);
+                            }
+                        }
+                        h.note = match result {
+                            Err(e) => e,
+                            Ok(_) if resume => "已提交恢复请求，请在任务列表查看结果。".into(),
+                            Ok(_) => "已移除中断记录".into(),
+                        };
+                        h.refresh(cx);
+                    });
+                });
+            };
+            actions = if resume {
+                actions.child(primary((op, i), label, cx, click))
+            } else {
+                actions.child(button((op, i), label, cx, click))
+            };
+        }
+        actions
+    }
+
     pub(super) fn enter_tasks(&mut self, cx: &mut Context<Self>) {
         self.tasks = Default::default();
         self.set(SEARCH, "", cx);
@@ -110,12 +200,15 @@ impl Hub {
         let rows = view.visible(items(&self.data["tasks"]), q);
         let pages = rows.len().div_ceil(TASKS).max(1);
         let page = view.page.min(pages - 1);
-        let mut tabs = row().gap(px(7.));
-        for (i, label) in ["全部", "进行中", "已接收", "已发送", "需关注"]
+        let has_interrupted = items(&self.data["tasks"]).iter().any(recovery);
+        let mut tabs = row().gap(px(7.)).flex_wrap();
+        for (i, label) in ["全部", "进行中", "已接收", "已发送", "需关注", "待恢复"]
             .into_iter()
             .enumerate()
         {
-            if view.device.is_some() && matches!(i, 2 | 3) {
+            if (view.device.is_some() && matches!(i, 2 | 3))
+                || (i == 5 && !has_interrupted && view.filter != 5)
+            {
                 continue;
             }
             let selected = i == view.filter;
@@ -234,6 +327,22 @@ impl Hub {
                 }));
             }
             let mut card = surface().gap(px(9.)).child(head);
+            if pending(t)
+                && let Some(name) = t["firstName"].as_str()
+            {
+                let count = t["itemCount"].as_u64().unwrap_or(1);
+                let label = if count > 1 {
+                    format!("{name} 等 {count} 项")
+                } else {
+                    name.to_owned()
+                };
+                card = card.child(strong(label, 14.).truncate());
+            }
+            if recovery(t) {
+                card = card
+                    .child(text(format!("下一项  {}", s(&t["source"])), 13., INK))
+                    .child(text(format!("接收目录  {}", s(&t["folder"])), 13., INK));
+            }
             if active || paused {
                 let fraction =
                     (t["progress"].as_f64().unwrap_or_default() / 100.).clamp(0., 1.) as f32;
@@ -355,6 +464,9 @@ impl Hub {
             if let Some(warning) = t["warning"].as_str() {
                 card = card.child(text(warning.to_owned(), 13., 0xb85a13))
             }
+            if recovery(t) {
+                card = card.child(self.recovery_actions(t, i, cx));
+            }
             body = body.child(card);
         }
         body
@@ -364,6 +476,18 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_filter_excludes_active_rows_and_searches_source() {
+        let rows = json!([
+            {"index":1,"recoveryId":"one","state":"排队中","firstName":"任务.PDF"},
+            {"recoveryId":"two","revision":"v","source":"/资料/图集.txt"},
+            {"recoveryId":"three","state":"失败"}]);
+        let mut view = TaskView::default();
+        assert_eq!(view.visible(items(&rows), "任务.pdf").len(), 1);
+        view.start(5);
+        assert_eq!(view.visible(items(&rows), "").len(), 1);
+        assert_eq!(view.visible(items(&rows), "资料")[0].0, 1);
+    }
     #[test]
     fn selecting_visible_path_keeps_receipt_index() {
         let rows =

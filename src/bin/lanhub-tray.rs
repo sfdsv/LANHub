@@ -5,6 +5,8 @@
 mod bridge;
 #[path = "../tray/records.rs"]
 mod records;
+#[path = "../tray/jobs/recovery_format.rs"]
+mod recovery_format;
 #[path = "../tray/snapshot.rs"]
 mod snapshot;
 

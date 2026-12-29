@@ -146,6 +146,21 @@ impl<'a> Sftp<'a> {
         Self::start(&mut ssh::sftp_command(device)?, cancel)
     }
 
+    /// Connect through the original alias using the exact endpoint returned
+    /// by [resolve]. Callers must validate it against any saved authorization
+    /// before calling. Pass a cancellation flag only for read-only operations.
+    pub fn connect_pinned(
+        device: &Value,
+        endpoint: &str,
+        cancel: Option<&'a AtomicBool>,
+    ) -> Result<Self> {
+        ensure!(
+            !cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)),
+            "已取消"
+        );
+        Self::start(&mut ssh::pinned_sftp_command(device, endpoint)?, cancel)
+    }
+
     #[cfg(all(any(test, feature = "test-server"), unix))]
     pub fn local() -> Result<Self> {
         Self::start(&mut Command::new("/usr/lib/openssh/sftp-server"), None)

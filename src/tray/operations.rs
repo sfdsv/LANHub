@@ -380,7 +380,8 @@ impl Operations {
             }
             "inbox" => self.open_inbox(id)?,
             "openReceived" => return viewer::open_received(req),
-            "send" | "send-id" | "pause" | "resume" | "cancel" => {
+            "send" | "send-id" | "pause" | "resume" | "cancel" | "recoverTransfer"
+            | "forgetTransfer" => {
                 self.jobs.request(req)?;
                 if op == "send-id" {
                     emit(json!({"event":"show","page":"tasks"}))?;

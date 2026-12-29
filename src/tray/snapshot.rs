@@ -11,6 +11,9 @@ use std::{
     time::SystemTime,
 };
 
+#[path = "jobs/recovery_view.rs"]
+mod recovery_view;
+
 const LIMIT: usize = 100;
 const TASK_BYTES: usize = 1024 * 1024;
 const ROW_BYTES: usize = 128 * 1024;
@@ -253,7 +256,10 @@ pub fn read(root: &Path, home: &Path) -> Result<Value> {
     });
     result["devices"] = Value::Array(devices);
     result["inboxes"] = Value::Array(inboxes);
-    result["tasks"] = Value::Array(tasks(root, home));
+    // Locks and checkpoints can change independently of delivery history.
+    let mut rows = recovery_view::rows(root);
+    rows.extend(tasks(root, home));
+    result["tasks"] = Value::Array(rows);
     Ok(result)
 }
 

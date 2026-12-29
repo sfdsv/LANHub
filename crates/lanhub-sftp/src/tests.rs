@@ -65,6 +65,116 @@ fn reject_unsafe_ssh_arguments() -> Result<()> {
 }
 
 #[test]
+fn pinned_sftp_preserves_alias_and_rejects_invalid_or_conflicting_overrides() -> Result<()> {
+    let device = json!({"host":"office","user":"alice","port":2200});
+    for (address, option) in [
+        ("host.example", "HostName=host.example"),
+        ("192.0.2.1", "HostName=192.0.2.1"),
+        ("2001:db8::42", "HostName=2001:db8::42"),
+        ("[::1]", "HostName=::1"),
+        ("fe80::1%12", "HostName=fe80::1%%12"),
+    ] {
+        let cmd = ssh::pinned_sftp_command(&device, &format!("alice@{address}:2200"))?;
+        let args: Vec<_> = cmd.get_args().map(|v| v.to_str().unwrap()).collect();
+        for expected in [
+            option,
+            "CanonicalizeHostname=no",
+            "StrictHostKeyChecking=yes",
+            "BatchMode=yes",
+            "ControlPath=none",
+        ] {
+            assert!(args.contains(&expected));
+        }
+        assert_eq!(
+            &args[args.len() - 7..],
+            ["-l", "alice", "-p", "2200", "-s", "office", "sftp"]
+        );
+    }
+    for invalid in [
+        "bob@host:2200",
+        "alice@host:2222",
+        "alice@host:+2200",
+        "alice@host:0",
+        "alice@host:65536",
+        "alice@host:2200:2200",
+        "alice@host",
+        "alice@host%h:2200",
+        "alice@host\nother:2200",
+        "alice@[host]:2200",
+        "alice@fe80::1%%lo:2200",
+        "alice@fe80::1%:2200",
+        "alice@::1",
+        "@host:2200",
+        "alice@host@office:2200",
+        "alice@-v:2200",
+        "alice@host name:2200",
+    ] {
+        assert!(
+            ssh::pinned_sftp_command(&device, invalid).is_err(),
+            "{invalid}"
+        );
+    }
+    let stop = AtomicBool::new(true);
+    let error = Sftp::connect_pinned(&device, "alice@host:2200", Some(&stop))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("已取消"));
+    Ok(())
+}
+
+/// Evaluate the generated command with OpenSSH itself, without opening a
+/// network connection or reading the current user's configuration or keys.
+#[cfg(unix)]
+#[test]
+fn pinned_endpoint_survives_alias_change_and_keeps_jump_host_and_identity() -> Result<()> {
+    if !std::path::Path::new("/usr/bin/ssh").is_file() {
+        return Ok(());
+    }
+    let root = Sandbox::new()?;
+    let config = root.0.join("test config");
+    let device = json!({"host":"office", "user":"", "port":0});
+    for (configured, expected) in [
+        ("[2001:db8::9]", "2001:db8::9"),
+        ("fe80::1%%lo", "fe80::1%lo"),
+        ("192.0.2.10", "192.0.2.10"),
+    ] {
+        fs::write(
+            &config,
+            format!("Host office\n HostName {configured}\n User alice\n Port 2201\n"),
+        )?;
+        let endpoint = resolve_with_config(&device, Some(&config))?;
+        assert_eq!(endpoint, format!("alice@{expected}:2201"));
+        fs::write(
+            &config,
+            "Host office\n HostName 192.0.2.20\n User bob\n Port 2222\n IdentityFile fixture-key\n ProxyJump fixture-jump\n",
+        )?;
+        assert_ne!(endpoint, resolve_with_config(&device, Some(&config))?);
+        let pinned = ssh::pinned_sftp_command(&device, &endpoint)?;
+        let evaluated = Command::new("/usr/bin/ssh")
+            .args(["-G", "-F"])
+            .arg(&config)
+            .args(pinned.get_args())
+            .output()?;
+        assert!(
+            evaluated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&evaluated.stderr)
+        );
+        let output = String::from_utf8(evaluated.stdout)?;
+        for field in [
+            format!("hostname {expected}").as_str(),
+            "user alice",
+            "port 2201",
+            "identityfile fixture-key",
+            "proxyjump fixture-jump",
+        ] {
+            assert!(output.lines().any(|line| line == field), "missing {field}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn canonical_remote_paths() -> Result<()> {
     assert_eq!(folder_path("~/LANHub", "/home/user")?, "/home/user/LANHub");
     assert_eq!(

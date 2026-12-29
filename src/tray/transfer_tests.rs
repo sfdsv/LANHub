@@ -15,9 +15,10 @@ fn legacy_names() -> Result<()> {
         dir,
         size,
         mtime_ns,
+        identity: [0; 4],
     });
     assert_eq!(
-        stage_token("Office-118", &tree, "/C:/Users/it/下 载")?,
+        stage_token("Office-118", &tree, "/C:/Users/it/下 载", &|| false)?,
         "4b66dd3abd7c3a687044ace7ca6690bd"
     );
     assert_eq!(
@@ -27,6 +28,7 @@ fn legacy_names() -> Result<()> {
     assert_eq!(suffixed(".hidden", 1, false), ".hidden (1)");
     assert_eq!(suffixed("dir.test", 1, true), "dir.test (1)");
     assert_eq!(suffixed("a.b.c", 9, false), "a.b (9).c");
+    assert!(stage_token("host", &tree, "/dir", &|| true).is_err());
     Ok(())
 }
 
@@ -37,6 +39,7 @@ fn cancelled_before_connect() {
         &["x".into()],
         &mut |_, _, _| unreachable!(),
         &|| true,
+        None,
     )
     .unwrap_err();
     assert_eq!(
@@ -46,14 +49,14 @@ fn cancelled_before_connect() {
 }
 
 #[cfg(target_os = "linux")]
-mod local {
+pub(crate) mod local {
     use super::*;
     use std::{cell::Cell, os::unix::fs::symlink};
 
-    struct Fixture(PathBuf);
+    pub(crate) struct Fixture(pub(crate) PathBuf);
 
     impl Fixture {
-        fn new() -> Result<Self> {
+        pub(crate) fn new() -> Result<Self> {
             let mut id = [0; 16];
             getrandom::getrandom(&mut id).unwrap();
             let path =
@@ -68,9 +71,20 @@ mod local {
             report: &mut dyn FnMut(u64, u64, &str),
             cancelled: &dyn Fn() -> bool,
         ) -> Result<Delivery> {
+            self.send_checked(paths, report, cancelled, None)
+        }
+
+        pub(crate) fn send_checked(
+            &self,
+            paths: &[&str],
+            report: &mut dyn FnMut(u64, u64, &str),
+            cancelled: &dyn Fn() -> bool,
+            journal: Option<&dyn Checkpoint>,
+        ) -> Result<Delivery> {
+            let mut budget = ScanBudget::default();
             let trees = paths
                 .iter()
-                .map(|p| scan(&self.0.join(p), cancelled))
+                .map(|p| scan(&self.0.join(p), cancelled, &mut budget))
                 .collect::<Result<Vec<_>>>()?;
             let total = trees.iter().flatten().map(|n| n.size).sum();
             let device =
@@ -86,6 +100,8 @@ mod local {
                     total,
                     report,
                     cancelled,
+                    journal,
+                    stamps: selection_stamps(&trees, cancelled)?,
                 },
             )
         }
@@ -102,6 +118,77 @@ mod local {
         let item = iter.next().context("no entry")??;
         assert!(iter.next().is_none());
         Ok(item.path())
+    }
+
+    #[test]
+    fn scan_budget_covers_pending_children_and_multiple_roots() -> Result<()> {
+        let f = Fixture::new()?;
+        let first = f.0.join("one");
+        fs::write(&first, b"x")?;
+        let mut budget = ScanBudget {
+            nodes: MAX_NODES - 1,
+            bytes: 0,
+        };
+        scan(&first, &|| false, &mut budget)?;
+        assert!(scan(&first, &|| false, &mut budget).is_err());
+        budget.nodes = MAX_NODES - 1;
+        let mut visited = 0;
+        let error = visit(&f.0, &|| false, &mut budget, |_| {
+            visited += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("分批发送"));
+        assert_eq!(visited, 0);
+        let mut bytes = ScanBudget {
+            nodes: 0,
+            bytes: MAX_PATH_BYTES - 1,
+        };
+        assert!(scan(&first, &|| false, &mut bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_during_publication_barrier_sends_no_rename() -> Result<()> {
+        if !Path::new("/usr/lib/openssh/sftp-server").is_file() {
+            return Ok(());
+        }
+        struct AtBarrier(Cell<bool>, Cell<bool>);
+        impl Checkpoint for AtBarrier {
+            fn ready(&self, _: &[u8; 32]) -> Result<String> {
+                unreachable!()
+            }
+            fn invalid_source(&self) {
+                unreachable!()
+            }
+            fn publishing(&self, _: &str) -> Result<()> {
+                self.0.set(true);
+                Ok(())
+            }
+            fn rejected(&self) -> Result<()> {
+                self.1.set(true);
+                Ok(())
+            }
+            fn published(&self, _: Option<(&Path, &[u8; 32])>) -> Result<()> {
+                unreachable!()
+            }
+        }
+        let f = Fixture::new()?;
+        fs::write(f.0.join("first"), b"hello")?;
+        let barrier = AtBarrier(Cell::new(false), Cell::new(false));
+        assert!(
+            f.send_checked(
+                &["first"],
+                &mut |_, _, _| {},
+                &|| barrier.0.get(),
+                Some(&barrier)
+            )
+            .is_err()
+        );
+        assert!(barrier.1.get());
+        assert!(!f.0.join("inbox/first").exists());
+        assert_eq!(only_entry(&f.0.join("inbox"))?.extension().unwrap(), "part");
+        Ok(())
     }
 
     #[test]

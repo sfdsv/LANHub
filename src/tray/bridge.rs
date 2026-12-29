@@ -31,6 +31,21 @@ enum Event {
 
 pub struct Bridge(SyncSender<Event>);
 
+fn merge_tasks(rows: &mut Vec<Value>, current: &[Value]) {
+    // A live snapshot can briefly outlast its lock. A failed task must not
+    // hide the recovery actions that become available when the lock drops.
+    let live: HashSet<_> = current
+        .iter()
+        .filter(|t| {
+            t["index"].is_u64()
+                && matches!(t["state"].as_str(), Some("传输中" | "排队中" | "已暂停"))
+        })
+        .filter_map(|t| t["recoveryId"].as_str())
+        .collect();
+    rows.retain(|t| t["recoveryId"].as_str().is_none_or(|id| !live.contains(id)));
+    rows.splice(..0, current.iter().cloned());
+}
+
 impl Bridge {
     pub fn start(root: PathBuf, home: PathBuf) -> Self {
         let (tx, rx) = mpsc::sync_channel(128);
@@ -405,7 +420,12 @@ impl Service {
 
     fn request(&mut self, session: u64, request: Value) -> Result<()> {
         let id = request["id"].as_i64().context("无效请求")?;
-        if !self.standalone && matches!(request["op"].as_str(), Some("send" | "resume")) {
+        if !self.standalone
+            && matches!(
+                request["op"].as_str(),
+                Some("send" | "resume" | "recoverTransfer" | "forgetTransfer")
+            )
+        {
             ensure!(!closing(), "托盘正在退出，请稍后重试");
         }
         if request["op"] == "snapshot" {
@@ -413,7 +433,7 @@ impl Service {
             model["standalone"] = self.standalone.into();
             if !self.tasks.is_empty() {
                 let rows = model["tasks"].as_array_mut().context("任务列表无效")?;
-                rows.splice(..0, self.tasks.iter().cloned());
+                merge_tasks(rows, &self.tasks);
             }
             self.send_view(json!({"id":id,"result":model}))
         } else {
@@ -458,6 +478,8 @@ impl Service {
                             | "cancel"
                             | "pause"
                             | "resume"
+                            | "recoverTransfer"
+                            | "forgetTransfer"
                             | "pairBegin"
                             | "pairStart"
                             | "pairStatus"
@@ -582,6 +604,25 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_live_rows_hide_their_own_checkpoint() {
+        let mut rows = vec![
+            json!({"recoveryId":"a"}),
+            json!({"recoveryId":"b"}),
+            json!({"id":"receipt"}),
+        ];
+        let current = [
+            json!({"index":0,"state":"已暂停","recoveryId":"a"}),
+            json!({"index":1,"state":"失败","recoveryId":"b"}),
+        ];
+        merge_tasks(&mut rows, &current);
+        assert_eq!(&rows[..2], &current);
+        assert_eq!(
+            &rows[2..],
+            &[json!({"recoveryId":"b"}), json!({"id":"receipt"})]
+        );
+    }
 
     #[test]
     fn full_bridge_reports_backpressure_to_the_outbox() {

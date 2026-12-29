@@ -11,6 +11,7 @@ mod icons;
 mod input;
 mod inspection;
 mod pairing;
+mod publish;
 mod remote_space;
 mod sites;
 mod task_view;
