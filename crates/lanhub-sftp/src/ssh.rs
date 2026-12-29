@@ -43,7 +43,7 @@ pub fn validate_target(device: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn executable() -> PathBuf {
+pub fn executable() -> PathBuf {
     #[cfg(windows)]
     {
         // Git for Windows OpenSSH handles redirected binary pipes, including SFTP.
@@ -115,10 +115,7 @@ pub fn resolve(device: &Value) -> Result<String> {
 
 /// The editor validates its staged file with the same OpenSSH executable and
 /// bounded process lifetime as normal resolution, before atomic publication.
-pub(crate) fn resolve_with_config(
-    device: &Value,
-    config: Option<&std::path::Path>,
-) -> Result<String> {
+pub fn resolve_with_config(device: &Value, config: Option<&std::path::Path>) -> Result<String> {
     let mut cmd = background();
     cmd.arg("-G");
     if let Some(path) = config {

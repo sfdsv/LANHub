@@ -2,25 +2,22 @@
 mod analyzer;
 mod bridge;
 mod cleanup;
+mod disks;
+mod editor;
 mod file_io;
 mod files;
 mod ftp;
+mod icons;
+mod input;
+mod inspection;
+mod pairing;
 mod remote_space;
 mod sites;
 mod task_view;
 mod terminal;
 mod usage;
 mod usage_cache;
-// Use the same framing, host validation and pipelining as tray transfers.
-mod disks;
-mod editor;
-mod icons;
-mod input;
-mod inspection;
-mod pairing;
-#[path = "../../src/tray/sftp.rs"]
-#[allow(dead_code, unused_imports)]
-mod sftp;
+use lanhub_sftp as sftp;
 mod ssh;
 mod style;
 use gpui::{Entity, SharedString};

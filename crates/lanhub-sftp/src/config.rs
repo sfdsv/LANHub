@@ -207,7 +207,7 @@ fn scanner(home: &Path) -> Config<'_> {
 
 /// Scan the original user directives, excluding the generated suffix even if
 /// an Include glob also matches the root configuration.
-pub(crate) fn aliases_from_config(home: &Path, original: &[u8]) -> Result<Vec<String>> {
+pub fn aliases_from_config(home: &Path, original: &[u8]) -> Result<Vec<String>> {
     let mut config = scanner(home);
     let path = home.join(".ssh/config");
     if path.try_exists()? {

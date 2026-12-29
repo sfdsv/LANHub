@@ -49,7 +49,7 @@ GPUI 0.3.0，Copyright 2022 – 2025 Zed Industries, Inc.，采用 Apache Licens
 
 在 Ubuntu 26.04 的仓库根目录准备同版本的主工程、Nautilus 扩展和正式 GPUI 界面。以下命令使用 Rust 1.100.0 及各项目的锁文件。打包脚本会检查架构并拒绝包含个人主目录路径的可执行文件。
 
-正式构建请使用完整仓库。即使单独构建窗口，也要按原相对路径一起同步 `desktop-ui/`、`src/tray/sftp.rs` 及整个 `src/tray/sftp/` 子目录。GPUI 窗口直接编译这些共享源码，运行时无需另行分发源码。FTP 所用的 curl 由目标系统提供。
+正式构建请使用完整仓库。即使单独构建窗口，也要按原相对路径一起同步 `desktop-ui/` 和共享库 `crates/lanhub-sftp/`。GPUI 窗口直接编译这些共享源码，运行时无需另行分发源码。FTP 所用的 curl 由目标系统提供。
 
 ```bash
 export RUSTFLAGS="--remap-path-prefix=$HOME=/build"

@@ -5,7 +5,11 @@ edition = "2024"
 rust-version = "1.100"
 publish = false
 
+[dev-dependencies]
+lanhub-sftp = { path = "../crates/lanhub-sftp", features = ["test-server"] }
+
 [dependencies]
+lanhub-sftp = { path = "../crates/lanhub-sftp" }
 anyhow = "1"
 base64 = "=0.23.1"
 getrandom = "0.2"

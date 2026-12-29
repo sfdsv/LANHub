@@ -1,25 +1,20 @@
 //! SFTP v3 for transfers and directory browsing. SSH options and authentication
 //! are owned by OpenSSH. Never interpolate paths or aliases into a shell script.
-#[path = "sftp/inspection.rs"]
 mod inspection;
-#[path = "sftp/ssh.rs"]
 mod ssh;
 pub use inspection::inspect_inbox;
-#[path = "sftp/wire.rs"]
 mod wire;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{process::Command, sync::atomic::AtomicBool};
 use wire::{ATTRS, DATA, EOF, HANDLE, MISSING, NAME, Packet, Wire, number, string};
-#[path = "sftp/config.rs"]
 mod config;
 #[cfg(test)]
-#[path = "sftp/tests.rs"]
 mod tests;
 pub use config::aliases;
-pub(crate) use config::aliases_from_config;
-pub(crate) use ssh::{executable, resolve_with_config};
+pub use config::aliases_from_config;
+pub use ssh::{executable, resolve_with_config};
 pub use ssh::{resolve, trust, validate_target};
 
 const CHUNK: usize = 32 * 1024;
@@ -151,8 +146,8 @@ impl<'a> Sftp<'a> {
         Self::start(&mut ssh::sftp_command(device)?, cancel)
     }
 
-    #[cfg(all(test, unix))]
-    pub(crate) fn local() -> Result<Self> {
+    #[cfg(all(any(test, feature = "test-server"), unix))]
+    pub fn local() -> Result<Self> {
         Self::start(&mut Command::new("/usr/lib/openssh/sftp-server"), None)
     }
 

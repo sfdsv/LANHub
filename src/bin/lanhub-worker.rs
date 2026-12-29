@@ -22,8 +22,7 @@ mod operations;
 mod pair;
 #[path = "../tray/records.rs"]
 mod records;
-#[path = "../tray/sftp.rs"]
-mod sftp;
+use lanhub_sftp as sftp;
 #[path = "../tray/ssh_config.rs"]
 mod ssh_config;
 #[path = "../tray/ssh_server.rs"]

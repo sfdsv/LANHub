@@ -4,7 +4,16 @@ version = "0.5.0"
 edition = "2024"
 publish = false
 
+[workspace]
+members = ["crates/lanhub-sftp"]
+default-members = [".", "crates/lanhub-sftp"]
+exclude = ["desktop-ui", "nautilus"]
+
+[dev-dependencies]
+lanhub-sftp = { path = "crates/lanhub-sftp", features = ["test-server"] }
+
 [dependencies]
+lanhub-sftp = { path = "crates/lanhub-sftp" }
 anyhow = "1"
 rcgen = "0.14"
 tokio = { version = "1", features = ["io-std", "io-util", "net", "time", "macros", "rt", "sync"] }

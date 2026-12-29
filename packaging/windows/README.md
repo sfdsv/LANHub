@@ -12,7 +12,7 @@
 - 在「我的设备」或「SSH 管理」中打开 SSH 或 SFTP 终端。优先使用 Windows Terminal，未检测到时尝试系统控制台。交互式登录优先使用系统 OpenSSH，找不到客户端时尝试标准安装目录下 Git for Windows 的 OpenSSH。首次连接请核对指纹。「SFTP 浏览」使用密钥或 SSH Agent，若终端可用但图形浏览失败，请检查两个客户端使用的配置和主机指纹。
 - 「远程文件 → 添加站点」支持 SFTP、FTP 与显式 FTPS。FTP/FTPS 调用 `%SystemRoot%\System32\curl.exe`，可在 PowerShell 执行 `& "$env:SystemRoot\System32\curl.exe" --version` 检查协议支持。匿名和账号密码均使用被动模式直连。FTP 明文发送密码和文件，发布时优先使用 SFTP 或显式 FTPS。FTP/FTPS 上传可能覆盖已有文件，中断后可能留下不完整的文件。
 - 「网络磁盘 → 已挂载」查看本机和挂载容量。由 LANHub 管理且仍能匹配 SSH 别名的 SSHFS 挂载可选「分析远端主目录」。需要本机 `System32\OpenSSH\ssh.exe`、免密登录和远程命令权限。Linux 目标需 GNU `du`，Windows 目标需 Windows PowerShell。只查看该账号主目录汇总，不提供远端清理。
-- 「磁盘分析」可逐层读取本地目录、定位大文件和筛选缓存。普通文件只能移入系统回收站。核对无误后再手动清空回收站释放空间。「永久清理缓存」不可恢复，仅可用于核验通过的缓存与构建产物。关闭窗口前请完成或取消磁盘操作和站点传输。
+- 「磁盘分析」可逐层读取本地目录、定位大文件和筛选缓存。普通文件只能移入系统回收站。核对无误后再手动清空回收站释放空间。「永久清理缓存」不可恢复，仅可用于核验通过的缓存。Rust 构建目录只允许移入回收站。关闭窗口前请完成或取消磁盘操作和站点传输。
 
 两种版本的 `sites.json` 均位于上表的数据目录，明文记录站点名称、协议、主机、端口、用户名和目录，不保存密码。安装版可能缓存目录占用估算，便携版不持久化该缓存。详见[使用说明](../../README.md)。
 
@@ -35,7 +35,7 @@
 
 准备 Rust 1.100.0 的 `x86_64-pc-windows-msvc` 工具链、Visual Studio Build Tools 的 x64 MSVC 工具集和 Windows SDK。`cargo.exe` 需要能在当前 PowerShell 中直接调用。SDK 的 `rc.exe` 编译图标资源，`fxc.exe` 编译 Direct3D 着色器。使用 64 位 PowerShell，从仓库根目录执行。
 
-**正式构建使用同一版本的完整仓库。** 如果仅将 GPUI 工程同步到 Windows 构建机，必须同时复制 `desktop-ui/`、`src/tray/sftp.rs` 和整个 `src/tray/sftp/` 子目录，保持仓库相对布局。`build-ui.ps1` 构建的界面直接引用这些 SFTP 源码。发行包按运行清单收录二进制和资源，系统 curl 在运行时调用。
+**正式构建使用同一版本的完整仓库。** 如果仅将 GPUI 工程同步到 Windows 构建机，必须同时复制 `desktop-ui/` 和共享库 `crates/lanhub-sftp/`，保持仓库相对布局。`build-ui.ps1` 构建的界面直接引用这些 SFTP 源码。发行包按运行清单收录二进制和资源，系统 curl 在运行时调用。
 
 ```powershell
 $previous = $env:CARGO_ENCODED_RUSTFLAGS
