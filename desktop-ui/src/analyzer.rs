@@ -1,6 +1,8 @@
 //! Local disk workspace. The render path only reads in-memory snapshots.
 //! File enumeration, volume queries and cleanup run on dedicated workers.
 use super::*;
+#[cfg(any(windows, test))]
+mod volumes;
 use crate::usage::{CacheKind, Entry, Progress, Summary, Volume};
 use crate::usage_cache::{self, Estimates};
 use gpui::{PathPromptOptions, relative};
@@ -72,6 +74,11 @@ enum Update {
 
 #[derive(Default)]
 pub(super) struct Analyzer {
+    pub(super) scroll: gpui::ScrollHandle,
+    #[cfg(any(windows, test))]
+    drives: Vec<lanhub_ntfs::Drive>,
+    #[cfg(any(windows, test))]
+    fast: Option<volumes::FastScan>,
     location: PathBuf,
     attempted: PathBuf,
     capacity: Option<Volume>,
@@ -122,6 +129,7 @@ fn home() -> PathBuf {
         .unwrap_or_default()
 }
 
+#[cfg(not(windows))]
 fn disk_root() -> PathBuf {
     home()
         .ancestors()
@@ -497,6 +505,13 @@ impl Hub {
         if state.job.is_some() || state.checking {
             return;
         }
+        #[cfg(any(windows, test))]
+        if state.snapshot.is_none() {
+            if state.fast.is_none() {
+                self.refresh_drives(cx);
+            }
+            return;
+        }
         if state.location.as_os_str().is_empty() {
             self.preview(home(), false, cx);
             return;
@@ -579,6 +594,11 @@ impl Hub {
         let state = &mut self.analyzer;
         if state.picking || state.job.as_ref().is_some_and(|j| j.mode == Mode::Cleanup) {
             return;
+        }
+        #[cfg(any(windows, test))]
+        {
+            state.fast = None;
+            state.scroll.set_offset(Default::default());
         }
         if state.search.is_none() || state.snapshot.as_ref().is_none_or(|s| s.data.root != path) {
             self.reset_disk_filter(cx);
@@ -869,6 +889,7 @@ fn progress_line(progress: Progress, elapsed: Duration) -> String {
 }
 
 impl Hub {
+    #[cfg(not(any(windows, test)))]
     fn space_card(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.analyzer;
         let mut header = row()
@@ -946,6 +967,7 @@ impl Hub {
                 },
                 cache,
             ),
+            #[cfg(not(windows))]
             ("disk", "磁盘根目录", disk_root()),
         ];
         let mut card = surface().gap(px(5.)).child(
@@ -1066,13 +1088,24 @@ impl Hub {
                     .py(px(4.))
                     .child(text("定位", 13., TEAL)),
             )
-            .child(button("scan-welcome", "更换位置", cx, |h, _, _| {
-                h.analyzer.cancel_scan();
-                if let Some(snapshot) = h.analyzer.snapshot.take() {
-                    h.analyzer.keep_recent(snapshot);
-                }
-                h.analyzer.history.clear();
-            }));
+            .child(button(
+                "scan-welcome",
+                if cfg!(windows) {
+                    "磁盘列表"
+                } else {
+                    "更换位置"
+                },
+                cx,
+                |h, _, _cx| {
+                    h.analyzer.cancel_scan();
+                    if let Some(snapshot) = h.analyzer.snapshot.take() {
+                        h.analyzer.keep_recent(snapshot);
+                    }
+                    h.analyzer.history.clear();
+                    #[cfg(any(windows, test))]
+                    h.refresh_drives(_cx);
+                },
+            ));
         let mut meta = row().gap(px(8.)).flex_wrap();
         let label = if let Some(job) = &state.job {
             let stopping = job.cancel.load(Relaxed);
@@ -1556,6 +1589,10 @@ impl Hub {
 
     pub(super) fn analyzer_page(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.analyzer;
+        #[cfg(any(windows, test))]
+        if let Some(scan) = &state.fast {
+            return self.fast_page(scan, cx);
+        }
         let mut view = list().when(state.snapshot.is_none() && state.job.is_none(), |v| {
             v.child(self.space_card(cx))
         });

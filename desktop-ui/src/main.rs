@@ -333,6 +333,10 @@ impl Hub {
         cx.notify();
     }
     fn navigate(&mut self, page: usize, cx: &mut Context<Self>) {
+        if page == 5 && self.page == 5 {
+            self.remote_sites(cx);
+            return;
+        }
         if page == 1 {
             self.enter_tasks(cx);
         }
@@ -483,7 +487,24 @@ impl Render for Hub {
             } else {
                 "Noto Sans CJK SC"
             })
+            .on_mouse_down(
+                gpui::MouseButton::Navigate(gpui::NavigationDirection::Back),
+                cx.listener(|h, _, _, cx| h.remote_navigation(gpui::NavigationDirection::Back, cx)),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward),
+                cx.listener(|h, _, _, cx| {
+                    h.remote_navigation(gpui::NavigationDirection::Forward, cx)
+                }),
+            )
             .on_key_down(cx.listener(|h, event: &gpui::KeyDownEvent, window, cx| {
+                if !event.is_held
+                    && !event.prefer_character_input
+                    && let Some(direction) =
+                        files::key_direction(&event.keystroke.key, event.keystroke.modifiers)
+                {
+                    h.remote_navigation(direction, cx);
+                }
                 match event.keystroke.key.as_str() {
                     "escape" => {
                         if h.confirm_box.take().is_none() {
@@ -514,6 +535,10 @@ impl Render for Hub {
                     .child(
                         column()
                             .id(("scroll", self.page))
+                            .when(cfg!(windows) && self.page == 4, |v| {
+                                v.track_scroll(&self.analyzer.scroll)
+                            })
+                            .when(self.page == 5, |v| v.track_scroll(&self.browser.scroll))
                             .min_h_0()
                             .flex_1()
                             .overflow_y_scroll()

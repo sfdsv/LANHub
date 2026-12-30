@@ -1,6 +1,7 @@
 lanhub-agent.exe
 lanhub-tray.exe
 lanhub-worker.exe
+lanhub-ntfs.exe
 lanhub.ico
 desktop/lanhub.png
 desktop/tray-busy.ico
@@ -11,3 +12,4 @@ desktop/tray-waiting.ico
 ui/lanhub.exe
 ui/vcruntime140.dll
 ui/GPUI-LICENSE.txt
+ui/DISKTREE-LICENSE.txt

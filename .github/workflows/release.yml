@@ -72,7 +72,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Compile Windows x64 with MSVC and the Windows SDK
+      - name: Check Windows packaging scripts
+        shell: powershell
+        run: |
+          Get-ChildItem -Path packaging/windows/*.ps1 | ForEach-Object {
+            [void][scriptblock]::Create((Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8))
+          }
+      - name: Build Windows x64 and test clipboard, transfers and NTFS scanner
         run: ./packaging/windows/ci.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -99,6 +105,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 install -y nsis nsis-common 7zip zip unzip file
           install -Dm644 desktop-ui/lanhub.ico win-payload/lanhub.ico
           install -Dm644 desktop-ui/GPUI-LICENSE.txt win-payload/ui/GPUI-LICENSE.txt
+          install -Dm644 crates/lanhub-ntfs/DISKTREE-LICENSE.txt win-payload/ui/DISKTREE-LICENSE.txt
           while read -r file; do
             if [[ "$file" == desktop/* ]]; then install -Dm644 "$file" "win-payload/$file"; fi
           done < packaging/windows/runtime.list

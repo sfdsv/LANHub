@@ -1,6 +1,8 @@
 //! A single foreground browser session with one bounded background operation.
 //! Listing, authentication, uploads and downloads never run on the GPUI thread.
 use super::*;
+mod navigation;
+pub(super) use navigation::key_direction;
 #[path = "publish_view.rs"]
 mod publish_view;
 use crate::sites::Site;
@@ -38,6 +40,8 @@ impl Drop for Running {
 
 #[derive(Default)]
 pub(super) struct Browser {
+    pub(super) scroll: gpui::ScrollHandle,
+    history: navigation::History,
     publication: Option<publish_view::Publication>,
     site: Option<Site>,
     password: Arc<String>,
@@ -187,7 +191,11 @@ impl Hub {
     }
 
     fn reset_remote_search(&mut self, cx: &mut Context<Self>) {
-        let field = cx.new(|cx| input::TextInput::new(String::new(), cx));
+        self.restore_remote_search(Default::default(), cx);
+    }
+
+    fn restore_remote_search(&mut self, view: navigation::Visit, cx: &mut Context<Self>) {
+        let field = cx.new(|cx| input::TextInput::new(view.query.clone(), cx));
         cx.observe(&field, |hub, field, cx| {
             let b = &mut hub.browser;
             if b.search.as_ref() != Some(&field) {
@@ -204,10 +212,10 @@ impl Hub {
         .detach();
         let b = &mut self.browser;
         b.search = Some(field);
-        b.query.clear();
-        b.page = 0;
-        b.matches = None;
-        b.filtering = None;
+        b.query = view.query;
+        b.page = view.page;
+        b.scroll.set_offset(view.offset);
+        self.filter_remote_names(cx);
     }
 
     /// No network requests or full-directory scans while rendering. A replaced
@@ -281,6 +289,7 @@ impl Hub {
         }
         let folder = site.folder.clone();
         self.browser = Browser {
+            sites_page: self.browser.sites_page,
             site: Some(site),
             password: Arc::new(password),
             ..Default::default()
@@ -293,6 +302,15 @@ impl Hub {
     }
 
     fn remote_work(&mut self, op: Work, cx: &mut Context<Self>) {
+        self.run_remote(op, None, cx);
+    }
+
+    fn run_remote(
+        &mut self,
+        op: Work,
+        direction: Option<gpui::NavigationDirection>,
+        cx: &mut Context<Self>,
+    ) {
         let b = &mut self.browser;
         let Some(site) = b.site.clone() else { return };
         if b.busy.is_some() || b.picker {
@@ -315,6 +333,7 @@ impl Hub {
             b.feedback.clear();
         }
         let (tx, rx) = async_channel::bounded(1);
+        let request = stop.clone();
         let launch = std::thread::Builder::new()
             .name("remote-files".into())
             .spawn(move || {
@@ -334,16 +353,24 @@ impl Hub {
                 .unwrap_or_else(|_| Err("远程操作已中断".into()));
             let _ = this.update(cx, move |h, cx| {
                 let b = &mut h.browser;
-                b.busy = None;
+                // Keep the matching job alive until the reply is handled.
+                // Dropping Running sets its cancellation flag.
+                let Some(job) = b.take_request(&request) else {
+                    return;
+                };
                 let mut refresh = None;
                 match reply {
                     Ok(Done::Listed(dir, entries)) => {
-                        let changed = b.folder != dir;
-                        b.folder = dir;
+                        if job.stop.load(Relaxed) {
+                            b.feedback = "已取消读取目录".into();
+                            cx.notify();
+                            return;
+                        }
                         b.entries = Arc::new(entries);
-                        if changed {
+                        if b.folder != dir || direction.is_some() {
                             b.feedback.clear();
-                            h.reset_remote_search(cx);
+                            let view = b.arrived(dir, direction);
+                            h.restore_remote_search(view, cx);
                         } else {
                             h.filter_remote_names(cx);
                         }
@@ -547,25 +574,35 @@ impl Hub {
             .take(PER_PAGE)
         {
             let (open, edit, remove) = (site.clone(), site.clone(), site.clone());
+            let connect = site.clone();
             body = body.child(
-                surface()
-                    .gap(px(8.))
-                    .child(
-                        row()
-                            .gap(px(8.))
+                surface().gap(px(8.)).child(
+                    row()
+                        .gap(px(8.))
+                        .child(
+                            action(("site-row", i), cx, move |h, _, cx| {
+                                h.connect_site(connect.clone(), cx)
+                            })
+                            .min_w_0()
+                            .flex_1()
+                            .px(px(6.))
+                            .py(px(5.))
                             .child(icon("remote", 21., TEAL))
-                            .child(info(site.name.clone(), account(site)))
-                            .child(button(("edit-site", i), "编辑", cx, move |h, _, cx| {
-                                h.edit_site(Some(edit.clone()), cx)
-                            }))
-                            .child(button(("remove-site", i), "移除", cx, move |h, _, cx| {
-                                h.forget_site(remove.clone(), cx)
-                            }))
-                            .child(primary(("connect", i), "连接", cx, move |h, _, cx| {
-                                h.connect_site(open.clone(), cx)
-                            })),
-                    )
-                    .child(text(site.folder.clone(), 13., QUIET).truncate()),
+                            .child(
+                                info(site.name.clone(), account(site))
+                                    .child(text(site.folder.clone(), 13., QUIET).truncate()),
+                            ),
+                        )
+                        .child(button(("edit-site", i), "编辑", cx, move |h, _, cx| {
+                            h.edit_site(Some(edit.clone()), cx)
+                        }))
+                        .child(button(("remove-site", i), "移除", cx, move |h, _, cx| {
+                            h.forget_site(remove.clone(), cx)
+                        }))
+                        .child(primary(("connect", i), "连接", cx, move |h, _, cx| {
+                            h.connect_site(open.clone(), cx)
+                        })),
+                ),
             );
         }
         body
@@ -590,8 +627,7 @@ impl Hub {
                         .child(info(site.name.clone(), account(site)))
                         .when(idle, |v| {
                             v.child(button("disconnect", "返回站点", cx, |h, _, cx| {
-                                h.browser = Browser::default();
-                                h.load_sites(cx)
+                                h.remote_sites(cx)
                             }))
                         }),
                 )
@@ -739,18 +775,34 @@ impl Hub {
             let item = name.clone();
             let full_path = join(&b.folder, name);
             let folder = *dir;
-            table = table.child(
+            // Keep the row and buttons as siblings. Copying a path must never
+            // also open a folder or trigger a download.
+            let label = text(name.clone(), 14., INK).truncate().min_w_0().flex_1();
+            let details = if folder && idle {
+                let target = full_path.clone();
+                action(("remote-folder", i), cx, move |h, _, cx| {
+                    h.change_dir(target.clone(), cx)
+                })
+                .min_w_0()
+                .flex_1()
+                .h_full()
+                .px(px(6.))
+                .child(icon("inbox", 18., TEAL))
+                .child(label)
+                .child(text("目录  ›", 13., TEAL))
+                .into_any_element()
+            } else {
                 row()
-                    .h(px(46.))
-                    .gap(px(10.))
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(8.))
+                    .px(px(6.))
                     .child(icon(
                         if folder { "inbox" } else { "tasks" },
                         18.,
                         if folder { TEAL } else { QUIET },
                     ))
-                    .child(text(name.clone(), 14., INK).truncate().min_w_0().flex_1())
+                    .child(label)
                     .child(text(
                         if folder {
                             "目录".into()
@@ -760,6 +812,15 @@ impl Hub {
                         13.,
                         QUIET,
                     ))
+                    .into_any_element()
+            };
+            table = table.child(
+                row()
+                    .h(px(46.))
+                    .gap(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(details)
                     .child(button(
                         ("copy-remote-path", i),
                         "复制路径",

@@ -38,12 +38,34 @@ cargo test --locked --release --bin lanhub --target $target --jobs 2
 if ($LASTEXITCODE) { throw 'Windows clipboard tests failed' }
 cargo test --locked --release --bin lanhub-worker --target $target --jobs 2 -- 'jobs::recovery::tests::'
 if ($LASTEXITCODE) { throw 'Windows transfer recovery tests failed' }
+cargo test --locked --release --bin lanhub-ntfs --target $target --jobs 2
+if ($LASTEXITCODE) { throw 'Windows NTFS helper tests failed' }
+cargo test --locked --release -p lanhub-ntfs --features scanner --target $target --jobs 2
+if ($LASTEXITCODE) { throw 'Windows NTFS index tests failed' }
+
+# Launch directly, without shell verbs, a consent dialog or any valid scan request.
+$invalid = [Diagnostics.ProcessStartInfo]::new()
+$invalid.FileName = Join-Path $PWD "target\$target\release\lanhub-ntfs.exe"
+$invalid.Arguments = '--invalid'
+$invalid.UseShellExecute = $false
+$probe = [Diagnostics.Process]::Start($invalid)
+try {
+    if (!$probe.WaitForExit(10000)) {
+        $probe.Kill()
+        throw 'NTFS helper did not exit after an invalid request'
+    }
+    if ($probe.ExitCode -ne 2) { throw "NTFS helper returned $($probe.ExitCode) for invalid arguments" }
+} finally {
+    $probe.Dispose()
+}
 Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
 & "$PSScriptRoot\build-ui.ps1" -Jobs 2
 
 $out = Join-Path $PWD 'win-payload'
 New-Item -ItemType Directory -Path "$out\ui" -Force | Out-Null
 Copy-Item "target\$target\release\lanhub.exe" "$out\lanhub-agent.exe"
-Copy-Item "target\$target\release\lanhub-tray.exe","target\$target\release\lanhub-worker.exe" $out
+foreach ($program in 'lanhub-tray','lanhub-worker','lanhub-ntfs') {
+    Copy-Item "target\$target\release\$program.exe" $out
+}
 Copy-Item "desktop-ui\target\$target\release\lanhub-ui.exe" "$out\ui\lanhub.exe"
 Copy-Item $crt.FullName "$out\ui\vcruntime140.dll"
