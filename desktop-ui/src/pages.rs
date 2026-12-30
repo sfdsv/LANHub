@@ -343,7 +343,13 @@ impl Hub {
             // Share one immutable snapshot between the card's click handlers.
             let edit = std::rc::Rc::new(d.clone());
             let menu = edit.clone();
-            let mut top = row()
+            let open_menu = move |h: &mut Hub, _: &mut Window, cx: &mut Context<Hub>| {
+                h.selected = (*menu).clone();
+                h.begin("device-设备操作", cx)
+            };
+            let details = action(("device-details", i), cx, open_menu.clone())
+                .flex_1()
+                .min_w_0()
                 .gap(px(10.))
                 .child(
                     row()
@@ -369,6 +375,7 @@ impl Hub {
                         .child(strong(s(&d["name"]), 16.).truncate())
                         .child(text(labels.join("  ·  "), 13., QUIET).truncate()),
                 );
+            let mut top = row().gap(px(10.)).child(details);
             if d["host"].as_str().is_some_and(|v| !v.is_empty()) {
                 let target = edit.clone();
                 let browse = edit.clone();
@@ -402,12 +409,9 @@ impl Hub {
                     }));
             }
             top = top.child(
-                action(("menu", i), cx, move |h, _, cx| {
-                    h.selected = (*menu).clone();
-                    h.begin("device-设备操作", cx)
-                })
-                .size(px(32.))
-                .child(icon("more", 20., QUIET)),
+                action(("menu", i), cx, open_menu)
+                    .size(px(32.))
+                    .child(icon("more", 20., QUIET)),
             );
             let drop_target = edit.clone();
             let inspect = edit.clone();

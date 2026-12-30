@@ -1,6 +1,8 @@
 //! File sending and clipboard trust are separate grants. Browsing reads a
 //! directory; only the explicit write test may create a missing destination.
 use super::*;
+use crate::navigation::Trail;
+use gpui::NavigationDirection::{self, Back};
 
 fn new_device(host: &str) -> Value {
     json!({
@@ -29,6 +31,13 @@ fn port_value(s: &str) -> Result<u16, &'static str> {
     }
 }
 
+fn port_text(device: &Value) -> String {
+    match device["port"].as_u64().unwrap_or_default() {
+        0 => String::new(),
+        port => port.to_string(),
+    }
+}
+
 fn containing_dir(path: &str) -> &str {
     path.rsplit_once('/')
         .map(|(d, _)| d)
@@ -52,6 +61,7 @@ pub(super) struct EditorState {
     message: String,
     failed: bool,
     listing: Option<Listing>,
+    trail: Trail<String>,
     generation: usize,
 }
 
@@ -65,6 +75,12 @@ struct Listing {
 }
 
 impl Listing {
+    fn matches(&self, source: &Value) -> bool {
+        ["host", "port", "user", "folder"]
+            .iter()
+            .all(|key| self.source[*key] == source[*key])
+    }
+
     fn new(response: Value, source: Value, selected: &str) -> Self {
         let path = s(&response["path"]);
         let mut entries = vec![];
@@ -95,6 +111,29 @@ impl Listing {
 }
 
 impl EditorState {
+    fn clear_listing(&mut self) {
+        self.listing = None;
+        self.trail.clear();
+    }
+
+    // A directory may contain thousands of entries. Keep only paths and
+    // commit a move after a successful response from the same destination.
+    fn show_listing(&mut self, next: Listing, travel: Option<NavigationDirection>) {
+        if let Some(old) = self.listing.take() {
+            if !old.matches(&next.source) {
+                self.clear_listing();
+            } else if old.path != next.path {
+                if let Some(direction) = travel {
+                    let _ = self.trail.step(old.path, direction);
+                } else {
+                    self.trail.visit(old.path);
+                }
+            }
+        }
+        self.listing = Some(next);
+        self.generation += 1;
+    }
+
     fn report(&mut self, message: impl Into<String>, failed: bool) {
         self.message = message.into();
         self.failed = failed;
@@ -111,6 +150,71 @@ impl EditorState {
 }
 
 impl Hub {
+    fn editor_changed(&self, cx: &App) -> bool {
+        let e = &self.editor;
+        let original = if s(&e.original["id"]).is_empty() {
+            new_device(&s(&e.original["host"]))
+        } else {
+            e.original.clone()
+        };
+        // Compare raw inputs too, so even an unfinished invalid port is protected.
+        e.grants != original
+            || ["host", "user", "folder", "name"]
+                .iter()
+                .any(|key| self.get(key, cx) != s(&original[*key]))
+            || self.get("port", cx) != port_text(&original)
+    }
+
+    fn visible_listing(&self, cx: &App) -> Option<&Listing> {
+        let tree = self.editor.listing.as_ref()?;
+        if self.editor.transfer.is_some()
+            || self
+                .device_fields(cx)
+                .is_ok_and(|draft| tree.matches(&draft))
+        {
+            Some(tree)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn editor_navigation(
+        &mut self,
+        direction: NavigationDirection,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editor.busy.is_some() {
+            self.note = "请等待当前设备操作完成。".into();
+        } else if self.editor.choosing_alias {
+            if direction == Back {
+                self.editor.choosing_alias = false;
+            }
+        } else if self.visible_listing(cx).is_some() {
+            if let Some(path) = self.editor.trail.target(direction).cloned() {
+                self.read_directory(path, Some(direction), cx);
+            } else if direction == Back {
+                if self.editor.transfer.is_some() {
+                    self.close(cx);
+                } else {
+                    self.editor.clear_listing();
+                    self.editor.report("", false);
+                }
+            }
+        } else if direction == Back {
+            self.dismiss_editor(cx);
+        }
+    }
+
+    pub(super) fn dismiss_editor(&mut self, cx: &mut Context<Self>) {
+        if self.editor.busy.is_some() {
+            self.note = "请等待当前设备操作完成。".into();
+        } else if self.editor.transfer.is_some() || !self.editor_changed(cx) {
+            self.close(cx);
+        } else {
+            self.confirm_leave(cx);
+        }
+    }
+
     pub(super) fn edit_device(&mut self, device: Value, cx: &mut Context<Self>) {
         self.show_device_editor(device, false, cx)
     }
@@ -139,16 +243,7 @@ impl Hub {
         for key in ["host", "name", "user", "folder"] {
             self.set(key, s(&grants[key]), cx)
         }
-        let port = grants["port"].as_u64().unwrap_or_default();
-        self.set(
-            "port",
-            if port == 0 {
-                String::new()
-            } else {
-                port.to_string()
-            },
-            cx,
-        );
+        self.set("port", port_text(&grants), cx);
         self.editor = EditorState {
             original: device,
             grants,
@@ -189,17 +284,14 @@ impl Hub {
         Ok(d)
     }
 
-    fn edit_request(&mut self, op: &'static str, path: Option<String>, cx: &mut Context<Self>) {
+    fn edit_request(&mut self, op: &'static str, cx: &mut Context<Self>) {
         if self.editor.busy.is_some() {
             return;
         }
-        let mut draft = match self.device_fields(cx) {
+        let draft = match self.device_fields(cx) {
             Ok(d) => d,
             Err(e) => return self.editor.report(e, true),
         };
-        if let Some(folder) = path {
-            draft["folder"] = folder.into()
-        }
         if op == "save" && draft["folder"] == "" {
             return self.editor.report("请填写接收目录", true);
         }
@@ -222,7 +314,7 @@ impl Hub {
         let epoch = self.epoch;
         let run = move |h: &mut Hub, cx: &mut Context<Hub>| {
             if h.epoch == epoch {
-                h.editor_call(op, json!({"device":draft}), cx);
+                h.editor_call(op, json!({"device":draft}), None, cx);
             }
         };
         if let Some((title, message)) = prompt {
@@ -232,7 +324,13 @@ impl Hub {
         }
     }
 
-    fn editor_call(&mut self, op: &'static str, args: Value, cx: &mut Context<Self>) {
+    fn editor_call(
+        &mut self,
+        op: &'static str,
+        args: Value,
+        travel: Option<NavigationDirection>,
+        cx: &mut Context<Self>,
+    ) {
         if self.editor.busy.is_some() {
             return;
         }
@@ -273,8 +371,8 @@ impl Hub {
                         .as_ref()
                         .map(|(_, path)| path.as_str())
                         .unwrap_or_default();
-                    e.listing = Some(Listing::new(response, source, selected));
-                    e.generation += 1;
+                    let listing = Listing::new(response, source, selected);
+                    e.show_listing(listing, travel);
                 }
                 Ok(_) if op == "trust" => e.report("已打开 SSH 终端，请核对指纹。", false),
                 Ok(message) => e.report(s(&message), false),
@@ -289,14 +387,29 @@ impl Hub {
             transfer: Some((task, path)),
             ..Default::default()
         };
-        self.read_directory(folder, cx);
+        self.read_directory(folder, None, cx);
     }
 
-    fn read_directory(&mut self, path: String, cx: &mut Context<Self>) {
+    fn read_directory(
+        &mut self,
+        path: String,
+        travel: Option<NavigationDirection>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some((task, _)) = &self.editor.transfer {
-            self.editor_call("remote", json!({"record":task["id"],"path":path}), cx);
+            self.editor_call(
+                "remote",
+                json!({"record":task["id"],"path":path}),
+                travel,
+                cx,
+            );
         } else {
-            self.edit_request("browse", Some(path), cx);
+            let mut draft = match self.device_fields(cx) {
+                Ok(draft) => draft,
+                Err(e) => return self.editor.report(e, true),
+            };
+            draft["folder"] = path.into();
+            self.editor_call("browse", json!({"device":draft}), travel, cx);
         }
     }
 
@@ -305,7 +418,7 @@ impl Hub {
             return;
         }
         self.set("folder", path, cx);
-        self.editor.listing = None;
+        self.editor.clear_listing();
         self.editor.report("", false);
     }
 
@@ -335,21 +448,10 @@ impl Hub {
     }
 
     fn directory_listing(&self, cx: &mut Context<Self>) -> Div {
-        let Some(tree) = &self.editor.listing else {
+        let Some(tree) = self.visible_listing(cx) else {
             return div();
         };
         let remote = self.editor.transfer.is_some();
-        if !remote {
-            let Ok(current) = self.device_fields(cx) else {
-                return div();
-            };
-            if ["host", "port", "user", "folder"]
-                .iter()
-                .any(|k| current[*k] != tree.source[*k])
-            {
-                return div();
-            }
-        }
         let parent = tree.parent.clone();
         let path = tree.path.clone();
         let up = !parent.is_empty() && parent != path && path != "/";
@@ -358,7 +460,7 @@ impl Hub {
             .w_full()
             .when(up, |r| {
                 r.child(button("editor-up", "上一级", cx, move |h, _, cx| {
-                    h.read_directory(parent.clone(), cx)
+                    h.read_directory(parent.clone(), None, cx)
                 }))
             })
             .child(text(path.clone(), 13., INK).flex_1().min_w_0().truncate())
@@ -416,7 +518,7 @@ impl Hub {
                         if *is_folder {
                             line = line.child(
                                 action(("enter-folder", i), cx, move |h, _, cx| {
-                                    h.read_directory(folder.clone(), cx)
+                                    h.read_directory(folder.clone(), None, cx)
                                 })
                                 .flex_1()
                                 .min_w_0()
@@ -509,7 +611,7 @@ impl Hub {
                                         action(("edit-alias", i), cx, move |h, _, cx| {
                                             h.set("host", alias.clone(), cx);
                                             h.editor.choosing_alias = false;
-                                            h.editor.listing = None;
+                                            h.editor.clear_listing();
                                             h.editor.report("", false);
                                         })
                                         .h(px(32.))
@@ -634,7 +736,7 @@ impl Hub {
                                 "retry-directory",
                                 "返回发送目录",
                                 cx,
-                                move |h, _, cx| h.read_directory(initial.clone(), cx),
+                                move |h, _, cx| h.read_directory(initial.clone(), None, cx),
                             ))
                         })
                         .child(button("close-remote", "关闭", cx, |h, _, cx| h.close(cx))),
@@ -644,10 +746,10 @@ impl Hub {
         if !e.only_folder {
             buttons = buttons
                 .child(button("resolve", "解析 SSH", cx, |h, _, cx| {
-                    h.edit_request("resolve", None, cx)
+                    h.edit_request("resolve", cx)
                 }))
                 .child(button("trust", "核对指纹", cx, |h, _, cx| {
-                    h.edit_request("trust", None, cx)
+                    h.edit_request("trust", cx)
                 }));
         } else {
             buttons = buttons.child(button(
@@ -658,7 +760,7 @@ impl Hub {
             ));
         }
         buttons = buttons.child(button("probe", "测试连接和写入", cx, |h, _, cx| {
-            h.edit_request("probe", None, cx)
+            h.edit_request("probe", cx)
         }));
         content
             .child(if e.only_folder {
@@ -683,7 +785,7 @@ impl Hub {
                         cx,
                     )))
                     .child(button("browse", "浏览", cx, |h, _, cx| {
-                        h.edit_request("browse", None, cx)
+                        h.edit_request("browse", cx)
                     })),
             )
             .child(text(
@@ -708,7 +810,7 @@ impl Hub {
                     })
                     .when(e.busy.is_none(), |r| {
                         r.child(primary("save-editor", "保存", cx, |h, _, cx| {
-                            h.edit_request("save", None, cx)
+                            h.edit_request("save", cx)
                         }))
                     }),
             )
@@ -718,6 +820,40 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::NavigationDirection::Forward;
+
+    fn directory(host: &str, path: &str) -> Listing {
+        Listing::new(json!({"path":path}), new_device(host), "")
+    }
+
+    #[test]
+    fn editor_browses_visited_directories_and_discards_an_abandoned_branch() {
+        let mut e = EditorState::default();
+        e.show_listing(directory("lab", "/a/b"), None);
+        e.show_listing(directory("lab", "/a"), None);
+        assert_eq!(e.trail.target(Back).unwrap(), "/a/b");
+        e.show_listing(directory("lab", "/a/b"), Some(Back));
+        assert!(e.trail.target(Back).is_none());
+        assert_eq!(e.trail.target(Forward).unwrap(), "/a");
+        e.show_listing(directory("lab", "/a"), Some(Forward));
+        e.show_listing(directory("lab", "/a/b"), Some(Back));
+        e.show_listing(directory("lab", "/a/b/资料"), None);
+        assert!(e.trail.target(Forward).is_none());
+        assert_eq!(e.trail.target(Back).unwrap(), "/a/b");
+    }
+
+    #[test]
+    fn directory_history_is_scoped_to_the_current_device_and_picker() {
+        let mut e = EditorState::default();
+        e.show_listing(directory("lab", "/a"), None);
+        e.show_listing(directory("lab", "/a/b"), None);
+        e.show_listing(directory("office", "/a/b"), None);
+        assert!(e.trail.target(Back).is_none());
+        e.show_listing(directory("office", "/a"), None);
+        e.clear_listing();
+        assert!(e.listing.is_none());
+        assert!(e.trail.target(Back).is_none());
+    }
 
     #[test]
     fn imports_never_grant_sending_and_revocation_clears_menu() {

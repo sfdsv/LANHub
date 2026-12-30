@@ -15,6 +15,7 @@ const FILTERS: [(Kind, &str, u32); 6] = [
 
 #[derive(Default)]
 struct Selection {
+    history: crate::navigation::Trail<(usize, usize, Option<usize>)>,
     groups: [Vec<usize>; FILTERS.len()],
     tab: usize,
     page: usize,
@@ -25,6 +26,25 @@ struct Selection {
 }
 
 impl Selection {
+    fn position(&self) -> (usize, usize, Option<usize>) {
+        (self.tab, self.page, self.expanded)
+    }
+
+    fn show(&mut self, tab: usize, page: usize, expanded: Option<usize>) {
+        if self.position() != (tab, page, expanded) {
+            self.history.visit(self.position());
+            (self.tab, self.page, self.expanded) = (tab, page, expanded);
+        }
+    }
+
+    fn navigate(&mut self, direction: gpui::NavigationDirection) -> bool {
+        let Some(view) = self.history.step(self.position(), direction) else {
+            return false;
+        };
+        (self.tab, self.page, self.expanded) = view;
+        true
+    }
+
     fn index(rows: &[Row]) -> Self {
         let mut state = Self {
             checked: vec![false; rows.len()],
@@ -85,6 +105,20 @@ pub(super) struct Publication {
     warning: bool,
 }
 
+impl Publication {
+    pub(super) fn navigate(&mut self, direction: gpui::NavigationDirection) -> bool {
+        self.selection.navigate(direction)
+    }
+}
+
+impl Browser {
+    pub(super) fn has_selection(&self) -> bool {
+        self.publication
+            .as_ref()
+            .is_some_and(|view| view.selection.count > 0)
+    }
+}
+
 enum WorkItem {
     Compare(PathBuf),
     Send(Arc<Plan>, Vec<usize>),
@@ -98,6 +132,34 @@ enum Update {
 }
 
 impl Hub {
+    pub(super) fn leave_publication(&mut self, sites: bool, cx: &mut Context<Self>) {
+        if self.browser.busy.is_some() || self.browser.picker {
+            return;
+        }
+        let leave = move |h: &mut Hub, cx: &mut Context<Hub>| {
+            if h.browser.busy.is_some() || h.browser.publication.is_none() {
+                return;
+            }
+            h.browser.publication = None;
+            h.browser.scroll.set_offset(Default::default());
+            if sites {
+                h.remote_sites(cx);
+            } else {
+                h.change_dir(h.browser.folder.clone(), cx);
+            }
+        };
+        if self.browser.has_selection() {
+            self.confirm(
+                "退出发布预览？",
+                "退出会清空已勾选的项目，不会上传任何文件。",
+                cx,
+                leave,
+            );
+        } else {
+            leave(self, cx);
+        }
+    }
+
     pub(super) fn choose_publish(&mut self, cx: &mut Context<Self>) {
         if self.browser.picker || self.browser.busy.is_some() {
             return;
@@ -322,12 +384,7 @@ impl Publication {
                             "compare-back",
                             "返回远程目录",
                             cx,
-                            |h, _, cx| {
-                                if h.browser.busy.is_none() {
-                                    h.browser.publication = None;
-                                    h.change_dir(h.browser.folder.clone(), cx)
-                                }
-                            },
+                            |h, _, cx| h.leave_publication(false, cx),
                         ))
                     }),
             )
@@ -394,9 +451,8 @@ impl Publication {
             tabs = tabs.child(
                 action(("diff-tab", index), cx, move |h, _, _| {
                     if let Some(v) = &mut h.browser.publication {
-                        v.selection.tab = index;
-                        v.selection.page = 0;
-                        v.selection.expanded = None;
+                        v.selection.show(index, 0, None);
+                        h.branch_navigation();
                     }
                 })
                 .h(px(34.))
@@ -465,8 +521,8 @@ impl Publication {
                     let page = if next { sel.page + 1 } else { sel.page - 1 };
                     nav = nav.child(button(label, label, cx, move |h, _, _| {
                         if let Some(v) = &mut h.browser.publication {
-                            v.selection.page = page;
-                            v.selection.expanded = None;
+                            v.selection.show(v.selection.tab, page, None);
+                            h.branch_navigation();
                         }
                     }));
                 }
@@ -488,7 +544,12 @@ impl Publication {
                 .child(
                     action(("diff-path", i), cx, move |h, _, _| {
                         if let Some(v) = &mut h.browser.publication {
-                            v.selection.expanded = (!expanded).then_some(i);
+                            v.selection.show(
+                                v.selection.tab,
+                                v.selection.page,
+                                (!expanded).then_some(i),
+                            );
+                            h.branch_navigation();
                         }
                     })
                     .min_w_0()
@@ -526,6 +587,21 @@ impl Publication {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browsing_preview_never_replays_which_files_were_checked() {
+        use gpui::NavigationDirection::{Back, Forward};
+        let mut view = Selection::default();
+        view.show(0, 1, Some(18));
+        view.show(1, 0, None);
+        view.checked = vec![true, false];
+        assert!(view.navigate(Back));
+        assert_eq!(view.position(), (0, 1, Some(18)));
+        assert!(view.navigate(Forward));
+        assert_eq!(view.position(), (1, 0, None));
+        assert_eq!(view.checked, [true, false]);
+        assert!(!view.navigate(Forward));
+    }
 
     #[test]
     fn page_selection_skips_dot_paths_and_preserves_manual_choices() {

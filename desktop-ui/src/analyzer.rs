@@ -29,6 +29,27 @@ struct ResultView {
     tab: usize,
     page: usize,
     reverse: bool,
+    tabs: navigation::Trail<(usize, usize, bool)>,
+}
+
+impl ResultView {
+    fn select_tab(&mut self, tab: usize) {
+        if tab != self.tab {
+            self.tabs.visit((self.tab, self.page, self.reverse));
+            (self.tab, self.page, self.reverse) = (tab, 0, false);
+        }
+    }
+
+    fn navigate_tab(&mut self, direction: gpui::NavigationDirection) -> bool {
+        let Some(next) = self
+            .tabs
+            .step((self.tab, self.page, self.reverse), direction)
+        else {
+            return false;
+        };
+        (self.tab, self.page, self.reverse) = next;
+        true
+    }
 }
 
 struct Snapshot {
@@ -88,6 +109,7 @@ pub(super) struct Analyzer {
     job: Option<Job>,
     snapshot: Option<Snapshot>,
     history: VecDeque<Snapshot>,
+    forward: VecDeque<PathBuf>,
     recent: VecDeque<Snapshot>,
     selected: Vec<Entry>,
     message: String,
@@ -370,19 +392,47 @@ impl Analyzer {
     }
 
     fn display(&mut self, next: Snapshot) {
+        if self.location != next.data.root {
+            self.scroll.set_offset(Default::default());
+        }
         self.location = next.data.root.clone();
         self.capacity = Some(next.data.volume);
         self.selected.clear();
         self.snapshot = Some(next);
     }
 
+    // Forward locations reuse the bounded recent cache rather than keeping
+    // a second set of heavy snapshots. Expired entries go through preview.
+    fn leave_for_parent(&mut self, current: Snapshot) {
+        if self.forward.len() >= HISTORY {
+            self.forward.pop_front();
+        }
+        self.forward.push_back(current.data.root.clone());
+        self.keep_recent(current);
+    }
+
     fn remember(&mut self, mut next: Snapshot) {
-        if let Some(current) = self.snapshot.take() {
+        if let Some(mut current) = self.snapshot.take() {
             if current.data.root != next.data.root {
-                if self.history.len() >= HISTORY {
-                    self.history.pop_front();
+                current.view.tabs.clear_forward();
+                // An explicit starting folder or a path deeper than HISTORY
+                // may have no cached parent. Don't make Back bounce between
+                // that parent and its child on successive presses.
+                if self.history.is_empty()
+                    && current.data.root.parent() == Some(next.data.root.as_path())
+                {
+                    self.leave_for_parent(current);
+                } else {
+                    if self.forward.back() == Some(&next.data.root) {
+                        self.forward.pop_back();
+                    } else {
+                        self.forward.clear();
+                    }
+                    if self.history.len() >= HISTORY {
+                        self.history.pop_front();
+                    }
+                    self.history.push_back(current);
                 }
-                self.history.push_back(current);
             } else if next.complete {
                 next.view = current.view;
                 next.view.page = next.view.page.min(next.page_count() - 1);
@@ -437,7 +487,7 @@ impl Analyzer {
                 {
                     previous.measure_one(&current.data);
                 }
-                self.keep_recent(current);
+                self.leave_for_parent(current);
             }
             previous.restored = true;
             self.display(previous);
@@ -498,6 +548,71 @@ impl Hub {
         } else {
             self.analyze_visible_directory(cx);
         }
+    }
+
+    fn analyzer_locations(&mut self, _cx: &mut Context<Self>) {
+        let state = &mut self.analyzer;
+        state.cancel_scan();
+        if let Some(snapshot) = state.snapshot.take() {
+            state.keep_recent(snapshot);
+        }
+        state.history.clear();
+        state.forward.clear();
+        state.scroll.set_offset(Default::default());
+        #[cfg(any(windows, test))]
+        self.refresh_drives(_cx);
+    }
+
+    pub(super) fn analyzer_navigation(
+        &mut self,
+        direction: gpui::NavigationDirection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui::NavigationDirection::{Back, Forward};
+        let state = &mut self.analyzer;
+        if state.picking || state.cleaning() {
+            return true;
+        }
+        #[cfg(any(windows, test))]
+        if state.fast.is_some() {
+            return self.navigate_fast(direction, cx);
+        }
+        if state.job.as_ref().is_some_and(|j| j.mode == Mode::Preview) {
+            // A directory that has not loaded yet is not a history entry.
+            if direction == Back {
+                if state.snapshot.is_some() {
+                    state.cancel_scan();
+                    self.analyze_visible_directory(cx);
+                } else {
+                    self.analyzer_locations(cx);
+                }
+                cx.notify();
+            }
+            return true;
+        }
+        let Some(result) = &mut state.snapshot else {
+            return false;
+        };
+        if result.view.navigate_tab(direction) {
+            state.scroll.set_offset(Default::default());
+            return true;
+        }
+        match direction {
+            Back if !state.history.is_empty() => self.analyzer_back(cx),
+            #[cfg(not(windows))]
+            Back if result.data.root == home() => return false,
+            Back => match result.data.root.parent().map(Path::to_owned) {
+                Some(parent) => self.preview(parent, true, cx),
+                None => self.analyzer_locations(cx),
+            },
+            Forward => {
+                let Some(next) = state.forward.back().cloned() else {
+                    return false;
+                };
+                self.preview(next, true, cx);
+            }
+        }
+        true
     }
 
     pub(super) fn enter_analyzer(&mut self, cx: &mut Context<Self>) {
@@ -581,6 +696,7 @@ impl Hub {
     }
 
     fn scan_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.branch_navigation();
         self.preview(path, true, cx)
     }
 
@@ -730,6 +846,7 @@ impl Hub {
             result.finished.clear();
             result.data.caches.clear();
             result.data.largest.clear();
+            result.view.tabs.clear();
             result.view.tab = 0;
             result.view.page = 0;
         }
@@ -806,6 +923,7 @@ impl Hub {
                         Ok(Update::Cleaned(message)) => {
                             state.snapshot = None;
                             state.history.clear();
+                            state.forward.clear();
                             state.recent.clear();
                             state.selected.clear();
                             state.capacity = None;
@@ -1096,15 +1214,7 @@ impl Hub {
                     "更换位置"
                 },
                 cx,
-                |h, _, _cx| {
-                    h.analyzer.cancel_scan();
-                    if let Some(snapshot) = h.analyzer.snapshot.take() {
-                        h.analyzer.keep_recent(snapshot);
-                    }
-                    h.analyzer.history.clear();
-                    #[cfg(any(windows, test))]
-                    h.refresh_drives(_cx);
-                },
+                |h, _, cx| h.analyzer_locations(cx),
             ));
         let mut meta = row().gap(px(8.)).flex_wrap();
         let label = if let Some(job) = &state.job {
@@ -1468,11 +1578,11 @@ impl Hub {
             let selected = result.view.tab == index;
             tabs = tabs.child(
                 action(("usage-tab", index), cx, move |h, _, _| {
-                    h.analyzer.change_view(|view| {
-                        view.tab = index;
-                        view.page = 0;
-                        view.reverse = false;
-                    });
+                    if !selected {
+                        h.branch_navigation();
+                        h.analyzer.forward.clear();
+                        h.analyzer.change_view(|view| view.select_tab(index));
+                    }
                 })
                 .px(px(11.))
                 .h(px(33.))
@@ -1675,6 +1785,60 @@ mod tests {
             cancel: cancel.clone(),
         });
         cancel
+    }
+
+    #[test]
+    fn result_tab_navigation_restores_sort_and_page_without_duplicate_visits() {
+        use gpui::NavigationDirection::{Back, Forward};
+        let mut view = ResultView {
+            page: 3,
+            reverse: true,
+            ..Default::default()
+        };
+        view.select_tab(1);
+        view.select_tab(1);
+        assert!(view.navigate_tab(Back));
+        assert_eq!((view.tab, view.page, view.reverse), (0, 3, true));
+        assert!(!view.navigate_tab(Back));
+        assert!(view.navigate_tab(Forward));
+        assert_eq!((view.tab, view.page, view.reverse), (1, 0, false));
+    }
+
+    #[test]
+    fn back_and_forward_keep_the_rest_of_the_route_until_a_new_branch() {
+        with_layers(|root, child, leaf| {
+            let mut state = Analyzer::default();
+            for folder in [root, child, leaf] {
+                state.remember(preview(folder));
+            }
+            state.back();
+            state.back();
+            assert_eq!(state.location, root);
+            assert_eq!(state.forward.back().unwrap(), child);
+            state.remember(preview(child));
+            assert_eq!(state.forward.back().unwrap(), leaf);
+            state.remember(preview(leaf));
+            assert!(state.forward.is_empty());
+            state.back();
+            state.remember(preview(root));
+            assert!(state.forward.is_empty());
+        });
+    }
+
+    #[test]
+    fn navigating_up_without_cached_parents_never_bounces_to_the_child() {
+        with_layers(|root, child, leaf| {
+            let mut state = Analyzer::default();
+            for folder in [leaf, child, root] {
+                state.remember(preview(folder));
+            }
+            assert!(state.history.is_empty());
+            assert_eq!(state.forward.back().unwrap(), child);
+            state.remember(preview(child));
+            assert_eq!(state.forward.back().unwrap(), leaf);
+            state.back();
+            assert_eq!(state.location, root);
+        });
     }
 
     #[test]

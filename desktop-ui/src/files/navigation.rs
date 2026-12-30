@@ -2,19 +2,12 @@
 //! credentials. A failed or cancelled listing must not advance the history.
 use super::*;
 use gpui::{
-    Modifiers,
-    NavigationDirection::{self, Back, Forward},
+    NavigationDirection::{self, Back},
     Pixels, Point,
 };
-use std::collections::VecDeque;
-
-const LIMIT: usize = 64;
 
 #[derive(Default)]
-pub(super) struct History {
-    past: VecDeque<Visit>,
-    future: VecDeque<Visit>,
-}
+pub(super) struct History(crate::navigation::Trail<Visit>);
 
 #[derive(Default)]
 pub(super) struct Visit {
@@ -26,29 +19,17 @@ pub(super) struct Visit {
 
 impl History {
     fn target(&self, direction: NavigationDirection) -> Option<&str> {
-        match direction {
-            Back => self.past.back(),
-            Forward => self.future.back(),
-        }
-        .map(|item| item.folder.as_str())
+        self.0.target(direction).map(|item| item.folder.as_str())
     }
 
     fn commit(&mut self, from: Visit, direction: Option<NavigationDirection>) -> Visit {
-        let (stack, restore) = match direction {
-            Some(Back) => (&mut self.future, self.past.pop_back()),
-            Some(Forward) => (&mut self.past, self.future.pop_back()),
-            None => {
-                self.future.clear();
-                (&mut self.past, None)
-            }
-        };
-        if !from.folder.is_empty() {
-            if stack.len() == LIMIT {
-                stack.pop_front();
-            }
-            stack.push_back(from);
+        if let Some(direction) = direction {
+            return self.0.step(from, direction).unwrap_or_default();
         }
-        restore.unwrap_or_default()
+        if !from.folder.is_empty() {
+            self.0.visit(from);
+        }
+        Visit::default()
     }
 }
 
@@ -80,27 +61,14 @@ impl Browser {
     }
 }
 
-// Use the navigation commands delivered by the platform. A mouse configured
-// to send another shortcut must keep that command.
-pub(crate) fn key_direction(key: &str, modifiers: Modifiers) -> Option<NavigationDirection> {
-    let alt_only = Modifiers {
-        alt: true,
-        ..Default::default()
-    };
-    match key {
-        "back" if !modifiers.modified() => Some(Back),
-        "forward" if !modifiers.modified() => Some(Forward),
-        "left" if modifiers == alt_only => Some(Back),
-        "right" if modifiers == alt_only => Some(Forward),
-        _ => None,
-    }
-}
-
 impl Hub {
     pub(crate) fn remote_sites(&mut self, cx: &mut Context<Self>) {
         if self.browser.locked() {
             self.note = "请先完成或取消当前远程操作。".into();
+        } else if self.browser.has_selection() {
+            self.leave_publication(true, cx);
         } else {
+            self.branch_navigation();
             self.browser = Browser {
                 sites_page: self.browser.sites_page,
                 ..Default::default()
@@ -114,24 +82,20 @@ impl Hub {
         &mut self,
         direction: NavigationDirection,
         cx: &mut Context<Self>,
-    ) {
-        if self.page != 5
-            || !self.modal.is_empty()
-            || self.confirm_box.is_some()
-            || self.browser.site.is_none()
-        {
-            return;
+    ) -> bool {
+        if self.browser.site.is_none() {
+            return false;
         }
-        cx.stop_propagation();
-        self.note.clear();
         let b = &mut self.browser;
         if b.locked() {
             self.note = "请先完成或取消当前远程操作。".into();
-        } else if b.publication.is_some() {
-            if direction == Back {
-                b.publication = None;
-                let folder = b.folder.clone();
-                self.change_dir(folder, cx);
+        } else if let Some(view) = &mut b.publication {
+            if view.navigate(direction) {
+                b.scroll.set_offset(Default::default());
+            } else if direction == Back {
+                self.leave_publication(false, cx);
+            } else {
+                return false;
             }
         } else if b.busy.is_some() && !b.folder.is_empty() {
             // Back while opening a directory returns to the still-visible
@@ -143,15 +107,21 @@ impl Hub {
             let op = Work::List(path.to_owned());
             self.run_remote(op, Some(direction), cx);
         } else if direction == Back {
+            if b.source_page.is_some() && b.source_page.as_ref() == self.page_history.target(Back) {
+                return false;
+            }
             self.remote_sites(cx);
+        } else {
+            return false;
         }
-        cx.notify();
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::NavigationDirection::Forward;
 
     fn visit(path: &str) -> Visit {
         Visit {
@@ -160,38 +130,6 @@ mod tests {
             query: "报告".into(),
             offset: gpui::point(px(0.), px(-75.)),
         }
-    }
-
-    #[test]
-    fn only_navigation_commands_and_exact_shortcuts_are_consumed() {
-        let alt = Modifiers {
-            alt: true,
-            ..Default::default()
-        };
-        assert_eq!(key_direction("back", Modifiers::default()), Some(Back));
-        assert_eq!(
-            key_direction("forward", Modifiers::default()),
-            Some(Forward)
-        );
-        assert_eq!(key_direction("left", alt), Some(Back));
-        assert_eq!(key_direction("right", alt), Some(Forward));
-        for key in ["backspace", "left", "right", "c", "v", "mouse4"] {
-            assert_eq!(key_direction(key, Modifiers::default()), None);
-        }
-        assert_eq!(
-            key_direction(
-                "left",
-                Modifiers {
-                    control: true,
-                    ..alt
-                }
-            ),
-            None
-        );
-        assert_eq!(
-            key_direction("right", Modifiers { shift: true, ..alt }),
-            None
-        );
     }
 
     #[test]
@@ -211,10 +149,6 @@ mod tests {
         history.commit(visit("/start"), Some(Back));
         history.commit(visit("/release/subdir"), None);
         assert!(history.target(Forward).is_none());
-        for i in 0..LIMIT * 2 {
-            history.commit(visit(&format!("/{i}")), None);
-        }
-        assert_eq!(history.past.len(), LIMIT);
     }
 
     #[test]

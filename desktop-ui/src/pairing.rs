@@ -61,6 +61,23 @@ fn pair_code(label: &'static str, code: String) -> Div {
 }
 
 impl Hub {
+    pub(super) fn pairing_navigation(
+        &mut self,
+        direction: gpui::NavigationDirection,
+        cx: &mut Context<Self>,
+    ) {
+        if direction != gpui::NavigationDirection::Back {
+            return;
+        }
+        if self.pairing.hosting.is_none() {
+            self.close(cx);
+        } else if !self.pairing.available() {
+            self.note = "正在处理配对请求，请稍后再试。".into();
+        } else {
+            self.confirm_leave(cx);
+        }
+    }
+
     pub(super) fn start_pairing(&mut self, device: Value, cx: &mut Context<Self>) {
         self.begin("pairing", cx);
         self.pairing = PairState {

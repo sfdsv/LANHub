@@ -80,6 +80,17 @@ const ADD: &str = "ssh-添加 SSH 主机";
 const ENROLL: &str = "ssh-配置免密登录";
 const SEARCH: &str = "search-ssh";
 
+fn changed_host(host: &Value, field: impl Fn(&str) -> String) -> bool {
+    [
+        ("ssh-alias", "alias"),
+        ("ssh-host", "host"),
+        ("ssh-user", "user"),
+    ]
+    .iter()
+    .any(|&(key, name)| field(key) != s(&host[name]))
+        || field("ssh-port") != host["port"].as_u64().unwrap_or(22).to_string()
+}
+
 #[derive(Default)]
 pub(super) struct SshState {
     hosts: Vec<Value>,
@@ -148,7 +159,9 @@ impl Hub {
     }
 
     pub(super) fn enter_ssh(&mut self, cx: &mut Context<Self>) {
-        self.set(SEARCH, "", cx);
+        if !self.fields.contains_key(SEARCH) {
+            self.set(SEARCH, "", cx);
+        }
         if !self.ssh.busy.is_empty() {
             return;
         }
@@ -196,6 +209,27 @@ impl Hub {
             cx,
         );
         self.ssh.selected = entry;
+    }
+
+    pub(super) fn ssh_dialog_navigation(
+        &mut self,
+        direction: gpui::NavigationDirection,
+        cx: &mut Context<Self>,
+    ) {
+        if direction != gpui::NavigationDirection::Back || !self.ssh.busy.is_empty() {
+            return;
+        }
+        match self.modal {
+            ENROLL => {
+                self.ssh.choose_platform("");
+                self.close(cx);
+            }
+            ADD | EDIT if changed_host(&self.ssh.selected, |key| self.get(key, cx)) => {
+                self.confirm_leave(cx)
+            }
+            ADD | EDIT => self.close(cx),
+            _ => (),
+        }
     }
 
     fn save_host(&mut self, cx: &mut Context<Self>) {
@@ -379,20 +413,26 @@ impl Hub {
         } else {
             "SSH 配置 · 只读"
         };
-        let mut header = row()
-            .flex_wrap()
-            .gap(px(10.))
-            .child(icon("terminal", 22., TEAL))
-            .child(
-                column()
-                    .min_w(px(208.))
-                    .flex_1()
-                    .child(strong(alias.clone(), 16.).truncate())
-                    .when(!detail.is_empty(), |col| {
-                        col.child(text(detail, 13., QUIET).truncate())
-                    })
-                    .child(text(label, 13., if managed { TEAL } else { QUIET })),
-            );
+        let ssh = json!({"host":host["alias"]});
+        let details = column()
+            .min_w_0()
+            .flex_1()
+            .child(strong(alias.clone(), 16.).truncate())
+            .when(!detail.is_empty(), |col| {
+                col.child(text(detail, 13., QUIET).truncate())
+            })
+            .child(text(label, 13., if managed { TEAL } else { QUIET }));
+        let target = ssh.clone();
+        let heading = action(("browse-host", i), cx, move |hub, _, cx| {
+            hub.open_sftp(target.clone(), cx)
+        })
+        .flex_1()
+        .min_w(px(240.))
+        .p(px(5.))
+        .child(icon("terminal", 22., TEAL))
+        .child(details)
+        .child(text("SFTP 浏览  ›", 13., TEAL).flex_shrink_0());
+        let mut header = row().flex_wrap().gap(px(10.)).child(heading);
         if self.ssh.busy.is_empty() {
             let mut actions = row().gap(px(6.)).flex_wrap();
             if managed {
@@ -443,7 +483,6 @@ impl Hub {
                 },
             )));
         }
-        let ssh = json!({"host":host["alias"]});
         let sftp = ssh.clone();
         let browse = ssh.clone();
         surface().gap(px(12.)).child(header).child(
@@ -644,6 +683,34 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn back_protects_only_edited_ssh_fields() {
+        let empty = |key: &str| {
+            if key == "ssh-port" {
+                "22".into()
+            } else {
+                String::new()
+            }
+        };
+        assert!(!changed_host(&Value::Null, empty));
+        let host = json!({"alias":"lab","host":"host.test","user":"dev","port":2222});
+        let values = |key: &str| match key {
+            "ssh-alias" => "lab".to_string(),
+            "ssh-host" => "host.test".to_string(),
+            "ssh-user" => "dev".to_string(),
+            "ssh-port" => "2222".to_string(),
+            _ => unreachable!(),
+        };
+        assert!(!changed_host(&host, values));
+        for edited in ["ssh-alias", "ssh-host", "ssh-user", "ssh-port"] {
+            assert!(changed_host(&host, |key| if key == edited {
+                String::new()
+            } else {
+                values(key)
+            }));
+        }
+    }
 
     #[test]
     fn manual_aliases_only_allow_filter_and_import() {

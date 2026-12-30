@@ -38,6 +38,49 @@ pub struct Sites {
     aliases: Option<Vec<String>>,
 }
 
+impl Site {
+    fn fields(self) -> [(&'static str, String); 5] {
+        let port = if self.port == 0 {
+            String::new()
+        } else {
+            self.port.to_string()
+        };
+        [
+            ("site-name", self.name),
+            ("site-host", self.host),
+            ("site-port", port),
+            ("site-user", self.user),
+            ("site-folder", self.folder),
+        ]
+    }
+}
+
+impl Sites {
+    fn initial(&self) -> Site {
+        self.original.clone().unwrap_or_else(|| Site {
+            protocol: "sftp".into(),
+            folder: "~".into(),
+            ..Default::default()
+        })
+    }
+
+    fn changed(&self, modal: &str, get: impl Fn(&str) -> String) -> bool {
+        if !get(PASSWORD).is_empty() {
+            return true;
+        }
+        if modal == LOGIN {
+            return false;
+        }
+        let initial = self.initial();
+        self.protocol != initial.protocol
+            || (self.protocol != "sftp" && self.anonymous != initial.user.is_empty())
+            || initial
+                .fields()
+                .into_iter()
+                .any(|(key, value)| get(key) != value)
+    }
+}
+
 fn ftp_host(host: &str) -> bool {
     host.parse::<std::net::Ipv6Addr>().is_ok()
         || (host.len() <= 254
@@ -242,6 +285,26 @@ fn make_site(
 }
 
 impl Hub {
+    pub(super) fn site_dialog_navigation(
+        &mut self,
+        direction: gpui::NavigationDirection,
+        cx: &mut Context<Self>,
+    ) {
+        if direction != gpui::NavigationDirection::Back {
+            return;
+        }
+        if self.sites.busy {
+            self.note = "正在读取或保存站点，请稍候。".into();
+        } else if self.sites.aliases.take().is_none() {
+            if self.sites.changed(self.modal, |key| self.get(key, cx)) {
+                self.confirm_leave(cx);
+            } else {
+                self.close(cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn load_sites(&mut self, cx: &mut Context<Self>) {
         if self.sites.busy {
             return;
@@ -325,28 +388,14 @@ impl Hub {
             return;
         }
         self.begin(if site.is_some() { EDIT } else { ADD }, cx);
-        let entry = site.clone().unwrap_or_else(|| Site {
-            protocol: "sftp".into(),
-            folder: "~".into(),
-            ..Default::default()
-        });
         self.sites.original = site;
+        let entry = self.sites.initial();
         self.sites.aliases = None;
-        self.sites.protocol = entry.protocol;
+        self.sites.protocol = entry.protocol.clone();
         self.sites.anonymous = entry.user.is_empty();
-        self.set("site-name", entry.name, cx);
-        self.set("site-host", entry.host, cx);
-        self.set(
-            "site-port",
-            if entry.port == 0 {
-                String::new()
-            } else {
-                entry.port.to_string()
-            },
-            cx,
-        );
-        self.set("site-user", entry.user, cx);
-        self.set("site-folder", entry.folder, cx);
+        for (key, value) in entry.fields() {
+            self.set(key, value, cx);
+        }
         self.site_password(cx);
     }
 
@@ -375,6 +424,7 @@ impl Hub {
             self.start_browser(site, String::new(), cx);
         } else {
             self.begin(LOGIN, cx);
+            self.sites.aliases = None;
             self.sites.protocol = site.protocol.clone();
             self.sites.original = Some(site);
             self.sites.anonymous = false;
@@ -680,6 +730,50 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn back_prompts_for_unsaved_site_changes_or_login_input() {
+        let mut sites = Sites {
+            protocol: "sftp".into(),
+            anonymous: true,
+            ..Default::default()
+        };
+        let defaults = |key: &str| {
+            if key == "site-folder" {
+                "~".into()
+            } else {
+                String::new()
+            }
+        };
+        assert!(!sites.changed(ADD, defaults));
+        assert!(sites.changed(ADD, |key| if key == "site-host" {
+            "server".into()
+        } else {
+            defaults(key)
+        }));
+        sites.protocol = "ftp".into();
+        assert!(sites.changed(ADD, defaults));
+        sites.original = Some(Site {
+            protocol: "ftp".into(),
+            port: 21,
+            ..Default::default()
+        });
+        let saved = |key: &str| {
+            if key == "site-port" {
+                "21".into()
+            } else {
+                String::new()
+            }
+        };
+        assert!(!sites.changed(EDIT, saved));
+        sites.anonymous = false;
+        assert!(sites.changed(EDIT, saved));
+        assert!(!sites.changed(LOGIN, |_| String::new()));
+        assert!(sites.changed(LOGIN, |key| {
+            assert_eq!(key, PASSWORD);
+            "entered".into()
+        }));
+    }
 
     struct Scratch(PathBuf);
     impl Scratch {

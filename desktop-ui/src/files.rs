@@ -2,7 +2,6 @@
 //! Listing, authentication, uploads and downloads never run on the GPUI thread.
 use super::*;
 mod navigation;
-pub(super) use navigation::key_direction;
 #[path = "publish_view.rs"]
 mod publish_view;
 use crate::sites::Site;
@@ -42,6 +41,7 @@ impl Drop for Running {
 pub(super) struct Browser {
     pub(super) scroll: gpui::ScrollHandle,
     history: navigation::History,
+    source_page: Option<usize>,
     publication: Option<publish_view::Publication>,
     site: Option<Site>,
     password: Arc<String>,
@@ -281,14 +281,17 @@ impl Hub {
     }
 
     pub(super) fn start_browser(&mut self, site: Site, password: String, cx: &mut Context<Self>) {
-        self.page = 5;
-        if self.browser.busy.is_some() || self.browser.picker {
-            self.note = "请先完成或取消当前远程操作。".into();
+        if self.browser.busy.is_some() || self.browser.picker || self.browser.has_selection() {
+            self.note = "请先完成远程操作，或在「远程文件」退出发布预览。".into();
             cx.notify();
             return;
         }
+        let source_page = (self.page != 5).then_some(self.page);
+        self.visit_page(5);
+        self.branch_navigation();
         let folder = site.folder.clone();
         self.browser = Browser {
+            source_page,
             sites_page: self.browser.sites_page,
             site: Some(site),
             password: Arc::new(password),
@@ -370,6 +373,9 @@ impl Hub {
                         if b.folder != dir || direction.is_some() {
                             b.feedback.clear();
                             let view = b.arrived(dir, direction);
+                            if direction.is_none() && h.page == 5 {
+                                h.branch_navigation();
+                            }
                             h.restore_remote_search(view, cx);
                         } else {
                             h.filter_remote_names(cx);

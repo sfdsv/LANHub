@@ -1,6 +1,7 @@
 //! Only the explicit fast-scan action invokes UAC. The resulting read-only
 //! index never supplies a path to shell actions, cleanup or the usage cache.
 use super::*;
+use gpui::NavigationDirection::{self, Back, Forward};
 use lanhub_ntfs::Index;
 
 pub(super) struct FastScan {
@@ -40,6 +41,7 @@ struct Position {
 struct Cursor {
     here: Position,
     parents: Vec<Position>,
+    future: Vec<Position>,
 }
 
 impl Cursor {
@@ -50,17 +52,27 @@ impl Cursor {
                 page: 0,
             },
             parents: vec![],
+            future: vec![],
         }
     }
 
     fn enter(&mut self, node: u32) {
+        self.future.clear();
         self.parents.push(self.here);
         self.here = Position { node, page: 0 };
     }
 
     fn up(&mut self) {
         if let Some(parent) = self.parents.pop() {
+            self.future.push(self.here);
             self.here = parent;
+        }
+    }
+
+    fn forward(&mut self) {
+        if let Some(next) = self.future.pop() {
+            self.parents.push(self.here);
+            self.here = next;
         }
     }
 
@@ -144,6 +156,7 @@ impl Hub {
     }
 
     fn start_fast(&mut self, letter: char, cx: &mut Context<Self>) {
+        self.branch_navigation();
         let state = &mut self.analyzer;
         if state.picking
             || state.job.is_some()
@@ -237,6 +250,30 @@ impl Hub {
             apply(index, cursor);
             self.analyzer.scroll.set_offset(Default::default());
         }
+    }
+
+    // Only move inside this snapshot. In particular, Forward can never launch
+    // a helper, reopen a discarded index or trigger an elevation prompt.
+    pub(super) fn navigate_fast(
+        &mut self,
+        direction: NavigationDirection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(scan) = &self.analyzer.fast else {
+            return false;
+        };
+        match (&scan.phase, direction) {
+            (Phase::Ready(_, cursor, _), Back) if !cursor.parents.is_empty() => {
+                self.move_fast(|_, cursor| cursor.up())
+            }
+            (Phase::Ready(_, cursor, _), Forward) if !cursor.future.is_empty() => {
+                self.move_fast(|_, cursor| cursor.forward())
+            }
+            (Phase::Ready(..) | Phase::Failed(_), Back) => self.refresh_drives(cx),
+            (Phase::Pending(_), _) => (),
+            _ => return false,
+        }
+        true
     }
 
     pub(super) fn space_card(&self, cx: &mut Context<Self>) -> Div {
@@ -390,8 +427,8 @@ impl Hub {
                 let usage = row()
                     .gap(px(8.))
                     .when(!cursor.parents.is_empty(), |v| {
-                        v.child(button("mft-up", "上一级", cx, |h, _, _| {
-                            h.move_fast(|_, view| view.up())
+                        v.child(button("mft-up", "上一级", cx, |h, _, cx| {
+                            h.navigate_fast(Back, cx);
                         }))
                     })
                     .when(cursor.parents.len() > 1, |v| {
@@ -482,6 +519,7 @@ impl Hub {
             let line = if index.is_dir(child) {
                 line.child(
                     action(("mft-dir", child as usize), cx, move |h, _, _| {
+                        h.branch_navigation();
                         h.move_fast(|idx, c| {
                             if let Some(&id) = idx.children(c.here.node).get(start + offset)
                                 && id == child
@@ -558,6 +596,15 @@ mod tests {
         cursor.up();
         cursor.up();
         assert_eq!((cursor.here.node, cursor.here.page), (42, 8));
+        cursor.forward();
+        assert_eq!((cursor.here.node, cursor.here.page), (101, 1));
+        cursor.forward();
+        assert_eq!((cursor.here.node, cursor.here.page), (900, 0));
+        cursor.up();
+        cursor.enter(901);
+        cursor.forward();
+        assert_eq!(cursor.here.node, 901);
+        assert_eq!(cursor.parents.len(), 2);
     }
 
     #[test]

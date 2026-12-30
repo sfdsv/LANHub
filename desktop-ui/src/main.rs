@@ -10,6 +10,7 @@ mod ftp;
 mod icons;
 mod input;
 mod inspection;
+mod navigation;
 mod pairing;
 mod publish;
 mod remote_space;
@@ -82,6 +83,8 @@ struct Hub {
     pending: HashMap<u64, (Instant, bool, Reply)>,
     refreshing: bool,
     page: usize,
+    page_history: navigation::Trail<usize>,
+    page_scroll: [gpui::ScrollHandle; NAV.len()],
     tasks: task_view::TaskView,
     picking: bool,
     modal: &'static str,
@@ -125,6 +128,8 @@ impl Hub {
             pending: HashMap::new(),
             refreshing: false,
             page: 0,
+            page_history: Default::default(),
+            page_scroll: Default::default(),
             tasks: Default::default(),
             picking: false,
             modal: "",
@@ -344,7 +349,7 @@ impl Hub {
             self.inbox(cx);
             return;
         }
-        self.page = page;
+        self.visit_page(page);
         if page == 2 {
             self.enter_ssh(cx);
         }
@@ -370,7 +375,7 @@ impl Hub {
             "tasks" => self.navigate(1, cx),
             "pick-files" | "pick-folder" => self.choose_device(action == "pick-folder", cx),
             "inbox" => self.inbox(cx),
-            _ => self.page = 0,
+            _ => self.visit_page(0),
         }
     }
     fn dialog(&self, cx: &mut Context<Self>) -> Div {
@@ -414,6 +419,7 @@ impl Hub {
             .inset_0()
             .bg(gpui::rgba(0x09213068))
             .occlude()
+            .on_any_mouse_down(cx.listener(Self::mouse_navigation))
             .justify_center()
             .child(
                 column()
@@ -427,8 +433,10 @@ impl Hub {
                     .child(
                         row().justify_between().child(strong(title, 20.)).child(
                             action("close", cx, |h, _, cx| {
-                                if h.confirm_box.take().is_none() {
-                                    h.close(cx)
+                                if h.confirm_box.is_none() && h.modal.starts_with("editor-") {
+                                    h.dismiss_editor(cx);
+                                } else {
+                                    h.browse(gpui::NavigationDirection::Back, cx)
                                 }
                             })
                             .w(px(32.))
@@ -487,31 +495,20 @@ impl Render for Hub {
             } else {
                 "Noto Sans CJK SC"
             })
-            .on_mouse_down(
-                gpui::MouseButton::Navigate(gpui::NavigationDirection::Back),
-                cx.listener(|h, _, _, cx| h.remote_navigation(gpui::NavigationDirection::Back, cx)),
-            )
-            .on_mouse_down(
-                gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward),
-                cx.listener(|h, _, _, cx| {
-                    h.remote_navigation(gpui::NavigationDirection::Forward, cx)
-                }),
-            )
+            .on_any_mouse_down(cx.listener(Self::mouse_navigation))
             .on_key_down(cx.listener(|h, event: &gpui::KeyDownEvent, window, cx| {
                 if !event.is_held
                     && !event.prefer_character_input
                     && let Some(direction) =
-                        files::key_direction(&event.keystroke.key, event.keystroke.modifiers)
+                        navigation::key_direction(&event.keystroke.key, event.keystroke.modifiers)
                 {
-                    h.remote_navigation(direction, cx);
+                    h.browse(direction, cx);
                 }
                 match event.keystroke.key.as_str() {
-                    "escape" => {
-                        if h.confirm_box.take().is_none() {
-                            h.close(cx)
-                        } else {
-                            cx.notify()
-                        }
+                    "escape"
+                        if !event.is_held && (h.confirm_box.is_some() || !h.modal.is_empty()) =>
+                    {
+                        h.browse(gpui::NavigationDirection::Back, cx)
                     }
                     "tab" => {
                         if event.keystroke.modifiers.shift {
@@ -535,10 +532,11 @@ impl Render for Hub {
                     .child(
                         column()
                             .id(("scroll", self.page))
-                            .when(cfg!(windows) && self.page == 4, |v| {
-                                v.track_scroll(&self.analyzer.scroll)
+                            .track_scroll(match self.page {
+                                4 => &self.analyzer.scroll,
+                                5 => &self.browser.scroll,
+                                _ => &self.page_scroll[self.page],
                             })
-                            .when(self.page == 5, |v| v.track_scroll(&self.browser.scroll))
                             .min_h_0()
                             .flex_1()
                             .overflow_y_scroll()

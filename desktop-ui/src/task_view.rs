@@ -1,7 +1,8 @@
 //! A bounded projection of the tray snapshot. A search must never change the
 //! stored receipt index used by Open and Reveal.
 use super::*;
-use gpui::ClipboardItem;
+use crate::navigation::Trail;
+use gpui::{ClipboardItem, NavigationDirection};
 
 const TASKS: usize = 10;
 const PATHS: usize = 3;
@@ -10,11 +11,19 @@ const SEARCH: &str = "search-tasks";
 #[derive(Default)]
 pub(super) struct TaskView {
     query: String,
+    position: Position,
+    trail: Trail<Position>,
+    deciding: Option<String>,
+}
+
+// Only navigation state is replayable. Transfers, recovery decisions and the
+// current search input stay live when moving between views.
+#[derive(Clone, Default, Eq, PartialEq)]
+struct Position {
     filter: usize,
     page: usize,
     path_page: Option<(String, usize)>,
     device: Option<(String, String)>,
-    deciding: Option<String>,
 }
 
 fn items(data: &Value) -> &[Value] {
@@ -39,7 +48,7 @@ fn contains(value: &Value, q: &str) -> bool {
     value.as_str().is_some_and(|s| s.to_lowercase().contains(q))
 }
 
-impl TaskView {
+impl Position {
     fn start(&mut self, filter: usize) {
         self.filter = filter;
         self.page = 0;
@@ -85,6 +94,35 @@ impl TaskView {
                 (all || items(&t["paths"]).iter().any(|v| contains(v, q))).then_some((i, t, all))
             })
             .collect()
+    }
+}
+
+impl TaskView {
+    fn search(&mut self, query: String) {
+        self.query = query;
+        self.position.start(self.position.filter);
+        // Page numbers only have meaning within the old search results.
+        self.trail.retain(|p| p.page == 0 && p.path_page.is_none());
+    }
+
+    fn visit(&mut self, update: impl FnOnce(&mut Position)) -> bool {
+        let previous = self.position.clone();
+        update(&mut self.position);
+        if self.position == previous {
+            return false;
+        }
+        self.trail.visit(previous);
+        true
+    }
+
+    fn step(&mut self, direction: NavigationDirection) -> bool {
+        while let Some(next) = self.trail.step(self.position.clone(), direction) {
+            if self.position != next {
+                self.position = next;
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -154,7 +192,8 @@ impl Hub {
                         if h.tasks.deciding.as_ref() == Some(&id) {
                             h.tasks.deciding = None;
                             if result.is_ok() && resume {
-                                h.tasks.start(0);
+                                h.tasks.position.start(0);
+                                h.tasks.trail.clear();
                             }
                         }
                         h.note = match result {
@@ -176,27 +215,63 @@ impl Hub {
     }
 
     pub(super) fn enter_tasks(&mut self, cx: &mut Context<Self>) {
-        self.tasks = Default::default();
-        self.set(SEARCH, "", cx);
+        self.tasks.position = Position::default();
+        self.tasks.trail.clear();
+        self.clear_task_query(cx);
+    }
+
+    pub(super) fn restore_tasks(&mut self, cx: &mut Context<Self>) {
+        if !self.fields.contains_key(SEARCH) {
+            self.bind_task_search(cx);
+        }
+    }
+
+    fn clear_task_query(&mut self, cx: &mut Context<Self>) {
+        self.tasks.search(String::new());
+        self.bind_task_search(cx);
+    }
+
+    fn bind_task_search(&mut self, cx: &mut Context<Self>) {
+        self.set(SEARCH, self.tasks.query.clone(), cx);
         cx.observe(&self.fields[SEARCH], |h, field, cx| {
+            if h.fields.get(SEARCH) != Some(&field) {
+                return;
+            }
             let query = field.read(cx).value().trim().to_lowercase();
             if h.tasks.query != query {
-                h.tasks.query = query;
-                h.tasks.start(h.tasks.filter);
+                h.tasks.search(query);
                 cx.notify();
             }
         })
         .detach();
     }
 
+    fn visit_tasks(&mut self, update: impl FnOnce(&mut Position)) {
+        if self.tasks.visit(update) {
+            self.branch_navigation();
+        }
+    }
+
+    pub(super) fn task_navigation(
+        &mut self,
+        direction: NavigationDirection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.tasks.step(direction) {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn sent_to(&mut self, d: &Value, cx: &mut Context<Self>) {
         self.navigate(1, cx);
-        self.tasks.device = Some((s(&d["id"]), s(&d["name"])));
+        self.visit_tasks(|p| p.device = Some((s(&d["id"]), s(&d["name"]))));
     }
 
     pub(super) fn transfers(&self, cx: &mut Context<Self>) -> Div {
         let q = self.tasks.query.as_str();
-        let view = &self.tasks;
+        let view = &self.tasks.position;
         let rows = view.visible(items(&self.data["tasks"]), q);
         let pages = rows.len().div_ceil(TASKS).max(1);
         let page = view.page.min(pages - 1);
@@ -213,7 +288,7 @@ impl Hub {
             }
             let selected = i == view.filter;
             tabs = tabs.child(
-                action(("tab", i), cx, move |h, _, _| h.tasks.start(i))
+                action(("tab", i), cx, move |h, _, _| h.visit_tasks(|p| p.start(i)))
                     .px(px(9.))
                     .h(px(34.))
                     .border_1()
@@ -233,8 +308,8 @@ impl Hub {
                             .flex_1()
                             .truncate(),
                     )
-                    .child(button("all-devices", "全部设备", cx, |h, _, cx| {
-                        h.enter_tasks(cx)
+                    .child(button("all-devices", "全部设备", cx, |h, _, _| {
+                        h.visit_tasks(|p| *p = Position::default())
                     })),
             );
         }
@@ -244,11 +319,7 @@ impl Hub {
             .child(self.field(SEARCH, "", cx).flex_1())
             .when(!q.is_empty(), |v| {
                 v.child(button("clear-task-search", "清空", cx, |h, _, cx| {
-                    let device = h.tasks.device.take();
-                    let filter = h.tasks.filter;
-                    h.enter_tasks(cx);
-                    h.tasks.device = device;
-                    h.tasks.start(filter);
+                    h.clear_task_query(cx);
                 }))
             });
         tabs = tabs
@@ -257,13 +328,13 @@ impl Hub {
         if pages > 1 {
             if page > 0 {
                 tabs = tabs.child(button("tasks-prev", "上一页", cx, move |h, _, _| {
-                    h.tasks.page = page - 1
+                    h.visit_tasks(|p| p.page = page - 1)
                 }));
             }
             tabs = tabs.child(text(format!("{} / {pages}", page + 1), 13., QUIET));
             if page + 1 < pages {
                 tabs = tabs.child(button("tasks-next", "下一页", cx, move |h, _, _| {
-                    h.tasks.page = page + 1
+                    h.visit_tasks(|p| p.page = page + 1)
                 }));
             }
         }
@@ -383,28 +454,43 @@ impl Hub {
                 let path = s(item);
                 let copied = path.clone();
                 let id = |action: &str| SharedString::from(format!("task-{i}-{j}-{action}"));
+                let label = column()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        strong(
+                            path.rsplit(['/', '\\']).next().unwrap_or("").to_owned(),
+                            14.,
+                        )
+                        .truncate(),
+                    )
+                    .child(text(path.clone(), 13., QUIET).truncate());
                 let mut entry = row()
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .pt(px(10.))
-                    .gap(px(7.))
-                    .child(
-                        column()
+                    .gap(px(7.));
+                let browse = (!incoming && self.data["standalone"] != true).then(|| {
+                    let task = json!({"deviceId":t["deviceId"],"id":t["id"],"target":t["target"]});
+                    move |h: &mut Hub, _: &mut Window, cx: &mut Context<Hub>| {
+                        h.browse_remote(task.clone(), path.clone(), cx)
+                    }
+                });
+                if let Some(open) = browse.clone() {
+                    entry = entry.child(
+                        action(id("browse"), cx, open)
                             .min_w_0()
                             .flex_1()
-                            .child(
-                                strong(
-                                    path.rsplit(['/', '\\']).next().unwrap_or("").to_owned(),
-                                    14.,
-                                )
-                                .truncate(),
-                            )
-                            .child(text(path.clone(), 13., QUIET).truncate()),
-                    )
-                    .child(button(id("copy"), "复制路径", cx, move |h, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                        h.note = "已复制路径".into();
-                    }));
+                            .child(label)
+                            .child(text("›", 16., TEAL)),
+                    );
+                } else {
+                    entry = entry.child(label);
+                }
+                entry = entry.child(button(id("copy"), "复制路径", cx, move |h, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                    h.note = "已复制路径".into();
+                }));
                 if incoming {
                     for (action, label, folder) in
                         [("locate", "定位", true), ("open", "打开", false)]
@@ -414,14 +500,8 @@ impl Hub {
                             h.run("openReceived", args.clone(), cx)
                         }));
                     }
-                } else if self.data["standalone"] != true {
-                    let task = json!({"deviceId":t["deviceId"],"id":t["id"],"target":t["target"]});
-                    entry = entry.child(button(
-                        id("remote"),
-                        "查看远程目录",
-                        cx,
-                        move |h, _, cx| h.browse_remote(task.clone(), path.clone(), cx),
-                    ));
+                } else if let Some(open) = browse {
+                    entry = entry.child(button(id("remote"), "查看远程目录", cx, open));
                 }
                 card = card.child(entry);
             }
@@ -448,7 +528,9 @@ impl Hub {
                         ("paths-prev", i),
                         "上一组",
                         cx,
-                        move |h, _, _| h.tasks.path_page = Some((prev.clone(), index - 1)),
+                        move |h, _, _| {
+                            h.visit_tasks(|p| p.path_page = Some((prev.clone(), index - 1)))
+                        },
                     ));
                 }
                 if index + 1 < path_pages {
@@ -456,7 +538,9 @@ impl Hub {
                         ("paths-next", i),
                         "下一组",
                         cx,
-                        move |h, _, _| h.tasks.path_page = Some((key.clone(), index + 1)),
+                        move |h, _, _| {
+                            h.visit_tasks(|p| p.path_page = Some((key.clone(), index + 1)))
+                        },
                     ));
                 }
                 card = card.child(nav);
@@ -476,13 +560,77 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use NavigationDirection::{Back, Forward};
+
+    #[test]
+    fn task_history_restores_filters_and_pages_without_replaying_recovery() {
+        let mut tasks = TaskView::default();
+        let scope = Some(("one".into(), "Ubuntu".into()));
+        assert!(tasks.visit(|p| p.device = scope.clone()));
+        assert!(tasks.visit(|p| p.start(4)));
+        assert!(tasks.visit(|p| p.page = 2));
+        assert!(tasks.visit(|p| p.path_page = Some(("out-1".into(), 1))));
+        tasks.query = "资料".into();
+        tasks.deciding = Some("active".into());
+        assert!(tasks.step(Back));
+        assert_eq!(tasks.position.page, 2);
+        assert!(tasks.position.path_page.is_none());
+        assert!(tasks.step(Back));
+        assert_eq!(tasks.position.page, 0);
+        assert_eq!(tasks.position.filter, 4);
+        assert!(tasks.step(Back));
+        assert_eq!(tasks.position.filter, 0);
+        assert_eq!(tasks.position.device, scope);
+        assert!(tasks.step(Back));
+        assert!(tasks.position.device.is_none());
+        assert!(!tasks.step(Back));
+        for _ in 0..4 {
+            assert!(tasks.step(Forward));
+        }
+        assert_eq!(tasks.position.path_page, Some(("out-1".into(), 1)));
+        assert!(!tasks.step(Forward));
+        assert_eq!(tasks.query, "资料");
+        assert_eq!(tasks.deciding.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn changed_task_views_branch_but_repeated_tabs_do_not() {
+        let mut tasks = TaskView::default();
+        assert!(tasks.visit(|p| p.start(1)));
+        assert!(tasks.step(Back));
+        assert!(!tasks.visit(|p| p.start(0)));
+        assert!(tasks.step(Forward));
+        assert!(tasks.step(Back));
+        assert!(tasks.visit(|p| p.start(2)));
+        assert!(!tasks.step(Forward));
+        assert!(tasks.step(Back));
+        assert!(!tasks.step(Back));
+    }
+
+    #[test]
+    fn new_search_keeps_tab_history_but_skips_stale_pages() {
+        let mut tasks = TaskView::default();
+        tasks.visit(|p| p.start(2));
+        tasks.visit(|p| p.page = 1);
+        tasks.visit(|p| p.path_page = Some(("in-1".into(), 1)));
+        tasks.search("reports".into());
+        assert!(tasks.step(Back));
+        assert_eq!(tasks.position.filter, 0);
+        assert!(tasks.step(Forward));
+        assert_eq!(tasks.position.filter, 2);
+        assert!(!tasks.step(Forward));
+        assert_eq!(tasks.position.page, 0);
+        assert!(tasks.position.path_page.is_none());
+        assert_eq!(tasks.query, "reports");
+    }
+
     #[test]
     fn recovery_filter_excludes_active_rows_and_searches_source() {
         let rows = json!([
             {"index":1,"recoveryId":"one","state":"排队中","firstName":"任务.PDF"},
             {"recoveryId":"two","revision":"v","source":"/资料/图集.txt"},
             {"recoveryId":"three","state":"失败"}]);
-        let mut view = TaskView::default();
+        let mut view = Position::default();
         assert_eq!(view.visible(items(&rows), "任务.pdf").len(), 1);
         view.start(5);
         assert_eq!(view.visible(items(&rows), "").len(), 1);
@@ -492,7 +640,7 @@ mod tests {
     fn selecting_visible_path_keeps_receipt_index() {
         let rows =
             json!([{"direction":"in","target":"Lab","paths":["a","b","c","目录/结果.XLSX"]}]);
-        let view = TaskView::default();
+        let view = Position::default();
         let hits = view.visible(items(&rows), "结果.xlsx");
         let (_, t, all) = hits[0];
         assert_eq!(matching_paths(t, all, "结果.xlsx").next().unwrap().0, 3);
@@ -507,7 +655,7 @@ mod tests {
             {"deviceId":"a","direction":"out","state":"完成","warning":"部分送达"},
             {"deviceId":"b","direction":"out","state":"失败"},
             {"deviceId":"a","direction":"in","state":"已接收"}]);
-        let mut view = TaskView {
+        let mut view = Position {
             device: Some(("a".into(), "demo".into())),
             ..Default::default()
         };
