@@ -47,6 +47,12 @@ impl AssetSource for Icons {
             "more" => r#"<path stroke-width="3.5" d="M12 5h.01m0 7H12m0 7h.01"/>"#,
             "folder" => r#"<path d="M21 18V7H11L9 4H3v15h6m3-4 3-3 3 3m-3-3v9"/>"#,
             "refresh" => r#"<path d="M20 5v6h-6m6-1a8 8 0 1 0-1 6"/>"#,
+            "copy" => {
+                r#"<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/>"#
+            }
+            "locate" => {
+                r#"<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/>"#
+            }
             "keypad" => {
                 r#"<path stroke-width="3" d="M6 5h.01M12 5h.01M18 5h.01M6 11h.01M12 11h.01M18 11h.01M6 17h.01M12 17h.01M18 17h.01"/>"#
             }

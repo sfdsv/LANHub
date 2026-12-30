@@ -46,6 +46,7 @@ pub(super) struct Browser {
     site: Option<Site>,
     password: Arc<String>,
     folder: String,
+    start_folder: Option<String>,
     entries: Arc<Rows>,
     search: Option<Entity<input::TextInput>>,
     query: String,
@@ -369,6 +370,7 @@ impl Hub {
                             cx.notify();
                             return;
                         }
+                        b.start_folder.get_or_insert_with(|| dir.clone());
                         b.entries = Arc::new(entries);
                         if b.folder != dir || direction.is_some() {
                             b.feedback.clear();
@@ -503,7 +505,11 @@ impl Hub {
         row()
             .gap(px(10.))
             .child(text(
-                format!("{total} 项   ·   第 {} / {pages} 页", page + 1),
+                if pages == 1 {
+                    format!("{total} 项")
+                } else {
+                    format!("{total} 项   ·   {} / {pages}", page + 1)
+                },
                 13.,
                 QUIET,
             ))
@@ -535,22 +541,16 @@ impl Hub {
                 .child(
                     row()
                         .gap(px(8.))
-                        .child(info(
-                            "站点管理",
-                            "SFTP 复用 SSH 配置。FTP / FTPS 支持匿名和账号登录。",
-                        ))
-                        .child(button("reload-sites", "刷新", cx, |h, _, cx| {
-                            h.load_sites(cx)
-                        }))
+                        .child(strong("站点", 16.))
+                        .child(spacer())
+                        .child(refresh_button(cx, |h, _, cx| h.load_sites(cx)))
                         .child(primary("new-site", "＋  添加站点", cx, |h, _, cx| {
                             h.edit_site(None, cx)
                         })),
                 )
-                .child(text(
-                    "密码仅在本次连接使用。FTP 明文传输，发布文件建议使用 SFTP 或显式 FTPS。",
-                    13.,
-                    QUIET,
-                )),
+                .when(self.sites.items.iter().any(|s| s.protocol == "ftp"), |v| {
+                    v.child(text("FTP 明文传输，建议用 SFTP 或 FTPS。", 13., QUIET))
+                }),
         );
         if !self.sites.error.is_empty() {
             return body.child(text(self.sites.error.clone(), 14., 0xb33730));
@@ -560,9 +560,16 @@ impl Hub {
         }
         let total = self.sites.items.len();
         if total == 0 {
-            body=body.child(surface().gap(px(12.)).child(strong("连接已有 SSH 设备",16.))
-                .child(text("在「我的设备」或「SSH 管理」中点击「SFTP 浏览」，也可以添加一个常用发布站点。",14.,QUIET))
-                .child(row().child(button("ssh-sites","查看 SSH 主机",cx,|h,_,cx|h.navigate(2,cx)))));
+            body = body.child(
+                surface().child(
+                    row()
+                        .child(text("暂无站点", 14., QUIET))
+                        .child(spacer())
+                        .child(button("ssh-sites", "从 SSH 连接", cx, |h, _, cx| {
+                            h.navigate(2, cx)
+                        })),
+                ),
+            );
         }
         if total > PER_PAGE {
             body = body.child(self.file_pager(true, total, cx));
@@ -579,7 +586,7 @@ impl Hub {
             .skip(page * PER_PAGE)
             .take(PER_PAGE)
         {
-            let (open, edit, remove) = (site.clone(), site.clone(), site.clone());
+            let (edit, remove) = (site.clone(), site.clone());
             let connect = site.clone();
             body = body.child(
                 surface().gap(px(8.)).child(
@@ -597,16 +604,14 @@ impl Hub {
                             .child(
                                 info(site.name.clone(), account(site))
                                     .child(text(site.folder.clone(), 13., QUIET).truncate()),
-                            ),
+                            )
+                            .child(text("›", 20., TEAL)),
                         )
                         .child(button(("edit-site", i), "编辑", cx, move |h, _, cx| {
                             h.edit_site(Some(edit.clone()), cx)
                         }))
                         .child(button(("remove-site", i), "移除", cx, move |h, _, cx| {
                             h.forget_site(remove.clone(), cx)
-                        }))
-                        .child(primary(("connect", i), "连接", cx, move |h, _, cx| {
-                            h.connect_site(open.clone(), cx)
                         })),
                 ),
             );
@@ -655,12 +660,18 @@ impl Hub {
                             .truncate(),
                         )
                         .when(!b.folder.is_empty(), |v| {
-                            v.child(button("copy-dir", "复制路径", cx, |h, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    h.browser.folder.clone(),
-                                ));
-                                h.note = "已复制当前目录路径".into();
-                            }))
+                            v.child(icon_action(
+                                "copy-dir",
+                                "copy",
+                                "复制当前路径",
+                                cx,
+                                |h, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        h.browser.folder.clone(),
+                                    ));
+                                    h.note = "已复制当前目录路径".into();
+                                },
+                            ))
                         }),
                 )
                 .when(idle && !b.folder.is_empty(), |v| {
@@ -673,10 +684,19 @@ impl Hub {
                                     h.change_dir(parent(&h.browser.folder), cx)
                                 }))
                             })
-                            .child(button("home-dir", "起始目录", cx, |h, _, cx| {
-                                h.change_dir(h.browser.site.as_ref().unwrap().folder.clone(), cx)
-                            }))
-                            .child(button("refresh-dir", "刷新", cx, |h, _, cx| {
+                            .when(
+                                b.start_folder.as_ref().is_some_and(|start| {
+                                    start != &b.folder && start != &parent(&b.folder)
+                                }),
+                                |v| {
+                                    v.child(button("home-dir", "起始目录", cx, |h, _, cx| {
+                                        if let Some(path) = h.browser.start_folder.clone() {
+                                            h.change_dir(path, cx)
+                                        }
+                                    }))
+                                },
+                            )
+                            .child(refresh_button(cx, |h, _, cx| {
                                 h.change_dir(h.browser.folder.clone(), cx)
                             }))
                             .child(spacer())
@@ -769,7 +789,7 @@ impl Hub {
                 if b.entries.is_empty() {
                     "目录为空。"
                 } else {
-                    "当前目录没有匹配的文件或文件夹。"
+                    "没有匹配项"
                 },
                 14.,
                 QUIET,
@@ -795,7 +815,7 @@ impl Hub {
                 .px(px(6.))
                 .child(icon("inbox", 18., TEAL))
                 .child(label)
-                .child(text("目录  ›", 13., TEAL))
+                .child(text("›", 20., TEAL))
                 .into_any_element()
             } else {
                 row()
@@ -827,8 +847,9 @@ impl Hub {
                     .border_b_1()
                     .border_color(rgb(BORDER))
                     .child(details)
-                    .child(button(
+                    .child(icon_action(
                         ("copy-remote-path", i),
+                        "copy",
                         "复制路径",
                         cx,
                         move |h, _, cx| {
@@ -836,18 +857,12 @@ impl Hub {
                             h.note = "已复制远程路径".into();
                         },
                     ))
-                    .when(idle, |v| {
+                    .when(idle && !folder, |v| {
                         v.child(button(
                             ("remote-entry", i),
-                            if folder { "打开" } else { "下载" },
+                            "下载",
                             cx,
-                            move |h, _, cx| {
-                                if folder {
-                                    h.change_dir(join(&h.browser.folder, &item), cx)
-                                } else {
-                                    h.choose_download(&item, cx)
-                                }
-                            },
+                            move |h, _, cx| h.choose_download(&item, cx),
                         ))
                     }),
             );

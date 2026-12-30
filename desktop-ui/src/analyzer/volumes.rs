@@ -285,9 +285,7 @@ impl Hub {
                 .child(strong("本机磁盘", 17.))
                 .child(spacer())
                 .when(!state.checking, |v| {
-                    v.child(button("drive-refresh", "刷新列表", cx, |h, _, cx| {
-                        h.refresh_drives(cx)
-                    }))
+                    v.child(refresh_button(cx, |h, _, cx| h.refresh_drives(cx)))
                 }),
         );
         if state.checking {
@@ -363,11 +361,7 @@ impl Hub {
                     }),
             );
         }
-        card.child(text(
-            "点击盘符逐层分析。NTFS 高速扫描需管理员授权，整盘建立只读索引。",
-            13.,
-            QUIET,
-        ))
+        card
     }
 
     pub(super) fn fast_page(&self, scan: &FastScan, cx: &mut Context<Self>) -> Div {
@@ -380,7 +374,7 @@ impl Hub {
                 .child(strong(format!("{letter} 盘  ·  高速扫描"), 17.))
                 .child(spacer())
                 .when(!pending, |v| {
-                    v.child(button("mft-retry", "重新扫描", cx, move |h, _, cx| {
+                    v.child(refresh_button(cx, move |h, _, cx| {
                         h.confirm_fast(letter, cx)
                     }))
                 })
@@ -446,12 +440,9 @@ impl Hub {
                 let timing = if elapsed.is_zero() {
                     String::new()
                 } else {
-                    format!("整盘扫描 {:.1} 秒   ·   ", elapsed.as_secs_f64())
+                    format!("整盘 {:.1} 秒   ·   ", elapsed.as_secs_f64())
                 };
-                let info = format!(
-                    "共 {} 个文件   ·   {timing}只读索引，按文件逻辑大小排序",
-                    index.files(current)
-                );
+                let info = format!("{} 个文件   ·   {timing}逻辑大小", index.files(current));
                 card =
                     card.child(usage)
                         .child(text(info, 13., QUIET))
@@ -481,11 +472,7 @@ impl Hub {
         let mut rows = surface().gap(px(5.)).child(
             row()
                 .gap(px(7.))
-                .child(text(
-                    format!("本层 {count} 项  ·  点击文件夹查看下一层"),
-                    13.,
-                    QUIET,
-                ))
+                .child(text(format!("{count} 项"), 13., QUIET))
                 .child(spacer())
                 .when(page > 0, |v| {
                     v.child(button("mft-prev", "上一页", cx, |h, _, _| {

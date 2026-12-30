@@ -137,23 +137,16 @@ fn matching_paths<'a>(
         .filter(move |(_, v)| all || contains(v, q))
 }
 
+fn path_parts(path: &str) -> (&str, &str) {
+    match path.rfind(['/', '\\']) {
+        Some(i) if i + 1 < path.len() => path.split_at(i + 1),
+        _ => ("", path),
+    }
+}
+
 impl Hub {
     fn recovery_actions(&self, t: &Value, i: usize, cx: &mut Context<Self>) -> Div {
         let mut actions = row().gap(px(9.)).flex_wrap();
-        if self.data["standalone"] == true {
-            return actions.child(text("请从托盘打开传输任务以处理这条记录", 13., QUIET));
-        }
-        if let Some(id) = &self.tasks.deciding {
-            return actions.child(text(
-                if t["recoveryId"] == *id {
-                    "正在核对记录…"
-                } else {
-                    "请等待上一项处理完成"
-                },
-                13.,
-                QUIET,
-            ));
-        }
         for resume in [true, false] {
             if resume && t["canRecover"] != true {
                 continue;
@@ -165,7 +158,7 @@ impl Hub {
                     "recoverTransfer",
                     "恢复发送",
                     format!(
-                        "将剩余 {} 项发往 {} 的 {}。下一项为 {}。已确认送达的项目将跳过。请先核对目标，若已手动重发，请取消并移除记录。",
+                        "剩余 {} 项 → {} · {}\n下一项  {}\n跳过已送达项。请核对目标，若已手动重发，请取消并移除记录。",
                         t["itemCount"],
                         s(&t["target"]),
                         s(&t["folder"]),
@@ -177,7 +170,7 @@ impl Hub {
                     "forgetTransfer",
                     "移除记录",
                     format!(
-                        "移除发往 {} 的中断记录（{}）后，无法再从这里恢复。源文件、已送达的文件和远端临时文件均会保留。",
+                        "{} · {}\n移除后无法恢复传输。源文件、已送达文件及远端临时文件都将保留。",
                         s(&t["target"]),
                         s(&t["firstName"])
                     ),
@@ -198,7 +191,7 @@ impl Hub {
                         }
                         h.note = match result {
                             Err(e) => e,
-                            Ok(_) if resume => "已提交恢复请求，请在任务列表查看结果。".into(),
+                            Ok(_) if resume => "已提交恢复请求".into(),
                             Ok(_) => "已移除中断记录".into(),
                         };
                         h.refresh(cx);
@@ -324,7 +317,7 @@ impl Hub {
             });
         tabs = tabs
             .child(div().flex_1())
-            .child(text(format!("共 {} 条", rows.len()), 13., QUIET));
+            .child(text(format!("{} 条", rows.len()), 13., QUIET));
         if pages > 1 {
             if page > 0 {
                 tabs = tabs.child(button("tasks-prev", "上一页", cx, move |h, _, _| {
@@ -342,15 +335,23 @@ impl Hub {
         if rows.is_empty() {
             return body.child(surface().child(text(
                 if q.is_empty() {
-                    "暂无符合条件的传输记录"
+                    "暂无传输记录"
                 } else {
-                    "未在当前记录及路径预览中找到匹配项"
+                    "记录和路径预览中无匹配项"
                 },
                 14.,
                 QUIET,
             )));
         }
-        for (i, t, all) in rows.into_iter().skip(page * TASKS).take(TASKS) {
+        let visible = rows.iter().copied().skip(page * TASKS).take(TASKS);
+        if visible.clone().any(|(_, t, _)| recovery(t)) {
+            if self.data["standalone"] == true {
+                body = body.child(text("请从托盘打开传输任务以恢复或移除记录", 13., QUIET));
+            } else if self.tasks.deciding.is_some() {
+                body = body.child(text("正在核对恢复记录…", 13., QUIET));
+            }
+        }
+        for (i, t, all) in visible {
             let incoming = t["direction"] == "in";
             let queued = t["state"] == "排队中";
             let paused = t["state"] == "已暂停";
@@ -384,7 +385,7 @@ impl Hub {
                 let args = json!({"index":t["index"]});
                 head = head.child(button(
                     ("pause", i),
-                    if paused { "继续传输" } else { "暂停" },
+                    if paused { "继续" } else { "暂停" },
                     cx,
                     move |h, _, cx| {
                         h.run(if paused { "resume" } else { "pause" }, args.clone(), cx)
@@ -454,43 +455,43 @@ impl Hub {
                 let path = s(item);
                 let copied = path.clone();
                 let id = |action: &str| SharedString::from(format!("task-{i}-{j}-{action}"));
+                let (parent, name) = path_parts(&path);
                 let label = column()
                     .min_w_0()
                     .flex_1()
-                    .child(
-                        strong(
-                            path.rsplit(['/', '\\']).next().unwrap_or("").to_owned(),
-                            14.,
-                        )
-                        .truncate(),
-                    )
-                    .child(text(path.clone(), 13., QUIET).truncate());
+                    .child(strong(name.to_owned(), 14.).truncate())
+                    .when(!parent.is_empty(), |v| {
+                        v.child(text(parent.to_owned(), 13., QUIET).truncate())
+                    });
                 let mut entry = row()
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .pt(px(10.))
                     .gap(px(7.));
-                let browse = (!incoming && self.data["standalone"] != true).then(|| {
+                if !incoming && self.data["standalone"] != true {
                     let task = json!({"deviceId":t["deviceId"],"id":t["id"],"target":t["target"]});
-                    move |h: &mut Hub, _: &mut Window, cx: &mut Context<Hub>| {
-                        h.browse_remote(task.clone(), path.clone(), cx)
-                    }
-                });
-                if let Some(open) = browse.clone() {
                     entry = entry.child(
-                        action(id("browse"), cx, open)
-                            .min_w_0()
-                            .flex_1()
-                            .child(label)
-                            .child(text("›", 16., TEAL)),
+                        action(id("browse"), cx, move |h, _, cx| {
+                            h.browse_remote(task.clone(), path.clone(), cx)
+                        })
+                        .min_w_0()
+                        .flex_1()
+                        .child(label)
+                        .child(text("›", 16., TEAL)),
                     );
                 } else {
                     entry = entry.child(label);
                 }
-                entry = entry.child(button(id("copy"), "复制路径", cx, move |h, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                    h.note = "已复制路径".into();
-                }));
+                entry = entry.child(icon_action(
+                    id("copy"),
+                    "copy",
+                    "复制路径",
+                    cx,
+                    move |h, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                        h.note = "已复制路径".into();
+                    },
+                ));
                 if incoming {
                     for (action, label, folder) in
                         [("locate", "定位", true), ("open", "打开", false)]
@@ -500,8 +501,6 @@ impl Hub {
                             h.run("openReceived", args.clone(), cx)
                         }));
                     }
-                } else if let Some(open) = browse {
-                    entry = entry.child(button(id("remote"), "查看远程目录", cx, open));
                 }
                 card = card.child(entry);
             }
@@ -511,18 +510,15 @@ impl Hub {
                     .as_u64()
                     .unwrap_or(items(&t["paths"]).len() as u64);
                 let prev = key.clone();
-                let mut nav = row().gap(px(8.)).child(
-                    text(
-                        format!(
-                            "{}–{} / {count} 项  ·  整批 {total} 项",
-                            index * PATHS + 1,
-                            ((index + 1) * PATHS).min(count)
-                        ),
-                        13.,
-                        QUIET,
-                    )
-                    .flex_1(),
+                let mut range = format!(
+                    "{}–{} / {count} 项",
+                    index * PATHS + 1,
+                    ((index + 1) * PATHS).min(count)
                 );
+                if total != count as u64 {
+                    range.push_str(&format!("  ·  整批 {total} 项"));
+                }
+                let mut nav = row().gap(px(8.)).child(text(range, 13., QUIET).flex_1());
                 if index > 0 {
                     nav = nav.child(button(
                         ("paths-prev", i),
@@ -548,7 +544,7 @@ impl Hub {
             if let Some(warning) = t["warning"].as_str() {
                 card = card.child(text(warning.to_owned(), 13., 0xb85a13))
             }
-            if recovery(t) {
+            if recovery(t) && self.data["standalone"] != true && self.tasks.deciding.is_none() {
                 card = card.child(self.recovery_actions(t, i, cx));
             }
             body = body.child(card);
@@ -561,6 +557,14 @@ impl Hub {
 mod tests {
     use super::*;
     use NavigationDirection::{Back, Forward};
+
+    #[test]
+    fn path_labels_do_not_repeat_the_filename() {
+        assert_eq!(path_parts("文档"), ("", "文档"));
+        assert_eq!(path_parts("/文档/报告.txt"), ("/文档/", "报告.txt"));
+        assert_eq!(path_parts(r"C:\inbox\报告.txt"), (r"C:\inbox\", "报告.txt"));
+        assert_eq!(path_parts("/"), ("", "/"));
+    }
 
     #[test]
     fn task_history_restores_filters_and_pages_without_replaying_recovery() {

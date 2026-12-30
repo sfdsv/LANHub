@@ -294,7 +294,7 @@ impl Hub {
             return;
         }
         if self.sites.busy {
-            self.note = "正在读取或保存站点，请稍候。".into();
+            self.note = "正在处理站点…".into();
         } else if self.sites.aliases.take().is_none() {
             if self.sites.changed(self.modal, |key| self.get(key, cx)) {
                 self.confirm_leave(cx);
@@ -381,7 +381,7 @@ impl Hub {
     pub(super) fn edit_site(&mut self, site: Option<Site>, cx: &mut Context<Self>) {
         if self.sites.busy || !self.sites.error.is_empty() {
             self.note = if self.sites.busy {
-                "请稍候，正在读取或保存站点。".into()
+                "正在处理站点…".into()
             } else {
                 self.sites.error.clone()
             };
@@ -520,7 +520,7 @@ impl Hub {
                         .filter_map(|s| s.as_str().map(str::to_owned))
                         .collect();
                     if names.is_empty() {
-                        h.note = "没有可用的 SSH 别名，请手动填写主机地址。".into();
+                        h.note = "暂无 SSH 别名，请输入主机地址。".into();
                     } else {
                         h.sites.aliases = Some(names);
                     }
@@ -532,7 +532,7 @@ impl Hub {
 
     pub(super) fn site_dialog(&self, cx: &mut Context<Self>) -> Div {
         if self.sites.busy {
-            return column().child(text("正在保存站点…", 14., TEAL));
+            return column().child(text("保存中…", 14., TEAL));
         }
         let login = self.modal == LOGIN;
         let ssh = self.sites.protocol == "sftp";
@@ -553,11 +553,7 @@ impl Hub {
             }
         } else {
             let mut tabs = row().gap(px(8.));
-            for (key, label) in [
-                ("sftp", "SFTP"),
-                ("ftps", "FTPS · 显式 TLS"),
-                ("ftp", "FTP"),
-            ] {
+            for (key, label) in [("sftp", "SFTP"), ("ftps", "FTPS"), ("ftp", "FTP")] {
                 let select = move |h: &mut Hub, _: &mut Window, cx: &mut Context<Hub>| {
                     h.change_protocol(key, cx)
                 };
@@ -569,7 +565,7 @@ impl Hub {
             }
             form = form
                 .child(tabs)
-                .child(self.field("site-name", "站点名称 · 留空使用主机名", cx))
+                .child(self.field("site-name", "名称（默认主机名）", cx))
                 .child(
                     row()
                         .items_end()
@@ -577,26 +573,25 @@ impl Hub {
                         .child(div().min_w_0().flex_1().child(self.field(
                             "site-host",
                             if ssh {
-                                "SSH 别名或主机地址"
+                                "主机或 SSH 别名"
                             } else {
                                 "主机地址"
                             },
                             cx,
                         )))
                         .when(ssh, |r| {
-                            r.child(button("site-aliases", "选择别名", cx, |h, _, cx| {
-                                h.site_aliases(cx)
-                            }))
+                            r.child(button(
+                                "site-aliases",
+                                if self.sites.aliases.is_some() {
+                                    "收起"
+                                } else {
+                                    "选别名"
+                                },
+                                cx,
+                                |h, _, cx| h.site_aliases(cx),
+                            ))
                         })
-                        .child(div().w(px(if ssh { 174. } else { 100. })).child(self.field(
-                            "site-port",
-                            if ssh {
-                                "端口 · 留空沿用 SSH 配置"
-                            } else {
-                                "端口"
-                            },
-                            cx,
-                        ))),
+                        .child(div().w(px(100.)).child(self.field("site-port", "端口", cx))),
                 );
             if let Some(names) = self.sites.aliases.as_ref() {
                 form = form.child(
@@ -630,7 +625,7 @@ impl Hub {
                 );
             }
             if ssh {
-                form = form.child(self.field("site-user", "用户名 · 留空沿用 SSH 配置", cx));
+                form = form.child(self.field("site-user", "用户名", cx));
             } else {
                 let mut auth = row().gap(px(8.)).child(text("登录方式", 13., QUIET));
                 for (key, anonymous, label) in
@@ -655,9 +650,9 @@ impl Hub {
             let password = self.field(
                 PASSWORD,
                 if login {
-                    "登录密码 · 仅本次连接使用"
+                    "密码"
                 } else {
-                    "密码 · 仅保存时可留空"
+                    "密码（仅保存时可留空）"
                 },
                 cx,
             );
@@ -679,33 +674,27 @@ impl Hub {
             form = form.child(self.field(
                 "site-folder",
                 if ssh {
-                    "初始目录 · ~ 为用户主目录"
+                    "初始目录（~ 为主目录）"
                 } else {
-                    "初始目录 · / 为登录目录"
+                    "初始目录（/ 为登录目录）"
                 },
                 cx,
             ));
         }
         let (hint, color) = match self.sites.protocol.as_str() {
             "sftp" => (
-                "通过系统 OpenSSH 密钥或 SSH Agent 连接。首次使用请先在 SSH 终端核对指纹。",
+                "端口和用户名留空沿用 SSH 配置。使用密钥或 SSH Agent，首次连接请在终端核对指纹。",
                 QUIET,
             ),
-            "ftps" => (
-                "显式 TLS 会验证服务器证书。密码只用于本次连接，不保存到站点配置。",
-                QUIET,
-            ),
+            "ftps" if self.sites.anonymous => ("显式 TLS，验证服务器证书。", QUIET),
+            "ftps" => ("显式 TLS，验证服务器证书。密码仅本次使用，不保存。", QUIET),
+            _ if self.sites.anonymous => ("FTP 明文传输文件，建议使用 FTPS 或 SFTP。", 0xb04229),
             _ => (
-                "FTP 明文传输账号、密码和文件。建议使用 FTPS 或 SFTP。密码不会保存。",
+                "FTP 明文传输账号、密码和文件，建议使用 FTPS 或 SFTP。密码不保存。",
                 0xb04229,
             ),
         };
-        let mut footer = row().gap(px(8.)).justify_end().child(button(
-            "site-cancel",
-            "取消",
-            cx,
-            |h, _, cx| h.close(cx),
-        ));
+        let mut footer = row().gap(px(8.)).justify_end();
         if !login {
             footer = footer.child(button("site-save", "仅保存", cx, |h, _, cx| {
                 if let Err(e) = h.submit_site(false, cx) {

@@ -788,7 +788,7 @@ impl Hub {
                 let label = if selected && d.report.is_some() {
                     "重新分析"
                 } else {
-                    "分析远端主目录"
+                    "分析主目录"
                 };
                 head = head.child(button(("home-scan", i), label, cx, move |h, _, cx| {
                     h.analyze_home(&current, cx)
@@ -807,7 +807,7 @@ impl Hub {
                     h.disks.scan = None;
                     h.disks.report = Some(Err("已取消本次查询。".into()));
                 }));
-                panel = Some(text("正在远端统计当前账号的主目录…", 13., TEAL));
+                panel = Some(text("正在统计远端主目录…", 13., TEAL));
             }
         }
         if self.disks.busy.is_empty()
@@ -843,6 +843,7 @@ impl Hub {
         let missing = state.missing_alias(entry);
         let problem = saved_target_issue(&state.status, entry);
         let id = s(&entry["id"]);
+        let has_id = !id.is_empty();
         let summary = row()
             .gap(px(10.))
             .min_w_0()
@@ -862,12 +863,22 @@ impl Hub {
                 .min_w_0()
                 .p(px(4.))
                 .child(summary)
-                .child(text("编辑参数 ›", 13., TEAL).flex_shrink_0()),
+                .child(text("编辑 ›", 13., TEAL).flex_shrink_0()),
             );
         } else {
             head = head.child(summary);
         }
-        if idle && !id.is_empty() {
+        if can_edit && !missing && problem.is_none() && has_id {
+            head = head.child(primary(
+                ("disk-remount", i),
+                "重新挂载",
+                cx,
+                move |hub, _, cx| {
+                    hub.disk_request("sshRemount", json!({"historyId":id}), cx);
+                },
+            ));
+        }
+        if idle && has_id {
             let item = entry.clone();
             head = head.child(button(
                 ("disk-forget", i),
@@ -877,13 +888,14 @@ impl Hub {
             ));
         }
         let mut card = surface()
-            .gap(px(6.))
+            .py(px(10.))
+            .gap(px(4.))
             .child(head)
             .child(text(format!("远端  {}", s(&entry["remote"])), 13., QUIET))
             .child(text(format!("本机  {}", s(&entry["target"])), 14., INK))
             .child(text(last_used(entry), 13., QUIET));
         if missing {
-            card = card.child(text("SSH 别名已不存在，请重新选择 SSH 主机。", 13., WARN));
+            card = card.child(text("SSH 别名已失效，请更换主机。", 13., WARN));
         }
         if let Some(issue) = problem {
             card = card.child(text(
@@ -896,26 +908,6 @@ impl Hub {
                 },
             ));
         }
-        if can_edit {
-            let mut actions = row().gap(px(8.)).mt(px(4.));
-            if !missing && problem.is_none() && !id.is_empty() {
-                actions = actions.child(primary(
-                    ("disk-remount", i),
-                    "重新挂载",
-                    cx,
-                    move |hub, _, cx| {
-                        hub.disk_request("sshRemount", json!({"historyId":id}), cx);
-                    },
-                ));
-            }
-            let item = entry.clone();
-            card = card.child(actions.child(button(
-                ("disk-modify", i),
-                "修改后挂载",
-                cx,
-                move |hub, _, cx| hub.edit_disk(Some(&item), cx),
-            )));
-        }
         card
     }
 
@@ -925,7 +917,7 @@ impl Hub {
         let mut head = row().gap(px(12.)).child(icon("devices", 21., TEAL));
         for (kind, key) in [("SSHFS", "available"), ("SMB", "smbAvailable")] {
             if let Some(ready) = status[key].as_bool() {
-                let title = format!("本机 {kind} {}", if ready { "可用" } else { "不可用" });
+                let title = format!("{kind} {}", if ready { "可用" } else { "不可用" });
                 head = head.child(
                     text(title, 15., if ready { TEAL } else { QUIET })
                         .font_weight(FontWeight::BOLD),
@@ -949,14 +941,10 @@ impl Hub {
             card = card.child(text("本机没有空闲盘符。", 13., WARN));
         }
         if status["smbAvailable"] == true {
-            card = card.child(text("SMB 使用系统认证，LANHub 不保存密码。", 13., QUIET));
+            card = card.child(text("SMB 由系统认证，LANHub 不保存密码。", 13., QUIET));
         }
         if disks.can_add() || !disks.rows("mounts").is_empty() {
-            card = card.child(text(
-                "在挂载目录中修改或删除文件，会直接影响远端原件。",
-                13.,
-                QUIET,
-            ));
+            card = card.child(text("修改或删除挂载文件会直接影响远端原件。", 13., QUIET));
         }
         if let Some(info) = status["historyWarning"].as_str().filter(|v| !v.is_empty()) {
             card = card.child(text(info.to_owned(), 13., WARN));
@@ -988,11 +976,9 @@ impl Hub {
             });
         }
         if disks.busy.is_empty() {
-            tabs =
-                tabs.child(spacer())
-                    .child(button("disk-refresh", "刷新", cx, |hub, _, cx| {
-                        hub.enter_disks(cx)
-                    }));
+            tabs = tabs
+                .child(spacer())
+                .child(refresh_button(cx, |hub, _, cx| hub.enter_disks(cx)));
             if disks.can_add() {
                 tabs = tabs.child(primary("disk-add", "新建挂载", cx, |hub, _, cx| {
                     hub.edit_disk(None, cx)
@@ -1022,20 +1008,12 @@ impl Hub {
                     .py(px(9.))
                     .gap(px(3.))
                     .child(
-                        row()
-                            .gap(px(10.))
-                            .child(
-                                action("local-title", cx, |h, _, cx| h.navigate(4, cx))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .justify_start()
-                                    .p(px(4.))
-                                    .child(icon("devices", 21., TEAL))
-                                    .child(strong("本机 · 用户主目录所在卷", 15.)),
-                            )
-                            .child(button("local-analysis", "磁盘分析", cx, |h, _, cx| {
-                                h.navigate(4, cx)
-                            })),
+                        action("local-title", cx, |h, _, cx| h.navigate(4, cx))
+                            .w_full()
+                            .p(px(4.))
+                            .child(icon("devices", 21., TEAL))
+                            .child(strong("本机 · 主目录所在卷", 15.).flex_1())
+                            .child(text("磁盘分析 ›", 13., TEAL)),
                     )
                     .child(self.volume_line("")),
             );
@@ -1049,20 +1027,16 @@ impl Hub {
             let label = if history_selected {
                 "暂无挂载历史。"
             } else if disks.can_add() {
-                "暂无网络磁盘，点击「新建挂载」连接远端目录。"
+                "暂无网络磁盘。"
             } else {
-                "暂无网络磁盘。请检查上方提示后刷新。"
+                "暂无网络磁盘，请检查挂载条件。"
             };
             return body
                 .child(self.disk_status())
                 .child(surface().child(text(label, 14., QUIET)));
         }
         if history_selected {
-            body = body.child(text(
-                "仅手动挂载。重新挂载会沿用原来的主机和目录。",
-                13.,
-                QUIET,
-            ));
+            body = body.child(text("手动挂载，沿用原主机和目录。", 13., QUIET));
         }
         for (i, row) in rows.iter().enumerate() {
             body = body.child(if history_selected {
@@ -1198,18 +1172,14 @@ impl Hub {
         }
         if draft.smb {
             form = form
-                .child(self.field("disk-server", "服务器 · DNS 名称或 IPv4 地址", cx))
-                .child(self.field("disk-share", "共享名", cx))
-                .child(text("只填共享名，不含服务器地址或子目录。", 13., QUIET));
+                .child(self.field("disk-server", "服务器 · DNS 或 IPv4", cx))
+                .child(self.field("disk-share", "共享名 · 不含地址或路径", cx));
         } else {
-            form = form
-                .child(self.disk_aliases(cx))
-                .child(self.field("disk-remote", "远程目录", cx))
-                .child(text(
-                    "使用 ~ 访问主目录，或输入绝对路径，例如 /data 或 /C:/Data。",
-                    13.,
-                    QUIET,
-                ));
+            form = form.child(self.disk_aliases(cx)).child(self.field(
+                "disk-remote",
+                "远程目录 · ~ 或绝对路径（/data、/C:/Data）",
+                cx,
+            ));
         }
         if state.windows() {
             form = form.child(self.disk_drives(cx));
@@ -1218,18 +1188,14 @@ impl Hub {
         } else {
             form = form
                 .child(self.field("disk-target", "本机挂载点", cx))
-                .child(text(
-                    "选择主机后自动填写，也可改为自己可读写的空目录，填写绝对路径。",
-                    13.,
-                    QUIET,
-                ));
+                .child(text("请填写可读写空目录的绝对路径。", 13., QUIET));
         }
         form = form
             .child(text(
                 if draft.smb {
-                    "SMB 使用系统认证。如需登录，请在系统窗口输入凭据。"
+                    "如需 SMB 登录，请在系统窗口输入凭据。"
                 } else {
-                    "请先核对主机指纹，并在「SSH 管理」中测试免密登录。"
+                    "先核对主机指纹，在「SSH 管理」测试免密登录。"
                 },
                 13.,
                 QUIET,
@@ -1243,9 +1209,6 @@ impl Hub {
         let footer = row()
             .justify_end()
             .gap(px(8.))
-            .child(button("disk-cancel", "取消", cx, |hub, _, cx| {
-                hub.close(cx)
-            }))
             .when(can_submit, |r| {
                 r.child(primary("disk-go", "挂载", cx, |hub, _, cx| {
                     hub.mount_disk(cx)

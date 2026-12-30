@@ -69,7 +69,6 @@ struct Snapshot {
 enum Mode {
     Preview,
     Auto,
-    All,
     Single,
     Cleanup,
 }
@@ -460,7 +459,7 @@ impl Analyzer {
     fn stop(&mut self) {
         if let Some(job) = &self.job {
             job.cancel.store(true, Relaxed);
-            if matches!(job.mode, Mode::Auto | Mode::All)
+            if job.mode == Mode::Auto
                 && let Some(result) = &mut self.snapshot
             {
                 result.paused = true;
@@ -835,20 +834,8 @@ impl Hub {
         if mode != Mode::Cleanup {
             state.selected.clear();
         }
-        if matches!(mode, Mode::All | Mode::Single) {
+        if mode == Mode::Single {
             state.invalidate(&path);
-        }
-        if mode == Mode::All
-            && let Some(result) = state.snapshot.as_mut()
-        {
-            result.complete = false;
-            result.paused = false;
-            result.finished.clear();
-            result.data.caches.clear();
-            result.data.largest.clear();
-            result.view.tabs.clear();
-            result.view.tab = 0;
-            result.view.page = 0;
         }
         state.query += 1;
         let query = state.query;
@@ -904,9 +891,6 @@ impl Hub {
                                 }
                                 state.keep_recent(snapshot);
                             } else {
-                                if mode == Mode::All {
-                                    state.recent.clear();
-                                }
                                 state.remember(snapshot);
                                 if mode == Mode::Preview {
                                     h.analyze_visible_directory(cx);
@@ -996,14 +980,19 @@ impl Hub {
 }
 
 fn progress_line(progress: Progress, elapsed: Duration) -> String {
-    format!(
-        "{} 个文件   ·   {} 个目录   ·   {:.1} 秒   ·   跳过 {}   ·   错误 {}",
+    let mut summary = format!(
+        "{} 个文件 · {} 个目录 · {:.1} 秒",
         progress.files,
         progress.dirs,
-        elapsed.as_secs_f64(),
-        progress.skipped,
-        progress.errors
-    )
+        elapsed.as_secs_f64()
+    );
+    if progress.skipped > 0 {
+        summary.push_str(&format!(" · 跳过 {}", progress.skipped));
+    }
+    if progress.errors > 0 {
+        summary.push_str(&format!(" · 错误 {}", progress.errors));
+    }
+    summary
 }
 
 impl Hub {
@@ -1021,11 +1010,7 @@ impl Hub {
                     .truncate(),
             );
         if state.job.is_none() {
-            header = header.child(
-                action("capacity-refresh", cx, |h, _, cx| h.enter_analyzer(cx))
-                    .size(px(30.))
-                    .child(icon("refresh", 17., TEAL)),
-            );
+            header = header.child(refresh_button(cx, |h, _, cx| h.enter_analyzer(cx)));
         }
         let mut panel = surface().gap(px(10.)).child(header);
         if let Some(volume) = state.capacity.filter(|v| v.total > 0) {
@@ -1098,7 +1083,7 @@ impl Hub {
                     if self.analyzer.picking {
                         "选择中…"
                     } else {
-                        "选择其他目录…"
+                        "其他目录…"
                     },
                     cx,
                     |h, _, cx| h.choose_scan(cx),
@@ -1119,14 +1104,7 @@ impl Hub {
                 .child(text("扫描  ›", 14., TEAL)),
             );
         }
-        card.child(
-            text(
-                "仅扫描本机，跳过挂载点和符号链接。扫描不会修改文件。",
-                13.,
-                QUIET,
-            )
-            .mt(px(8.)),
-        )
+        card.child(text("只读扫描，跳过挂载点和符号链接。", 13., QUIET).mt(px(8.)))
     }
 
     fn analysis_job(&self, job: &Job, cx: &mut Context<Self>) -> Div {
@@ -1169,7 +1147,6 @@ impl Hub {
         let progress = result.data.progress;
         let path = result.data.root.clone();
         let refresh = path.clone();
-        let measure = path.clone();
         let state = &self.analyzer;
         let parent = path.parent().map(Path::to_owned);
         let back_is_parent = state
@@ -1200,12 +1177,22 @@ impl Hub {
                     .flex_1()
                     .truncate(),
             )
-            .child(
-                action("reveal-scan", cx, move |_, _, cx| cx.reveal_path(&path))
-                    .px(px(6.))
-                    .py(px(4.))
-                    .child(text("定位", 13., TEAL)),
-            )
+            .child(icon_action(
+                "reveal-scan",
+                "locate",
+                "定位目录",
+                cx,
+                move |_, _, cx| cx.reveal_path(&path),
+            ))
+            .when(state.job.is_none(), |r| {
+                r.child(refresh_button(cx, move |h, _, cx| {
+                    h.analyzer.invalidate(&refresh);
+                    if let Some(current) = &mut h.analyzer.snapshot {
+                        current.dirty = true;
+                    }
+                    h.preview(refresh.clone(), false, cx)
+                }))
+            })
             .child(button(
                 "scan-welcome",
                 if cfg!(windows) {
@@ -1235,51 +1222,31 @@ impl Hub {
                     }))
                 });
             progress_line(job.progress, job.elapsed)
-        } else {
-            let label = if result.complete {
-                meta = meta.child(strong(amount(progress.bytes), 18.)).child(text(
-                    format!("占用  ·  文件大小 {}", amount(progress.apparent)),
-                    13.,
-                    QUIET,
-                ));
-                progress_line(progress, result.elapsed)
-            } else {
-                let count = result.data.children.iter().filter(|e| e.is_dir).count();
-                meta = meta.child(strong(
-                    format!("已统计 {} / {} 个目录", result.finished.len(), count),
-                    15.,
-                ));
-                let previous = result.estimates.len();
-                let status = if previous > 0 {
-                    format!("   ·   {previous} 项历史估算，仅供参考")
-                } else {
-                    "   ·   点击目录进入并自动分析".into()
-                };
-                format!(
-                    "当前层 {} 项   ·   跳过 {}   ·   错误 {}{status}",
-                    result.data.children.len() as u64 + result.data.omitted,
-                    progress.skipped,
-                    progress.errors
-                )
-            };
-            meta = meta.child(spacer()).child(button(
-                "scan-restart",
-                "刷新分析",
-                cx,
-                move |h, _, cx| {
-                    h.analyzer.invalidate(&refresh);
-                    if let Some(current) = &mut h.analyzer.snapshot {
-                        current.dirty = true;
-                    }
-                    h.preview(refresh.clone(), false, cx)
-                },
+        } else if result.complete {
+            meta = meta.child(strong(amount(progress.bytes), 18.)).child(text(
+                format!("占用  ·  文件大小 {}", amount(progress.apparent)),
+                13.,
+                QUIET,
             ));
-            if !result.complete {
-                meta = meta.child(primary("scan-all", "统计全部", cx, move |h, _, cx| {
-                    h.start_analysis(measure.clone(), Mode::All, None, cx)
-                }));
-            }
-            label
+            progress_line(progress, result.elapsed)
+        } else {
+            let count = result.data.children.iter().filter(|e| e.is_dir).count();
+            meta = meta.child(strong(
+                format!("已统计 {} / {} 个目录", result.finished.len(), count),
+                15.,
+            ));
+            let previous = result.estimates.len();
+            let status = if previous > 0 {
+                format!("   ·   {previous} 项历史估算，仅供参考")
+            } else {
+                "".into()
+            };
+            format!(
+                "当前层 {} 项   ·   跳过 {}   ·   错误 {}{status}",
+                result.data.children.len() as u64 + result.data.omitted,
+                progress.skipped,
+                progress.errors
+            )
         };
         surface()
             .py(px(12.))
@@ -1287,17 +1254,14 @@ impl Hub {
             .child(header)
             .child(meta)
             .when(result.dirty, |v| {
-                v.child(text(
-                    "子目录已更新，当前快照已过期。请刷新分析后再清理。",
-                    13.,
-                    WARNING,
-                ))
+                v.child(text("结果已过期，请刷新后再清理。", 13., WARNING))
             })
             .when(progress.untracked > 0, |v| {
                 v.child(text(
-                "部分统计 · 硬链接未能全部去重，显示值可能偏高。请进入较小目录重新统计后再清理。",
-                13., WARNING,
-            ))
+                    "硬链接未完全去重，占用可能偏高。请缩小范围再清理。",
+                    13.,
+                    WARNING,
+                ))
             })
             .child(
                 row()
@@ -1335,7 +1299,7 @@ impl Hub {
             })
     }
 
-    fn selection_bar(&self, cx: &mut Context<Self>, id: usize) -> Div {
+    fn selection_bar(&self, cx: &mut Context<Self>) -> Div {
         let entries = &self.analyzer.selected;
         let bytes = entries.iter().fold(0u64, |b, e| b.saturating_add(e.bytes));
         let only_caches = entries.iter().all(cleanup::can_purge);
@@ -1353,16 +1317,16 @@ impl Hub {
             ))
             .child(spacer())
             .child(
-                action(("unselect", id), cx, |h, _, _| h.analyzer.selected.clear())
+                action("unselect", cx, |h, _, _| h.analyzer.selected.clear())
                     .p(px(7.))
                     .child(text("取消选择", 13., TEAL)),
             )
-            .child(button(("trash", id), "移入回收站", cx, |h, _, cx| {
+            .child(button("trash", "移入回收站", cx, |h, _, cx| {
                 h.confirm_cleanup(false, cx)
             }))
             .when(only_caches, |v| {
                 v.child(
-                    action(("purge", id), cx, |h, _, cx| h.confirm_cleanup(true, cx))
+                    action("purge", cx, |h, _, cx| h.confirm_cleanup(true, cx))
                         .px(px(10.))
                         .h(px(34.))
                         .bg(rgb(0xffede3))
@@ -1430,7 +1394,7 @@ impl Hub {
             "正在统计本目录…".to_owned()
         } else if !computed {
             hint.map(|h| h.label())
-                .unwrap_or_else(|| "待统计   ·   点击进入并自动分析".to_owned())
+                .unwrap_or_else(|| "待统计".to_owned())
         } else if entry.errors > 0 {
             format!("部分统计   ·   {} 项读取失败", entry.errors)
         } else if entry.kind != CacheKind::None {
@@ -1445,8 +1409,14 @@ impl Hub {
                 entry.files,
                 entry.dirs.saturating_sub(1)
             )
+        } else if result.view.tab == 0 {
+            String::new()
         } else {
-            compact(&entry.path, 62)
+            entry
+                .path
+                .parent()
+                .map(|path| compact(path, 62))
+                .unwrap_or_default()
         };
         let title = column()
             .min_w_0()
@@ -1457,7 +1427,9 @@ impl Hub {
                     .font_weight(FontWeight::MEDIUM)
                     .truncate(),
             )
-            .child(text(detail, 12., QUIET).truncate());
+            .when(!detail.is_empty(), |v| {
+                v.child(text(detail, 12., QUIET).truncate())
+            });
         let entry_dir = entry.is_dir;
         let target = entry.path.clone();
         let reveal = entry.path.clone();
@@ -1552,12 +1524,15 @@ impl Hub {
                     },
                 ))
             })
-            .child(
-                action(("locate", idx), cx, move |_, _, cx| cx.reveal_path(&reveal))
-                    .px(px(7.))
-                    .h(px(30.))
-                    .child(text("定位", 13., TEAL)),
-            )
+            .when(entry_dir, |r| {
+                r.child(icon_action(
+                    ("locate", idx),
+                    "locate",
+                    "定位目录",
+                    cx,
+                    move |_, _, cx| cx.reveal_path(&reveal),
+                ))
+            })
     }
 }
 
@@ -1622,37 +1597,27 @@ impl Hub {
             .h(px(31.))
             .child(text(if reverse { "占用 ↑" } else { "占用 ↓" }, 13., TEAL)),
         );
-        let guide = match result.view.tab {
-            0 if result.data.omitted > 0 => format!(
-                "本层仅筛选已列出的 {} 项，另有 {} 项未显示。分析完成后按占用排名。",
-                rows.len(),
-                result.data.omitted
-            ),
-            0 if self.analyzer.job.is_some() => {
-                "正在后台统计。点击子目录可直接切换到下一层分析。".into()
-            }
-            0 if !result.complete => {
-                "待统计目录不计为零。完成统计后可查看大文件和可清理缓存。".into()
-            }
-            0 => "点击子目录自动分析下一层，点击文件定位。可勾选主目录内的文件和缓存。".into(),
-            _ if self.analyzer.job.is_some() => "正在分析当前目录，完成后将更新列表。".into(),
-            _ if !result.complete => {
-                "仅含已统计的项目。点击「统计全部」获取整个目录的结果。".into()
-            }
-            1 => "列出占用最多的 100 个文件。普通文件只能移入回收站。".into(),
-            _ => "Rust 构建目录仅可移入回收站。清理缓存前会再次核验内容。".into(),
-        };
-        let mut card = surface()
-            .gap(px(6.))
-            .child(tabs)
-            .child(text(guide, 13., QUIET));
+        let mut card = surface().gap(px(6.)).child(tabs);
+        if result.view.tab == 0 && result.data.omitted > 0 {
+            card = card.child(text(
+                format!(
+                    "仅列出前 {} 项，另有 {} 项未显示",
+                    rows.len(),
+                    result.data.omitted
+                ),
+                13.,
+                QUIET,
+            ));
+        } else if !result.complete && self.analyzer.job.is_none() && count > 0 {
+            card = card.child(text("统计未完成，刷新可重新分析。", 13., QUIET));
+        }
         if !self.analyzer.selected.is_empty() {
-            card = card.child(self.selection_bar(cx, 0));
+            card = card.child(self.selection_bar(cx));
         }
         if count == 0 {
             let label = match result.view.tab {
                 1 | 2 if !result.complete => "当前层尚未完整统计。",
-                0 if filtered.is_some() => "本层已列出的项目中没有匹配的名称。",
+                0 if filtered.is_some() => "没有匹配项",
                 0 => "目录为空，或没有可读取的项目。",
                 1 => "没有可列出的文件。",
                 _ => "此位置没有识别到可清理的缓存。",
@@ -1667,8 +1632,8 @@ impl Hub {
             items = items.child(self.usage_row(&rows[idx], idx, result, &home, cx));
         }
         card = card.child(items.flex_shrink_0());
-        if !self.analyzer.selected.is_empty() && limit - start > 5 {
-            card = card.child(self.selection_bar(cx, 1));
+        if pages == 1 {
+            return card;
         }
         card.child(
             row()
@@ -1718,12 +1683,9 @@ impl Hub {
                     .when(
                         state.snapshot.is_none() && state.attempted.is_absolute(),
                         |v| {
-                            v.child(button(
-                                "analysis-repeat",
-                                "重新扫描",
-                                cx,
-                                move |h, _, cx| h.scan_path(path.clone(), cx),
-                            ))
+                            v.child(button("analysis-repeat", "重试", cx, move |h, _, cx| {
+                                h.scan_path(path.clone(), cx)
+                            }))
                         },
                     )
                     .child(

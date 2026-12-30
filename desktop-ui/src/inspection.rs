@@ -5,7 +5,7 @@ use super::*;
 impl Hub {
     pub(super) fn check_inbox(&mut self, device: &Value, cx: &mut Context<Self>) {
         self.selected = device.clone();
-        self.begin("inspect-检查接收目录与空间", cx);
+        self.begin("inspect-接收目录空间", cx);
         let epoch = self.epoch;
         self.call(
             "inspectInbox",
@@ -23,33 +23,27 @@ impl Hub {
         let device = self.selected.clone();
         let mut panel = column().gap(px(14.)).child(strong(s(&device["name"]), 16.));
         match self.inspection.as_ref() {
-            None => return panel.child(text("正在通过 SFTP 检查接收目录…", 14., TEAL)),
+            None => return panel.child(text("正在检查…", 14., TEAL)),
             Some(Err(error)) => panel = panel.child(text(error.clone(), 14., 0xb33730)),
             Some(Ok(report)) => {
                 let exists = report["exists"] == true;
                 panel = panel
                     .child(text(
                         format!(
-                            "{}   ·   SFTP 已连接   ·   握手 {} ms",
+                            "{} · SFTP 握手 {} ms",
                             s(&report["endpoint"]),
                             report["handshakeMs"]
                         ),
                         14.,
                         TEAL,
                     ))
-                    .child(text(
-                        if exists {
-                            "接收目录已存在"
-                        } else {
-                            "接收目录尚未创建，发送时将尝试创建"
-                        },
-                        14.,
-                        INK,
-                    ))
-                    .child(text(s(&report["path"]), 14., QUIET));
+                    .child(text(s(&report["path"]), 14., INK));
                 if !exists {
                     panel = panel.child(text(
-                        format!("按已有父目录估算空间  ·  {}", s(&report["volumePath"])),
+                        format!(
+                            "发送时将尝试创建目录。按父目录 {} 估算空间。",
+                            s(&report["volumePath"])
+                        ),
                         13.,
                         QUIET,
                     ));
@@ -93,7 +87,7 @@ impl Hub {
                     ));
                 }
                 panel = panel.child(text(
-                    "只读检查，不验证写入权限。可用空间以所在文件系统为准，账号配额可能更低。",
+                    "只读检查，未验证写入权限。账号配额可能低于磁盘可用空间。",
                     13.,
                     QUIET,
                 ));
@@ -108,12 +102,9 @@ impl Hub {
             row()
                 .gap(px(10.))
                 .justify_end()
-                .child(button(
-                    "retry-inspection",
-                    "重新检查",
-                    cx,
-                    move |h, _, cx| h.check_inbox(&device, cx),
-                ))
+                .child(button("retry-inspection", "刷新", cx, move |h, _, cx| {
+                    h.check_inbox(&device, cx)
+                }))
                 .when(can_browse, |v| {
                     v.child(primary(
                         "browse-checked",

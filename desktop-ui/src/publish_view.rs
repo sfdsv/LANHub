@@ -151,7 +151,7 @@ impl Hub {
         if self.browser.has_selection() {
             self.confirm(
                 "退出发布预览？",
-                "退出会清空已勾选的项目，不会上传任何文件。",
+                "退出将清空选择，不会上传文件。",
                 cx,
                 leave,
             );
@@ -203,7 +203,7 @@ impl Hub {
             return;
         }
         let summary = format!(
-            "{} · {}\n{}\n→ {}\n共 {} 个文件，{}。将保留目录层级，只新增文件。请核对所选内容，取消时已发布的文件会保留。",
+            "{} · {}\n{}\n→ {}\n请核对所选 {} 个文件（{}）。仅新增，保留目录结构。取消后已发布的文件仍会保留。",
             site.name,
             account(site),
             plan.local.display(),
@@ -382,7 +382,7 @@ impl Publication {
                         }))
                         .child(button(
                             "compare-back",
-                            "返回远程目录",
+                            "返回目录",
                             cx,
                             |h, _, cx| h.leave_publication(false, cx),
                         ))
@@ -416,7 +416,7 @@ impl Publication {
                 )
                 .child(text(
                     format!(
-                        "已检查 {} 项   ·   已发布 {} 项   ·   跳过 {} 项   ·   {}",
+                        "检查 {}  ·  发布 {}  ·  跳过 {}  ·  {}",
                         p.checked,
                         p.committed,
                         p.skipped,
@@ -478,7 +478,7 @@ impl Publication {
                     INK,
                 ))
                 .when(sel.tab == 0 && !sel.visible().is_empty(), |r| {
-                    r.child(button("publish-page", "选中本页", cx, |h, _, _| {
+                    r.child(button("publish-page", "选本页", cx, |h, _, _| {
                         if let Some(v) = &mut h.browser.publication
                             && let Some(plan) = &v.plan
                         {
@@ -488,7 +488,7 @@ impl Publication {
                                 .iter()
                                 .any(|&i| !v.selection.checked[i])
                             {
-                                h.note = "已跳过以点开头的文件和目录，请按需逐项选择。".into();
+                                h.note = "以点开头的文件和目录需手动勾选。".into();
                             }
                         }
                     }))
@@ -503,12 +503,9 @@ impl Publication {
                     }))
                 })
                 .when(sel.count > 0, |r| {
-                    r.child(primary(
-                        "publish-selection",
-                        "确认发布",
-                        cx,
-                        |h, _, cx| h.confirm_publish(cx),
-                    ))
+                    r.child(primary("publish-selection", "发布…", cx, |h, _, cx| {
+                        h.confirm_publish(cx)
+                    }))
                 });
         }
         if pages > 1 {
@@ -532,10 +529,16 @@ impl Publication {
             body = body.child(nav);
         }
         if sel.visible().is_empty() {
-            return body.child(surface().child(text("此分类没有文件", 14., QUIET)));
+            return body.child(surface().child(text("暂无文件", 14., QUIET)));
         }
         let mut card = surface().gap(px(5.));
-        for &i in sel.visible() {
+        let visible = sel.visible();
+        let detail = &plan.rows[visible[0]].detail;
+        let shared = visible.len() > 1 && visible.iter().all(|&i| &plan.rows[i].detail == detail);
+        if shared {
+            card = card.child(text(detail.clone(), 13., FILTERS[sel.tab].2));
+        }
+        for &i in visible {
             let item = &plan.rows[i];
             let expanded = sel.expanded == Some(i);
             let label = strong(item.path.clone(), 14.);
@@ -560,7 +563,9 @@ impl Publication {
                             .min_w_0()
                             .flex_1()
                             .child(if expanded { label } else { label.truncate() })
-                            .child(text(item.detail.clone(), 13., FILTERS[sel.tab].2)),
+                            .when(!shared, |v| {
+                                v.child(text(item.detail.clone(), 13., FILTERS[sel.tab].2))
+                            }),
                     ),
                 )
                 .child(text(size_label(item.bytes), 13., QUIET));
@@ -572,11 +577,22 @@ impl Publication {
                         v.selection.toggle(&plan.rows, i);
                     }
                 };
-                line = if sel.checked[i] {
-                    line.child(primary(("deselect", i), "已选择", cx, click))
-                } else {
-                    line.child(button(("select", i), "选择", cx, click))
-                };
+                let checked = sel.checked[i];
+                line = line.child(
+                    action(("select", i), cx, click)
+                        .size(px(32.))
+                        .flex_shrink_0()
+                        .child(
+                            row()
+                                .size(px(17.))
+                                .rounded(px(4.))
+                                .justify_center()
+                                .border_1()
+                                .border_color(rgb(if checked { TEAL } else { 0x9babb2 }))
+                                .bg(rgb(if checked { TEAL } else { WHITE }))
+                                .when(checked, |v| v.child(text("✓", 13., WHITE))),
+                        ),
+                );
             }
             card = card.child(line);
         }

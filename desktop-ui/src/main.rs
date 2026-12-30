@@ -430,20 +430,23 @@ impl Hub {
                     .rounded(px(16.))
                     .bg(rgb(WHITE))
                     .shadow_lg()
-                    .child(
-                        row().justify_between().child(strong(title, 20.)).child(
-                            action("close", cx, |h, _, cx| {
-                                if h.confirm_box.is_none() && h.modal.starts_with("editor-") {
-                                    h.dismiss_editor(cx);
-                                } else {
-                                    h.browse(gpui::NavigationDirection::Back, cx)
-                                }
-                            })
-                            .w(px(32.))
-                            .h(px(32.))
-                            .child(text("×", 22., QUIET)),
-                        ),
-                    )
+                    .child(row().justify_between().child(strong(title, 20.)).when(
+                        self.confirm_box.is_none(),
+                        |header| {
+                            header.child(
+                                action("close", cx, |h, _, cx| {
+                                    if h.modal.starts_with("editor-") {
+                                        h.dismiss_editor(cx);
+                                    } else {
+                                        h.browse(gpui::NavigationDirection::Back, cx)
+                                    }
+                                })
+                                .w(px(32.))
+                                .h(px(32.))
+                                .child(text("×", 22., QUIET)),
+                            )
+                        },
+                    ))
                     .child(
                         column()
                             .id(SharedString::from(key))

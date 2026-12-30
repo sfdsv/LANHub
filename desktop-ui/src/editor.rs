@@ -529,8 +529,9 @@ impl Hub {
                             line = line.child(label);
                         }
                         Some(line.when(remote, |r| {
-                            r.child(button(
+                            r.child(icon_action(
                                 ("copy-path", i),
+                                "copy",
                                 "复制路径",
                                 cx,
                                 move |h, _, cx| {
@@ -573,11 +574,12 @@ impl Hub {
             row()
                 .items_end()
                 .gap(px(10.))
-                .child(column().flex_1().min_w_0().child(self.field(
-                    "host",
-                    "SSH 目标 · 主机别名或地址",
-                    cx,
-                )))
+                .child(
+                    column()
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.field("host", "SSH 别名或地址", cx)),
+                )
                 .child(button(
                     "aliases",
                     if e.choosing_alias {
@@ -595,8 +597,7 @@ impl Hub {
         );
         if e.choosing_alias {
             if e.aliases.is_empty() {
-                content =
-                    content.child(text("尚无可用 SSH 别名，可直接输入主机地址。", 13., QUIET));
+                content = content.child(text("暂无别名，请输入主机地址。", 13., QUIET));
             } else {
                 content = content.child(
                     gpui::uniform_list(
@@ -664,11 +665,7 @@ impl Hub {
             .gap(px(7.))
             .child(strong("剪贴板同步", 15.))
             .child(spacer());
-        for (key, label) in [
-            ("both", "双向同步"),
-            ("send", "仅发送"),
-            ("receive", "仅接收"),
-        ] {
+        for (key, label) in [("both", "双向"), ("send", "仅发送"), ("receive", "仅接收")] {
             let selected = e.grants["direction"] == key;
             directions = directions.child(
                 action(
@@ -703,7 +700,7 @@ impl Hub {
             .child(
                 row()
                     .gap(px(19.))
-                    .child(self.editor_grant("text", "文字与代码", cx))
+                    .child(self.editor_grant("text", "文本", cx))
                     .child(self.editor_grant("image", "图片", cx))
                     .child(self.editor_grant("reconnect", "自动重连", cx)),
             )
@@ -711,7 +708,7 @@ impl Hub {
                 if e.original["paired"] == true {
                     format!("已配对端点  {}", s(&e.original["endpoint"]))
                 } else {
-                    "保存后可在设备菜单中配对。导入 SSH 目标不会自动开启剪贴板同步。".into()
+                    "导入 SSH 不会开启同步，保存后需另行配对。".into()
                 },
                 13.,
                 QUIET,
@@ -727,20 +724,22 @@ impl Hub {
                 .child(strong(format!("发送到  {}", s(&task["target"])), 15.))
                 .child(self.directory_listing(cx))
                 .child(self.editor_feedback())
-                .child(
-                    row()
-                        .justify_end()
-                        .gap(px(10.))
-                        .when(e.failed, |r| {
-                            r.child(button(
-                                "retry-directory",
-                                "返回发送目录",
-                                cx,
-                                move |h, _, cx| h.read_directory(initial.clone(), None, cx),
-                            ))
-                        })
-                        .child(button("close-remote", "关闭", cx, |h, _, cx| h.close(cx))),
-                );
+                .when(e.failed, |v| {
+                    v.child(row().justify_end().child(button(
+                        "retry-directory",
+                        "返回发送目录",
+                        cx,
+                        move |h, _, cx| h.read_directory(initial.clone(), None, cx),
+                    )))
+                })
+                .when(e.busy.is_some(), |v| {
+                    v.child(row().justify_end().child(button(
+                        "close-remote",
+                        "停止等待",
+                        cx,
+                        |h, _, cx| h.close(cx),
+                    )))
+                });
         }
         let mut buttons = row().gap(px(10.));
         if !e.only_folder {
@@ -754,7 +753,7 @@ impl Hub {
         } else {
             buttons = buttons.child(button(
                 "default-folder",
-                "使用 SFTP 默认目录",
+                "恢复默认目录",
                 cx,
                 |h, _, cx| h.select_folder("~/LANHub".into(), cx),
             ));
@@ -766,7 +765,7 @@ impl Hub {
             .child(if e.only_folder {
                 text(
                     format!(
-                        "发送到「{}」时，右键菜单和应用内发送都使用此目录。已传输的文件不会移动。",
+                        "「{}」后续接收的文件将存入此目录，原有文件不移动。",
                         s(&e.original["name"])
                     ),
                     14.,
@@ -789,7 +788,7 @@ impl Hub {
                     })),
             )
             .child(text(
-                "可填写 ~/LANHub 或 D:/LANHub。发送或测试写入时会创建缺失的目录。",
+                "例如 ~/LANHub 或 D:/LANHub。发送和测试写入会创建缺失的目录。",
                 13.,
                 QUIET,
             ))
@@ -803,9 +802,13 @@ impl Hub {
                 row()
                     .gap(px(10.))
                     .justify_end()
-                    .when(e.busy != Some("save"), |r| {
-                        r.child(button("cancel-editor", "取消", cx, |h, _, cx| {
-                            h.close(cx)
+                    .when(e.busy.is_some() && e.busy != Some("save"), |r| {
+                        r.child(button("cancel-editor", "停止等待", cx, |h, _, cx| {
+                            if h.editor_changed(cx) {
+                                h.confirm_leave(cx)
+                            } else {
+                                h.close(cx)
+                            }
                         }))
                     })
                     .when(e.busy.is_none(), |r| {
