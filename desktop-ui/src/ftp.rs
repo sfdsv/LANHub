@@ -21,6 +21,7 @@ pub struct Site<'a> {
 
 const MAX_LIST: usize = 8 * 1024 * 1024;
 type Entry = (String, bool, u64);
+type ListedEntry = (String, bool, Option<u64>);
 
 #[derive(Clone, Copy)]
 enum Operation<'a> {
@@ -255,10 +256,10 @@ fn run(
     result
 }
 
-fn mlsd(line: &str) -> Option<Entry> {
+fn mlsd(line: &str) -> Option<ListedEntry> {
     let (facts, name) = line.split_once(' ')?;
     let mut directory = None;
-    let mut size = 0;
+    let mut size = None;
     for fact in facts.split(';').filter(|s| !s.is_empty()) {
         let (key, value) = fact.split_once('=')?;
         if key.eq_ignore_ascii_case("type") {
@@ -268,7 +269,7 @@ fn mlsd(line: &str) -> Option<Entry> {
                 _ => return None,
             });
         } else if key.eq_ignore_ascii_case("size") {
-            size = value.parse().ok()?;
+            size = Some(value.parse().ok()?);
         }
     }
     Some((name.into(), directory?, size))
@@ -282,7 +283,7 @@ fn token<'a>(line: &mut &'a str) -> Option<&'a str> {
     Some(token)
 }
 
-fn legacy(mut line: &str) -> Option<Entry> {
+fn legacy(mut line: &str) -> Option<ListedEntry> {
     let first = token(&mut line)?;
     if first.starts_with(['d', '-']) && first.len() >= 10 {
         // Skip the link count, owner and group.
@@ -294,7 +295,7 @@ fn legacy(mut line: &str) -> Option<Entry> {
         for _ in 0..3 {
             token(&mut line)?;
         }
-        return Some((line.into(), first.starts_with('d'), size));
+        return Some((line.into(), first.starts_with('d'), Some(size)));
     }
     if first.bytes().next()?.is_ascii_digit() && first.contains(['-', '/']) {
         let time = token(&mut line)?;
@@ -307,33 +308,69 @@ fn legacy(mut line: &str) -> Option<Entry> {
         }
         let directory = field.eq_ignore_ascii_case("<dir>");
         let size = if directory { 0 } else { field.parse().ok()? };
-        return Some((line.trim_start_matches([' ', '\t']).into(), directory, size));
+        return Some((
+            line.trim_start_matches([' ', '\t']).into(),
+            directory,
+            Some(size),
+        ));
     }
     None
 }
 
-fn parse_list(bytes: &[u8], modern: bool, cancel: &AtomicBool) -> Result<Vec<Entry>> {
+/// A browser can ignore entries it cannot render. An incremental preview must
+/// distinguish an incomplete listing from evidence that a name is absent.
+pub(super) struct Listing {
+    pub rows: Vec<ListedEntry>,
+    pub complete: bool,
+}
+
+impl Listing {
+    fn browser_rows(self) -> Vec<Entry> {
+        self.rows
+            .into_iter()
+            .map(|(name, dir, size)| (name, dir, size.unwrap_or_default()))
+            .collect()
+    }
+}
+
+fn parse_listing(bytes: &[u8], modern: bool, cancel: &AtomicBool) -> Result<Listing> {
     let raw = std::str::from_utf8(bytes).context("FTP 目录编码无效，请在服务器启用 UTF-8")?;
     let mut result = Vec::new();
+    let mut complete = true;
     for line in raw.lines() {
         check(cancel)?;
         let Some(entry) = (if modern { mlsd(line) } else { legacy(line) }) else {
+            if !line.is_empty()
+                && !(modern && empty_directory(line.as_bytes()))
+                && !(!modern
+                    && line
+                        .strip_prefix("total ")
+                        .is_some_and(|n| n.parse::<u64>().is_ok()))
+            {
+                complete = false;
+            }
             continue;
         };
         let name = &entry.0;
+        if matches!(name.as_str(), "." | "..") {
+            continue;
+        }
         if name.is_empty()
             || name.len() > 4096
-            || matches!(name.as_str(), "." | "..")
             || name.contains(['/', '\\'])
             || name.chars().any(char::is_control)
         {
+            complete = false;
             continue;
         }
         ensure!(result.len() < 50000, "目录超过 50000 项，请指定子目录");
         result.push(entry);
     }
     result.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Ok(result)
+    Ok(Listing {
+        rows: result,
+        complete,
+    })
 }
 
 fn empty_directory(bytes: &[u8]) -> bool {
@@ -352,16 +389,20 @@ fn empty_directory(bytes: &[u8]) -> bool {
     })
 }
 
-pub fn list(site: &Site<'_>, path: &str, cancel: &AtomicBool) -> Result<Vec<Entry>> {
+pub(super) fn listing(site: &Site<'_>, path: &str, cancel: &AtomicBool) -> Result<Listing> {
     if let Some(bytes) = run(site, path, Operation::List("MLSD"), Stdio::piped(), cancel)? {
-        let entries = parse_list(&bytes, true, cancel)?;
-        if !entries.is_empty() || empty_directory(&bytes) {
+        let entries = parse_listing(&bytes, true, cancel)?;
+        if !entries.rows.is_empty() || empty_directory(&bytes) {
             return Ok(entries);
         }
     }
     let data = run(site, path, Operation::List("LIST"), Stdio::piped(), cancel)?
         .context("无法读取目录")?;
-    parse_list(&data, false, cancel)
+    parse_listing(&data, false, cancel)
+}
+
+pub fn list(site: &Site<'_>, path: &str, cancel: &AtomicBool) -> Result<Vec<Entry>> {
+    Ok(listing(site, path, cancel)?.browser_rows())
 }
 
 pub fn upload(site: &Site<'_>, remote: &str, local: &Path, cancel: &AtomicBool) -> Result<()> {
@@ -395,6 +436,22 @@ pub fn download(site: &Site<'_>, remote: &str, local: &Path, cancel: &AtomicBool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_list(bytes: &[u8], modern: bool, cancel: &AtomicBool) -> Result<Vec<Entry>> {
+        Ok(parse_listing(bytes, modern, cancel)?.browser_rows())
+    }
+
+    #[test]
+    fn unknown_types_do_not_imply_remote_absence() -> Result<()> {
+        let flag = AtomicBool::new(false);
+        assert!(!parse_listing(b"type=OS.unix=slink; alias\r\n", true, &flag)?.complete);
+        assert_eq!(
+            parse_listing(b"type=file; unknown\r\n", true, &flag)?.rows[0].2,
+            None
+        );
+        assert!(parse_listing(b"type=cdir; .\r\ntype=file;size=3; ok\r\n", true, &flag)?.complete);
+        Ok(())
+    }
 
     fn site() -> Site<'static> {
         Site {

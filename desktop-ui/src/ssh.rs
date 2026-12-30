@@ -80,6 +80,17 @@ const ADD: &str = "ssh-添加 SSH 主机";
 const ENROLL: &str = "ssh-配置免密登录";
 const SEARCH: &str = "search-ssh";
 
+fn changed_host(host: &Value, field: impl Fn(&str) -> String) -> bool {
+    [
+        ("ssh-alias", "alias"),
+        ("ssh-host", "host"),
+        ("ssh-user", "user"),
+    ]
+    .iter()
+    .any(|&(key, name)| field(key) != s(&host[name]))
+        || field("ssh-port") != host["port"].as_u64().unwrap_or(22).to_string()
+}
+
 #[derive(Default)]
 pub(super) struct SshState {
     hosts: Vec<Value>,
@@ -148,7 +159,9 @@ impl Hub {
     }
 
     pub(super) fn enter_ssh(&mut self, cx: &mut Context<Self>) {
-        self.set(SEARCH, "", cx);
+        if !self.fields.contains_key(SEARCH) {
+            self.set(SEARCH, "", cx);
+        }
         if !self.ssh.busy.is_empty() {
             return;
         }
@@ -196,6 +209,27 @@ impl Hub {
             cx,
         );
         self.ssh.selected = entry;
+    }
+
+    pub(super) fn ssh_dialog_navigation(
+        &mut self,
+        direction: gpui::NavigationDirection,
+        cx: &mut Context<Self>,
+    ) {
+        if direction != gpui::NavigationDirection::Back || !self.ssh.busy.is_empty() {
+            return;
+        }
+        match self.modal {
+            ENROLL => {
+                self.ssh.choose_platform("");
+                self.close(cx);
+            }
+            ADD | EDIT if changed_host(&self.ssh.selected, |key| self.get(key, cx)) => {
+                self.confirm_leave(cx)
+            }
+            ADD | EDIT => self.close(cx),
+            _ => (),
+        }
     }
 
     fn save_host(&mut self, cx: &mut Context<Self>) {
@@ -350,14 +384,14 @@ impl Hub {
         );
         if !windows {
             return card.child(text(
-                "连接对方需要对方开启 SSH 服务。本机只检测了客户端。",
+                "本机只检测客户端。请在对方开启 SSH 服务。",
                 13.,
                 QUIET,
             ));
         }
         if server["running"] != true {
             card = card.child(text(
-                "只有别人需要通过 SSH 或 SFTP 访问本机时才需启用。安装或启动服务须经管理员确认。",
+                "对方通过 SSH 或 SFTP 访问本机时才需启用，须管理员确认。",
                 13.,
                 QUIET,
             ));
@@ -381,17 +415,10 @@ impl Hub {
                             .flex_1()
                             .min_w_0(),
                     )
-                    .child(button(
-                        "copy-host-key",
-                        "复制指纹",
-                        cx,
-                        move |hub, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                fingerprint.clone(),
-                            ));
-                            hub.note = "已复制本机指纹".into();
-                        },
-                    )),
+                    .child(button("copy-host-key", "复制", cx, move |hub, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(fingerprint.clone()));
+                        hub.note = "已复制本机指纹".into();
+                    })),
             );
         }
         card
@@ -404,22 +431,49 @@ impl Hub {
         let label = if managed {
             "LANHub 托管"
         } else {
-            "SSH 配置 · 只读"
+            "配置只读"
         };
-        let mut header = row()
-            .flex_wrap()
-            .gap(px(10.))
-            .child(icon("terminal", 22., TEAL))
+        let ssh = json!({"host":host["alias"]});
+        let details = column()
+            .min_w_0()
+            .flex_1()
             .child(
-                column()
-                    .min_w(px(208.))
-                    .flex_1()
-                    .child(strong(alias.clone(), 16.).truncate())
-                    .when(!detail.is_empty(), |col| {
-                        col.child(text(detail, 13., QUIET).truncate())
-                    })
-                    .child(text(label, 13., if managed { TEAL } else { QUIET })),
-            );
+                row()
+                    .gap(px(8.))
+                    .child(strong(alias.clone(), 16.).min_w_0().truncate())
+                    .child(text(label, 13., if managed { TEAL } else { QUIET }).flex_shrink_0()),
+            )
+            .when(!detail.is_empty(), |col| {
+                col.child(text(detail, 13., QUIET).truncate())
+            });
+        let target = ssh.clone();
+        let heading = action(("browse-host", i), cx, move |hub, _, cx| {
+            hub.open_sftp(target.clone(), cx)
+        })
+        .flex_1()
+        .min_w(px(240.))
+        .p(px(5.))
+        .child(icon("server", 22., TEAL))
+        .child(details)
+        .child(text("SFTP 浏览 ›", 13., TEAL).flex_shrink_0());
+        let sftp = ssh.clone();
+        let header = row()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(heading)
+            .child(button(
+                ("ssh-shell", i),
+                "SSH 终端",
+                cx,
+                move |hub, _, cx| hub.open_terminal(terminal::Client::Ssh, &ssh, cx),
+            ))
+            .child(button(
+                ("sftp-shell", i),
+                "SFTP 终端",
+                cx,
+                move |hub, _, cx| hub.open_terminal(terminal::Client::Sftp, &sftp, cx),
+            ));
+        let mut card = surface().py(px(10.)).gap(px(8.)).child(header);
         if self.ssh.busy.is_empty() {
             let mut actions = row().gap(px(6.)).flex_wrap();
             if managed {
@@ -461,7 +515,7 @@ impl Hub {
                     },
                 ));
             }
-            header = header.child(actions.child(button(
+            card = card.child(actions.child(button(
                 ("import-host", i),
                 "导入设备",
                 cx,
@@ -470,35 +524,7 @@ impl Hub {
                 },
             )));
         }
-        let ssh = json!({"host":host["alias"]});
-        let sftp = ssh.clone();
-        let browse = ssh.clone();
-        surface().gap(px(12.)).child(header).child(
-            row()
-                .flex_wrap()
-                .gap(px(8.))
-                .border_t_1()
-                .border_color(rgb(BORDER))
-                .pt(px(10.))
-                .child(button(
-                    ("ssh-shell", i),
-                    "SSH 终端",
-                    cx,
-                    move |hub, _, cx| hub.open_terminal(terminal::Client::Ssh, &ssh, cx),
-                ))
-                .child(button(
-                    ("sftp-files", i),
-                    "SFTP 浏览",
-                    cx,
-                    move |hub, _, cx| hub.open_sftp(browse.clone(), cx),
-                ))
-                .child(button(
-                    ("sftp-shell", i),
-                    "SFTP 终端",
-                    cx,
-                    move |hub, _, cx| hub.open_terminal(terminal::Client::Sftp, &sftp, cx),
-                )),
-        )
+        card
     }
 
     pub(super) fn ssh_page(&self, cx: &mut Context<Self>) -> Div {
@@ -519,15 +545,10 @@ impl Hub {
                     }))
                 })
                 .when(self.ssh.busy.is_empty(), |r| {
-                    r.child(button("ssh-refresh", "刷新", cx, |hub, _, cx| {
-                        hub.enter_ssh(cx)
-                    }))
-                    .child(primary(
-                        "ssh-add",
-                        "添加主机",
-                        cx,
-                        |hub, _, cx| hub.edit_host(None, cx),
-                    ))
+                    r.child(refresh_button(cx, |hub, _, cx| hub.enter_ssh(cx)))
+                        .child(primary("ssh-add", "添加主机", cx, |hub, _, cx| {
+                            hub.edit_host(None, cx)
+                        }))
                 }),
         );
         if !self.ssh.busy.is_empty() {
@@ -548,11 +569,13 @@ impl Hub {
             .iter()
             .filter(|host| matches_query(host, &query))
             .collect::<Vec<_>>();
-        body = body.child(text(format!("SSH 主机  ·  {}", hosts.len()), 13., QUIET));
+        if !hosts.is_empty() {
+            body = body.child(text(format!("{} 台主机", hosts.len()), 13., QUIET));
+        }
         if hosts.is_empty() && self.ssh.busy.is_empty() {
             body = body.child(surface().child(text(
                 if query.is_empty() {
-                    "添加主机或在 SSH 配置中定义别名，然后刷新列表。"
+                    "暂无主机，可添加或刷新 SSH 配置。"
                 } else {
                     "没有匹配的主机。"
                 },
@@ -569,12 +592,7 @@ impl Hub {
     pub(super) fn ssh_dialog(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.ssh;
         let mut form = column().gap(px(14.)).flex_shrink_0();
-        let mut footer = row().justify_end().gap(px(8.)).child(button(
-            "ssh-cancel",
-            "取消",
-            cx,
-            |hub, _, cx| hub.close(cx),
-        ));
+        let mut footer = row().justify_end().gap(px(8.));
         if self.modal == ENROLL {
             let host = &state.selected;
             let mut choices = row().gap(px(8.));
@@ -596,9 +614,9 @@ impl Hub {
                 .child(strong(format!("{}  ·  {}",s(&host["alias"]),address(host)),16.))
                 .child(text("选择目标系统",13.,QUIET))
                 .child(choices)
-                .child(text("只为上面的账号配置 SSH 登录，可使用该账号已有的权限。已能免密时不会添加新密钥。",14.,INK))
-                .child(text("首次安装公钥时可能打开系统 SSH 窗口。先与对方核对 SHA256 指纹，再按提示输入一次密码。若已知指纹变化，请停止操作并向对方核实。",14.,INK))
-                .child(text("专用私钥不设口令，仅保存在本机用户的 .ssh 目录。原有密码登录设置保持不变。",13.,QUIET));
+                .child(text("免密登录沿用该账号权限。已能免密时不新增密钥。",14.,INK))
+                .child(text("首次安装公钥时，先与对方核对 SHA256 指纹，再在 SSH 窗口输入密码。指纹变化请停止并核实。",14.,INK))
+                .child(text("无口令私钥仅保存在本机 ~/.ssh。密码登录设置不变。",13.,QUIET));
             if state.platform == "windows" {
                 form = form.child(
                     row()
@@ -656,7 +674,7 @@ impl Hub {
                         .child(div().w(px(126.)).child(self.field("ssh-port", "端口", cx))),
                 )
                 .child(text(
-                    "保存到本机 SSH 配置，供 LANHub 和其他 SSH 客户端使用。文件发送需另行授权。",
+                    "写入本机 SSH 配置，其他 SSH 客户端也可用。文件发送需另行授权。",
                     13.,
                     QUIET,
                 ));
@@ -675,6 +693,34 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn back_protects_only_edited_ssh_fields() {
+        let empty = |key: &str| {
+            if key == "ssh-port" {
+                "22".into()
+            } else {
+                String::new()
+            }
+        };
+        assert!(!changed_host(&Value::Null, empty));
+        let host = json!({"alias":"lab","host":"host.test","user":"dev","port":2222});
+        let values = |key: &str| match key {
+            "ssh-alias" => "lab".to_string(),
+            "ssh-host" => "host.test".to_string(),
+            "ssh-user" => "dev".to_string(),
+            "ssh-port" => "2222".to_string(),
+            _ => unreachable!(),
+        };
+        assert!(!changed_host(&host, values));
+        for edited in ["ssh-alias", "ssh-host", "ssh-user", "ssh-port"] {
+            assert!(changed_host(&host, |key| if key == edited {
+                String::new()
+            } else {
+                values(key)
+            }));
+        }
+    }
 
     #[test]
     fn manual_aliases_only_allow_filter_and_import() {

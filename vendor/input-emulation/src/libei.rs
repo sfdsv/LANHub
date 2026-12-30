@@ -1,4 +1,4 @@
-use futures::{StreamExt, future};
+use futures::{future, StreamExt};
 use std::{
     env, fs, io,
     os::{
@@ -7,28 +7,28 @@ use std::{
     },
     path::PathBuf,
     sync::{
-        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{Interest, unix::AsyncFd},
+    io::{unix::AsyncFd, Interest},
     sync::Notify,
     task::JoinHandle,
     time::Instant,
 };
 
 use ashpd::desktop::{
-    PersistMode, Session,
     remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions},
+    PersistMode, Session,
 };
 use async_trait::async_trait;
 
 use reis::{
     ei::{
-        self, Button, Keyboard, Pointer, Scroll, button::ButtonState, handshake::ContextType,
-        keyboard::KeyState,
+        self, button::ButtonState, handshake::ContextType, keyboard::KeyState, Button, Keyboard,
+        Pointer, Scroll,
     },
     event::{self, Connection, DeviceCapability, DeviceEvent, EiEvent, SeatEvent},
     tokio::EiConvertEventStream,
@@ -36,9 +36,9 @@ use reis::{
 
 use input_event::{Event, KeyboardEvent, PointerEvent};
 
-use crate::{WindowIdentifier, error::EmulationError};
+use crate::{error::EmulationError, WindowIdentifier};
 
-use super::{Emulation, EmulationHandle, error::LibeiEmulationCreationError};
+use super::{error::LibeiEmulationCreationError, Emulation, EmulationHandle};
 
 #[derive(Clone, Default)]
 struct Devices {
@@ -582,11 +582,9 @@ mod tests {
         tokio::pin!(flush);
 
         // The peer is not reading, so nothing completes and nothing fails.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut flush)
-                .await
-                .is_err()
-        );
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut flush)
+            .await
+            .is_err());
 
         socket.peer.set_nonblocking(true).unwrap();
         let mut peer = tokio::net::UnixStream::from_std(socket.peer).unwrap();

@@ -180,7 +180,7 @@ pub fn store(data: &Summary, parent: Option<&Entry>) {
     let when = now();
     // An inaccessible subtree must not invalidate all its readable siblings.
     for e in data.children.iter().filter(|e| e.is_dir) {
-        if e.errors > 0 {
+        if e.errors > 0 || e.approximate || data.progress.untracked > 0 {
             store.sizes.remove(&store.key(e));
             continue;
         }
@@ -192,14 +192,18 @@ pub fn store(data: &Summary, parent: Option<&Entry>) {
             },
         );
     }
-    if let Some(e) = parent.filter(|e| e.path == data.root && data.progress.errors == 0) {
-        store.sizes.insert(
-            store.key(e),
-            Estimate {
-                bytes: data.progress.bytes,
-                when,
-            },
-        );
+    if let Some(e) = parent.filter(|e| e.path == data.root) {
+        if data.progress.errors > 0 || data.progress.untracked > 0 {
+            store.sizes.remove(&store.key(e));
+        } else {
+            store.sizes.insert(
+                store.key(e),
+                Estimate {
+                    bytes: data.progress.bytes,
+                    when,
+                },
+            );
+        }
     }
     let _ = store.save(&path);
 }

@@ -123,11 +123,21 @@ impl Table {
     pub fn owned<'a>(&self, m: &Mount, record: &'a Value) -> Option<&'a str> {
         let source = record["source"].as_str()?;
         let nonce = record["nonce"].as_str()?;
+        let mut expected = m.record(&self.boot, source, nonce);
+        // Legacy records contained only the kernel identity. Endpoint metadata
+        // is optional so an active mount survives an application upgrade.
+        if let Some(value) = record.get("endpointDigest") {
+            let digest = value.as_str()?;
+            if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            expected["endpointDigest"] = value.clone();
+        }
         if self.unique(&m.target)? == m
             && records::identifier(nonce)
             && m.marker()? == label(nonce, source, &m.target)
             && records::printable(source)
-            && record == &m.record(&self.boot, source, nonce)
+            && record == &expected
         {
             Some(source)
         } else {

@@ -94,6 +94,18 @@ pub(super) fn lookup(id: &str) -> Result<Entry> {
         .context("挂载历史已变化，请刷新")
 }
 
+/// Older ownership files predate the endpoint field. Never guess when the
+/// same alias, remote path and local target have had several destinations.
+pub(super) fn legacy_digest(spec: &Spec) -> Result<String> {
+    let mut matches = read(Path::new(PATH))?
+        .into_iter()
+        .filter(|e| !e.imported && &e.spec == spec);
+    let digest = matches.next().and_then(|e| e.endpoint_digest);
+    digest
+        .filter(|_| matches.next().is_none())
+        .context("无法核对旧挂载的连接信息，请手动重新挂载后再分析")
+}
+
 /// A short write lock covers only the read/modify/rename cycle. Never hold
 /// it while asking OpenSSH to authenticate or waiting for a filesystem.
 pub(super) fn lock(path: &Path) -> Result<std::fs::File> {

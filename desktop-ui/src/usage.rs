@@ -18,7 +18,7 @@ use std::{
 const CHILDREN: usize = 1024;
 const TOP: usize = 100;
 const MAX_DEPTH: usize = 192;
-const MAX_IDS: usize = 524_288;
+pub(crate) const MAX_IDS: usize = 524_288;
 const INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -35,6 +35,8 @@ pub struct Progress {
     pub dirs: u64,
     pub skipped: u64,
     pub errors: u64,
+    /// Files for which the scan could not guarantee hard-link deduplication.
+    pub untracked: u64,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -46,7 +48,8 @@ pub struct Entry {
     pub dirs: u64,
     pub is_dir: bool,
     pub errors: u64,
-    pub kind: &'static str,
+    pub kind: CacheKind,
+    pub approximate: bool,
     stamp: Stamp,
 }
 
@@ -92,7 +95,8 @@ impl Ord for Entry {
             .then_with(|| self.dirs.cmp(&other.dirs))
             .then_with(|| self.is_dir.cmp(&other.is_dir))
             .then_with(|| self.errors.cmp(&other.errors))
-            .then_with(|| self.kind.cmp(other.kind))
+            .then_with(|| self.kind.cmp(&other.kind))
+            .then_with(|| self.approximate.cmp(&other.approximate))
             .then_with(|| self.stamp.cmp(&other.stamp))
     }
 }
@@ -191,35 +195,39 @@ enum Next {
     End,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Candidate {
-    Cargo,
-    Cache(&'static str),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Ord, PartialOrd)]
+pub enum CacheKind {
     None,
+    CargoBuild,
+    Bytecode,
+    Thumbnails,
+    Shaders,
+    Pip,
+    CargoRegistry,
 }
 
-fn classify(path: &Path) -> Candidate {
+fn classify(path: &Path) -> CacheKind {
     let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-        return Candidate::None;
+        return CacheKind::None;
     };
     match name {
-        "target" => Candidate::Cargo,
-        "__pycache__" => Candidate::Cache("Python 字节码"),
-        "thumbnails" if path.ends_with(".cache/thumbnails") => Candidate::Cache("缩略图缓存"),
+        "target" => CacheKind::CargoBuild,
+        "__pycache__" => CacheKind::Bytecode,
+        "thumbnails" if path.ends_with(".cache/thumbnails") => CacheKind::Thumbnails,
         "mesa_shader_cache" | "mesa_shader_cache_db" | "mesa_shader_cache_sf"
             if path.parent().and_then(Path::file_name) == Some(OsStr::new(".cache")) =>
         {
-            Candidate::Cache("图形着色器缓存")
+            CacheKind::Shaders
         }
         "wheels" | "http" | "http-v2"
             if path.parent().is_some_and(|p| {
                 p.ends_with(".cache/pip") || p.ends_with("AppData/Local/pip/Cache")
             }) =>
         {
-            Candidate::Cache("pip 下载缓存")
+            CacheKind::Pip
         }
-        "cache" if path.ends_with(".cargo/registry/cache") => Candidate::Cache("Cargo 下载缓存"),
-        _ => Candidate::None,
+        "cache" if path.ends_with(".cargo/registry/cache") => CacheKind::CargoRegistry,
+        _ => CacheKind::None,
     }
 }
 
@@ -240,7 +248,7 @@ fn environment(name: &OsStr) -> bool {
 struct Frame {
     cursor: platform::Cursor,
     before: Progress,
-    candidate: Candidate,
+    candidate: CacheKind,
     cargo_tag: bool,
     protected: bool,
     stamp: Stamp,
@@ -266,7 +274,7 @@ impl Frame {
             cursor,
             before,
             candidate: if protected {
-                Candidate::None
+                CacheKind::None
             } else {
                 classify(path)
             },
@@ -277,43 +285,43 @@ impl Frame {
     }
 
     fn inspect(&mut self, item: &Item) {
-        if self.candidate == Candidate::None {
+        if self.candidate == CacheKind::None {
             return;
         }
-        if matches!(self.candidate, Candidate::Cache("Python 字节码"))
+        if self.candidate == CacheKind::Bytecode
             && (item.dir || !item.name.as_encoded_bytes().ends_with(b".pyc"))
         {
-            self.candidate = Candidate::None;
+            self.candidate = CacheKind::None;
             return;
         }
         match item.name.as_encoded_bytes() {
             b"Cargo.toml" | b"package.json" | b".git" | b".hg" | b"pyproject.toml"
             | b"pyvenv.cfg" | b"conda-meta" | b".venv" | b"venv" | b"site-packages" => {
-                self.candidate = Candidate::None
+                self.candidate = CacheKind::None
             }
             b".rustc_info.json" if !item.dir => self.cargo_tag = true,
             _ => (),
         }
     }
 
-    fn kind(&self, path: &Path, now: Progress) -> &'static str {
-        if self.before.errors != now.errors || self.before.skipped != now.skipped {
-            return "";
+    fn kind(&self, path: &Path, now: Progress) -> CacheKind {
+        if self.before.errors != now.errors
+            || self.before.skipped != now.skipped
+            || self.before.untracked != now.untracked
+        {
+            return CacheKind::None;
         }
-        match self.candidate {
-            Candidate::Cache(label) => label,
-            Candidate::Cargo
-                if self.cargo_tag
-                    && path.parent().is_some_and(|dir| {
-                        dir.join("Cargo.toml")
-                            .symlink_metadata()
-                            .is_ok_and(|m| m.is_file())
-                    }) =>
-            {
-                "Rust 构建产物"
-            }
-            _ => "",
+        if self.candidate == CacheKind::CargoBuild
+            && !(self.cargo_tag
+                && path.parent().is_some_and(|dir| {
+                    dir.join("Cargo.toml")
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file())
+                }))
+        {
+            return CacheKind::None;
         }
+        self.candidate
     }
 }
 
@@ -329,6 +337,7 @@ impl Progress {
         self.dirs += p.dirs;
         self.skipped += p.skipped;
         self.errors += p.errors;
+        self.untracked += p.untracked;
     }
 }
 
@@ -380,20 +389,27 @@ impl Walk {
         })
     }
 
-    fn duplicate(&self, id: u64) -> bool {
+    fn duplicate(&self, id: u64, progress: &mut Progress) -> bool {
+        if id == 0 {
+            progress.untracked += 1;
+            return false;
+        }
         // Shard sequential inode numbers evenly. Even after the cap, keep
         // filtering known IDs without allocating memory for unseen ones.
         let index = id.wrapping_mul(0x9e3779b97f4a7c15) >> (64 - SHARDS.ilog2());
         let mut ids = self.ids[index as usize].lock().unwrap();
         if ids.len() < MAX_IDS / SHARDS {
             !ids.insert(id)
+        } else if ids.contains(&id) {
+            true
         } else {
-            ids.contains(&id)
+            progress.untracked += 1;
+            false
         }
     }
 
     fn finish(self, tally: Tally) -> Summary {
-        Summary {
+        let mut summary = Summary {
             root: self.root,
             volume: self.volume,
             progress: tally.progress,
@@ -401,7 +417,18 @@ impl Walk {
             children: tally.children.finish(),
             largest: tally.largest.finish(),
             caches: tally.caches.finish(),
+        };
+        if summary.progress.untracked > 0 {
+            for e in summary
+                .children
+                .iter_mut()
+                .chain(&mut summary.largest)
+                .chain(&mut summary.caches)
+            {
+                e.approximate = true;
+            }
         }
+        summary
     }
 
     // A preview takes the same path through all exclusions as a full scan,
@@ -451,19 +478,20 @@ impl Walk {
                 Next::End => {
                     let Some(frame) = stack.pop() else { break };
                     let kind = frame.kind(&dir, now);
-                    if stack.is_empty() || !kind.is_empty() {
+                    if stack.is_empty() || kind != CacheKind::None {
                         let entry = Entry {
                             path: dir.clone(),
                             is_dir: true,
                             errors: now.errors - frame.before.errors,
                             kind,
+                            approximate: now.untracked != frame.before.untracked,
                             stamp: frame.stamp,
                             bytes: now.bytes - frame.before.bytes,
                             apparent: now.apparent - frame.before.apparent,
                             files: now.files - frame.before.files,
                             dirs: now.dirs - frame.before.dirs,
                         };
-                        if !kind.is_empty() && entry.bytes > 0 {
+                        if kind != CacheKind::None && entry.bytes > 0 {
                             tally.caches.insert(entry.clone());
                         }
                         if stack.is_empty()
@@ -481,7 +509,7 @@ impl Walk {
             if let Some(frame) = stack.last_mut() {
                 frame.inspect(&item);
             }
-            if item.key.is_some_and(|id| self.duplicate(id)) {
+            if item.key.is_some_and(|id| self.duplicate(id, &mut now)) {
                 duplicates += 1;
                 continue;
             }
@@ -496,7 +524,8 @@ impl Walk {
                     dirs: 1,
                     is_dir: true,
                     errors: 0,
-                    kind: "",
+                    kind: CacheKind::None,
+                    approximate: false,
                 });
                 continue;
             }
@@ -533,7 +562,8 @@ impl Walk {
                         dirs: 0,
                         is_dir: false,
                         errors: 0,
-                        kind: "",
+                        kind: CacheKind::None,
+                        approximate: false,
                     };
                     if stack.is_empty() {
                         tally.children.insert(entry.clone());
@@ -941,6 +971,11 @@ mod platform {
 }
 
 #[cfg(windows)]
+pub(crate) fn cleanup_file_id(path: &Path) -> io::Result<u64> {
+    platform::file_id(path)
+}
+
+#[cfg(windows)]
 mod platform {
     use super::*;
     use std::{
@@ -1068,6 +1103,9 @@ mod platform {
 
     fn high_low(hi: u32, lo: u32) -> u64 {
         (hi as u64) << 32 | lo as u64
+    }
+    pub(super) fn file_id(path: &Path) -> io::Result<u64> {
+        Ok(stamp(&attributes(path)?).inode)
     }
     fn stamp(fields: &[u32; 13]) -> Stamp {
         Stamp {
@@ -1210,7 +1248,7 @@ mod platform {
                     dir,
                     bytes: fields[6],
                     apparent: fields[5],
-                    key: (!dir && key != 0).then_some(key),
+                    key: (!dir).then_some(key),
                 });
             }
         }
@@ -1248,6 +1286,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn duplicate_limit_and_missing_ids_mark_all_rows_as_estimates() {
+        let temp = Temp::new();
+        fs::write(temp.0.join("item"), vec![1; 8192]).unwrap();
+        let walk = Walk::new(&temp.0).unwrap();
+        let mut tally = walk.read(&AtomicBool::new(false), None).unwrap();
+        let mut progress = Progress::default();
+        assert!(!walk.duplicate(0, &mut progress));
+        let id = u64::MAX;
+        let index = id.wrapping_mul(0x9e3779b97f4a7c15) >> (64 - SHARDS.ilog2());
+        walk.ids[index as usize]
+            .lock()
+            .unwrap()
+            .extend(1..=(MAX_IDS / SHARDS) as u64);
+        assert!(!walk.duplicate(id, &mut progress));
+        assert_eq!(progress.untracked, 2);
+        tally.progress.add(progress);
+        let summary = walk.finish(tally);
+        assert!(summary.children[0].approximate && summary.largest[0].approximate);
     }
 
     #[test]
@@ -1346,7 +1405,7 @@ mod tests {
         for e in preview.children.iter().filter(|e| e.is_dir) {
             assert_eq!(
                 (e.bytes, e.apparent, e.files, e.dirs, e.kind),
-                (0, 0, 0, 1, "")
+                (0, 0, 0, 1, CacheKind::None)
             );
         }
         let caller = thread::current().id();

@@ -251,13 +251,9 @@ impl Hub {
         }
         bar.when(!narrow, |s| {
             s.child(
-                text(
-                    concat!("LANHub   /   ", env!("CARGO_PKG_VERSION")),
-                    12.,
-                    0x9db4bd,
-                )
-                .pl(px(44.))
-                .mt(px(10.)),
+                text(format!("LANHub   /   {}", build_version()), 12., 0x9db4bd)
+                    .pl(px(23.))
+                    .mt(px(10.)),
             )
         })
     }
@@ -271,6 +267,41 @@ pub(super) fn info(title: impl Into<SharedString>, detail: impl Into<SharedStrin
         .child(strong(title, 15.).truncate())
         .child(text(detail, 13., QUIET))
 }
+struct Hint(&'static str);
+
+impl Render for Hint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        text(self.0, 13., WHITE)
+            .bg(rgb(INK))
+            .rounded(px(6.))
+            .px(px(9.))
+            .py(px(5.))
+    }
+}
+
+pub(super) fn icon_action(
+    id: impl Into<gpui::ElementId>,
+    glyph: &'static str,
+    hint: &'static str,
+    cx: &mut Context<Hub>,
+    apply: impl Fn(&mut Hub, &mut Window, &mut Context<Hub>) + 'static,
+) -> Stateful<Div> {
+    action(id, cx, apply)
+        .size(px(34.))
+        .flex_shrink_0()
+        .child(icon(glyph, 18., TEAL))
+        .tooltip(move |_, cx| cx.new(|_| Hint(hint)).into())
+}
+
+pub(super) fn refresh_button(
+    cx: &mut Context<Hub>,
+    apply: impl Fn(&mut Hub, &mut Window, &mut Context<Hub>) + 'static,
+) -> Stateful<Div> {
+    icon_action("refresh", "refresh", "刷新", cx, apply)
+        .bg(rgb(0xe3f3f0))
+        .hover(|s| s.bg(rgb(0xcce9e4)))
+}
+
 pub(super) fn button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,

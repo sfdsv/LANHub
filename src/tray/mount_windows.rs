@@ -204,7 +204,9 @@ pub fn status() -> Result<Value> {
         {
             rows.insert(
                 target.clone(),
-                json!({"source":owner.record["source"],"target":target,"owned":true}),
+                json!({"source":owner.record["source"],"target":target,"owned":true,
+                    "instance":format!("{}-{}",owner.record["pid"],owner.record["created"]),
+                    "endpointDigest":owner.record["endpointDigest"]}),
             );
         }
     }
@@ -236,7 +238,7 @@ pub fn status() -> Result<Value> {
 
 /// Start one user-session SSHFS process. All three standard streams are detached
 /// from the worker. The SSHFS process keeps its mount until logout or release.
-pub fn mount(alias: &str, remote: &str, target: &str) -> Result<()> {
+pub fn mount(alias: &str, remote: &str, target: &str, digest: &str) -> Result<()> {
     let path = record_path(target)?;
     ensure!(!alias.contains(':'), "SSH 别名无效");
     let source = format!("{alias}:{remote}");
@@ -287,7 +289,7 @@ pub fn mount(alias: &str, remote: &str, target: &str) -> Result<()> {
                     volume.starts_with(r"\Device\Volume{"),
                     "盘符已被其他程序占用"
                 );
-                let state = json!({"pid":child.id(),"created":created,"volume":volume,"source":source,"target":target,"token":token});
+                let state = json!({"pid":child.id(),"created":created,"volume":volume,"source":source,"target":target,"token":token,"endpointDigest":digest});
                 config::put(path, serde_json::to_vec(&state)?)?;
                 return Ok(());
             }

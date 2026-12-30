@@ -1,5 +1,8 @@
 //! Resumable SFTP uploads. Never expose a top-level item until it verifies.
-use crate::sftp::{self, Sftp};
+use crate::{
+    records::RECEIPT_BYTES,
+    sftp::{self, Sftp},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -53,11 +56,23 @@ fn check(cancelled: &dyn Fn() -> bool) -> Result<()> {
     Ok(())
 }
 
+/// The transfer layer owns the precise boundary around top-level RENAME.
+/// A journal must persist intent before that request can leave the process.
+pub trait Checkpoint {
+    fn ready(&self, stamp: &[u8; 32]) -> Result<String>;
+    fn invalid_source(&self);
+    fn publishing(&self, path: &str) -> Result<()>;
+    fn rejected(&self) -> Result<()>;
+    fn published(&self, next: Option<(&Path, &[u8; 32])>) -> Result<()>;
+}
+
 struct Progress<'a> {
     done: u64,
     total: u64,
     report: &'a mut dyn FnMut(u64, u64, &str),
     cancelled: &'a dyn Fn() -> bool,
+    journal: Option<&'a dyn Checkpoint>,
+    stamps: Vec<[u8; 32]>,
 }
 
 impl Progress<'_> {
@@ -76,6 +91,30 @@ struct Node {
     dir: bool,
     size: u64,
     mtime_ns: i128,
+    identity: [u64; 4],
+}
+
+fn identity(info: &Metadata) -> [u64; 4] {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        [
+            info.dev(),
+            info.ino(),
+            info.ctime() as u64,
+            info.ctime_nsec() as u64,
+        ]
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        [
+            info.creation_time(),
+            info.last_write_time(),
+            info.file_attributes() as u64,
+            0,
+        ]
+    }
 }
 
 fn is_link(info: &Metadata) -> bool {
@@ -110,7 +149,7 @@ fn name(path: &Path) -> Result<&str> {
 }
 
 /// Expand a user-home prefix without canonicalizing away symlinks or junctions.
-fn absolute(raw: &str) -> Result<PathBuf> {
+pub fn normalized_path(raw: &str) -> Result<PathBuf> {
     ensure!(!raw.is_empty(), "本地路径无效");
     let input = Path::new(raw);
     let path = if let Ok(tail) = input.strip_prefix("~") {
@@ -127,6 +166,11 @@ fn absolute(raw: &str) -> Result<PathBuf> {
         }
     }
     name(&result)?;
+    Ok(result)
+}
+
+fn absolute(raw: &str) -> Result<PathBuf> {
+    let result = normalized_path(raw)?;
     for parent in result.ancestors().skip(1) {
         ensure!(
             !is_link(&parent.symlink_metadata()?),
@@ -136,10 +180,43 @@ fn absolute(raw: &str) -> Result<PathBuf> {
     Ok(result)
 }
 
-/// Sorted preorder matches the original Python tree, including empty directories.
-fn scan(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<Vec<Node>> {
-    let mut stack = vec![(root.to_owned(), name(root)?.to_owned())];
-    let mut nodes = Vec::new();
+/// Limit retained metadata across the whole selection, including siblings
+/// waiting on the traversal stack. File payloads are streamed separately.
+const MAX_NODES: usize = 250_000;
+const MAX_PATH_BYTES: usize = 48 * 1024 * 1024;
+
+#[derive(Default)]
+struct ScanBudget {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl ScanBudget {
+    fn reserve(&mut self, path: &Path, relative: &str) -> Result<()> {
+        self.nodes += 1;
+        self.bytes = self
+            .bytes
+            .saturating_add(path.as_os_str().len())
+            .saturating_add(relative.len());
+        ensure!(
+            self.nodes <= MAX_NODES && self.bytes <= MAX_PATH_BYTES,
+            "所选目录项目过多或路径总长度过大，请分批发送"
+        );
+        Ok(())
+    }
+}
+
+/// Preflight and verification iterate in the same sorted preorder without
+/// retaining a second complete copy of a directory tree.
+fn visit(
+    root: &Path,
+    cancelled: &dyn Fn() -> bool,
+    budget: &mut ScanBudget,
+    mut accept: impl FnMut(Node) -> Result<()>,
+) -> Result<()> {
+    let root_name = name(root)?;
+    budget.reserve(root, root_name)?;
+    let mut stack = vec![(root.to_owned(), root_name.to_owned())];
     while let Some((path, relative)) = stack.pop() {
         check(cancelled)?;
         let info = path.symlink_metadata().context("无法读取本地路径")?;
@@ -152,11 +229,12 @@ fn scan(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<Vec<Node>> {
                 check(cancelled)?;
                 let child = entry?.path();
                 let label = format!("{relative}/{}", name(&child)?);
+                budget.reserve(&child, &label)?;
                 stack.push((child, label));
             }
             stack[start..].sort_unstable_by(|a, b| b.1.cmp(&a.1));
         }
-        nodes.push(Node {
+        accept(Node {
             path,
             relative,
             dir,
@@ -164,9 +242,67 @@ fn scan(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<Vec<Node>> {
             // Windows may delay directory timestamp updates. Child membership
             // is represented by the subsequent nodes.
             mtime_ns: if dir { 0 } else { stamp(&info)? },
-        });
+            identity: identity(&info),
+        })?;
     }
+    Ok(())
+}
+
+fn scan(root: &Path, cancelled: &dyn Fn() -> bool, budget: &mut ScanBudget) -> Result<Vec<Node>> {
+    let mut nodes = Vec::with_capacity(1);
+    visit(root, cancelled, budget, |node| {
+        nodes.push(node);
+        Ok(())
+    })?;
     Ok(nodes)
+}
+
+/// A suffix digest allows each confirmed rename to advance the recovery
+/// boundary in constant time without hashing or rewriting the source list.
+/// File bytes are still checked separately by the normal resume protocol.
+fn hash_source(digest: &mut Sha256, node: &Node) -> Result<()> {
+    let path = node.path.to_str().context("本地路径无效")?;
+    digest.update((path.len() as u64).to_le_bytes());
+    digest.update(path.as_bytes());
+    digest.update([u8::from(node.dir)]);
+    digest.update(node.size.to_le_bytes());
+    digest.update(node.mtime_ns.to_le_bytes());
+    for id in node.identity {
+        digest.update(id.to_le_bytes());
+    }
+    Ok(())
+}
+
+pub fn selection_stamp(paths: &[String], cancelled: &dyn Fn() -> bool) -> Result<[u8; 32]> {
+    let mut tail = [0; 32];
+    let mut budget = ScanBudget::default();
+    for path in paths.iter().rev() {
+        check(cancelled)?;
+        let mut digest = Sha256::new();
+        digest.update(tail);
+        visit(&absolute(path)?, cancelled, &mut budget, |node| {
+            hash_source(&mut digest, &node)
+        })?;
+        tail = digest.finalize().into();
+    }
+    Ok(tail)
+}
+
+fn selection_stamps(trees: &[Vec<Node>], cancelled: &dyn Fn() -> bool) -> Result<Vec<[u8; 32]>> {
+    let mut stamps = Vec::with_capacity(trees.len());
+    let mut tail = [0; 32];
+    for tree in trees.iter().rev() {
+        let mut digest = Sha256::new();
+        digest.update(tail);
+        for node in tree {
+            check(cancelled)?;
+            hash_source(&mut digest, node)?;
+        }
+        tail = digest.finalize().into();
+        stamps.push(tail);
+    }
+    stamps.reverse();
+    Ok(stamps)
 }
 
 /// Legacy json.dumps used ASCII escapes, including UTF-16 surrogate pairs.
@@ -185,7 +321,12 @@ fn quote(text: &str) -> String {
     output
 }
 
-fn stage_token(host: &str, tree: &[Node], destination: &str) -> Result<String> {
+fn stage_token(
+    host: &str,
+    tree: &[Node],
+    destination: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String> {
     let root = tree[0].path.to_str().context("本地路径无效")?;
     let mut hash = Sha256::new();
     hash.update(format!(
@@ -195,6 +336,7 @@ fn stage_token(host: &str, tree: &[Node], destination: &str) -> Result<String> {
         quote(destination)
     ));
     for node in tree {
+        check(cancelled)?;
         let parts = node
             .relative
             .split('/')
@@ -218,7 +360,17 @@ fn partial_name(path: &Path, candidate: &str) -> Result<String> {
     Ok(format!(".lanclip-{}.part", &hex[..24]))
 }
 
-fn lock(locks: &Path, token: &str) -> Result<File> {
+struct TransferLock(File);
+
+impl Drop for TransferLock {
+    fn drop(&mut self) {
+        // Release before close even if a concurrent SSH launch still holds
+        // the underlying file description until exec.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(locks: &Path, token: &str) -> Result<TransferLock> {
     fs::create_dir_all(locks)?;
     let file = OpenOptions::new()
         .write(true)
@@ -227,7 +379,7 @@ fn lock(locks: &Path, token: &str) -> Result<File> {
         .open(locks.join(token))?;
     file.try_lock()
         .context("正在发送此项目，或无法取得本机传输锁")?;
-    Ok(file)
+    Ok(TransferLock(file))
 }
 
 fn join(dir: &str, path: &str) -> String {
@@ -256,21 +408,37 @@ fn publish(
     dir: &str,
     node: &Node,
     first: u32,
-    cancelled: &dyn Fn() -> bool,
+    progress: &Progress<'_>,
 ) -> Result<String> {
     for suffix in first..=MAX_SUFFIX {
-        check(cancelled)?;
+        check(progress.cancelled)?;
         let final_path = join(dir, &suffixed(&node.relative, suffix, node.dir));
         if s.lstat(&final_path)?.is_some() {
             continue;
         }
-        check(cancelled)?;
+        check(progress.cancelled)?;
+        if let Some(journal) = progress.journal {
+            journal.publishing(&final_path)?;
+            // The durability barrier may have taken time. No request has
+            // left this process yet, so cancellation can still be definitive.
+            if let Err(cancelled) = check(progress.cancelled) {
+                journal.rejected()?;
+                return Err(cancelled);
+            }
+        }
         match s.rename(temp, &final_path) {
             Ok(()) => return Ok(final_path),
-            Err(error) if s.lstat(&final_path)?.is_none() => {
-                return Err(error.context("发布远端文件或目录失败"));
+            Err(error) => {
+                // A lost reply after the server renamed the item is not a
+                // collision. Keep the intent marker until a user checks it.
+                ensure!(s.lstat(temp)?.is_some(), "远端改名结果未知，请核对接收目录");
+                if let Some(journal) = progress.journal {
+                    journal.rejected()?;
+                }
+                if s.lstat(&final_path)?.is_none() {
+                    return Err(error.context("发布远端文件或目录失败"));
+                }
             }
-            Err(_) => {}
         }
     }
     bail!("远端同名目标过多")
@@ -281,6 +449,7 @@ fn check_source(node: &Node, info: &Metadata) -> Result<()> {
         !is_link(info)
             && info.is_file()
             && info.len() == node.size
+            && identity(info) == node.identity
             && stamp(info)? == node.mtime_ns,
         "本地文件在传输期间发生变化：{}",
         node.relative
@@ -478,7 +647,7 @@ fn send_file(
     );
     check_source(node, &node.path.symlink_metadata()?)?;
     ensure!(size(s, &temp)? == Some(node.size), "远端临时文件校验失败");
-    publish(s, &temp, dir, node, suffix, progress.cancelled)
+    publish(s, &temp, dir, node, suffix, progress)
 }
 
 fn member(stage: &str, relative: &str) -> String {
@@ -516,8 +685,21 @@ fn verify_tree(
                 .insert(leaf, node);
         }
     }
+    let mut expected = tree.iter();
+    visit(
+        &tree[0].path,
+        cancelled,
+        &mut ScanBudget::default(),
+        |current| {
+            ensure!(
+                expected.next() == Some(&current),
+                "本地目录在传输期间发生变化，请重新发送"
+            );
+            Ok(())
+        },
+    )?;
     ensure!(
-        scan(&tree[0].path, cancelled)? == tree,
+        expected.next().is_none(),
         "本地目录在传输期间发生变化，请重新发送"
     );
     for node in tree.iter().filter(|n| n.dir) {
@@ -530,7 +712,7 @@ fn verify_tree(
         let expected = children
             .get_mut(node.relative.as_str())
             .context("本地目录结构无效")?;
-        for entry in s.list(&path)? {
+        for entry in s.list(&path, cancelled)? {
             check(cancelled)?;
             let child = expected
                 .remove(entry.name.as_str())
@@ -563,7 +745,7 @@ fn send_tree(
     if !root.dir {
         return send_file(s, root, base, locks, progress);
     }
-    let token = stage_token(host, tree, base)?;
+    let token = stage_token(host, tree, base, progress.cancelled)?;
     let _lock = lock(locks, &token)?;
     let stage = join(base, &format!(".lanhub-{token}.part"));
     if s.lstat(&stage)?.is_some() {
@@ -587,18 +769,15 @@ fn send_tree(
     }
     progress.advance(0, &format!("校验目录 · {}", root.relative))?;
     verify_tree(s, tree, &stage, progress.cancelled)?;
-    publish(s, &stage, base, root, 0, progress.cancelled)
+    publish(s, &stage, base, root, 0, progress)
 }
 
-/// Only an explicit receipt grant may write to an existing receipt directory.
-fn receipt(s: &mut Sftp, folder: &str, host: &str, paths: &[String]) -> Result<()> {
+fn receipt(s: &mut Sftp, dir: &str, host: &str, paths: &[String]) -> Result<()> {
     let data = serde_json::to_vec(&json!({"v":1,"sender":host,"paths":paths}))?;
-    ensure!(data.len() <= 65536, "收件记录超过 64 KiB");
-    let dir = s.folder(folder)?;
-    s.require_dir(&dir)?;
+    ensure!(data.len() as u64 <= RECEIPT_BYTES, "收件记录超过 64 KiB");
     let mut id = [0u8; 16];
     getrandom::getrandom(&mut id).map_err(|_| anyhow::anyhow!("无法生成收件记录编号"))?;
-    let prefix = join(&dir, &format!("{:032x}", u128::from_be_bytes(id)));
+    let prefix = join(dir, &format!("{:032x}", u128::from_be_bytes(id)));
     let temp = format!("{prefix}.tmp");
     let file = s.open_new(&temp)?;
     let result = (|| {
@@ -615,6 +794,47 @@ fn receipt(s: &mut Sftp, folder: &str, host: &str, paths: &[String]) -> Result<(
     result
 }
 
+/// Emit independently readable v1 receipts, counting escaped JSON bytes rather
+/// than path characters. Never create a receipt directory without a grant.
+fn receipts(s: &mut Sftp, folder: &str, host: &str, paths: &[String]) -> Result<()> {
+    let dir = s.folder(folder)?;
+    s.require_dir(&dir)?;
+    let overhead = serde_json::to_vec(&json!({"v":1,"sender":host,"paths":[]}))?.len();
+    let mut used = overhead;
+    let mut first = 0;
+    for (i, path) in paths.iter().enumerate() {
+        let size = serde_json::to_vec(path)?.len();
+        if i > first && used + 1 + size > RECEIPT_BYTES as usize {
+            receipt(s, &dir, host, &paths[first..i])?;
+            first = i;
+            used = overhead;
+        }
+        used += usize::from(i > first) + size;
+    }
+    if first < paths.len() {
+        receipt(s, &dir, host, &paths[first..])?;
+    }
+    Ok(())
+}
+
+/// Confirmed renames always form a prefix of the user's ordered selection.
+/// An error after a rename must not discard that prefix or trigger its retry.
+#[derive(Debug, Default)]
+pub struct Delivery {
+    pub paths: Vec<String>,
+    pub warning: String,
+    pub incomplete: bool,
+}
+
+impl Delivery {
+    pub fn warn(&mut self, message: &str) {
+        if !self.warning.is_empty() {
+            self.warning.push_str(" · ");
+        }
+        self.warning.push_str(message);
+    }
+}
+
 fn deliver(
     s: &mut Sftp,
     device: &Value,
@@ -622,7 +842,7 @@ fn deliver(
     host: &str,
     locks: &Path,
     progress: &mut Progress<'_>,
-) -> Result<(Vec<String>, String)> {
+) -> Result<Delivery> {
     check(progress.cancelled)?;
     let folder = device["folder"]
         .as_str()
@@ -630,19 +850,51 @@ fn deliver(
         .unwrap_or("~/LANHub");
     let base = s.folder(folder)?;
     s.mkdirs(&base)?;
-    let mut paths = Vec::with_capacity(trees.len());
-    for tree in trees {
-        check(progress.cancelled)?;
-        paths.push(send_tree(s, tree, &base, locks, host, progress)?);
+    let mut delivery = Delivery::default();
+    for (i, tree) in trees.iter().enumerate() {
+        let next = check(progress.cancelled)
+            .and_then(|()| send_tree(s, tree, &base, locks, host, progress));
+        match next {
+            Ok(path) => {
+                delivery.paths.push(path);
+                if let Some(journal) = progress.journal {
+                    let remaining = trees
+                        .get(i + 1)
+                        .map(|t| (t[0].path.as_path(), &progress.stamps[i + 1]));
+                    if let Err(error) = journal.published(remaining) {
+                        delivery.incomplete = remaining.is_some();
+                        delivery.warn(&format!(
+                            "已送达 {} 项，恢复记录未更新，请核对后仅重发未完成项：{error}",
+                            i + 1
+                        ));
+                        break;
+                    }
+                }
+            }
+            Err(error) if delivery.paths.is_empty() => return Err(error),
+            Err(error) => {
+                delivery.incomplete = true;
+                let n = delivery.paths.len();
+                delivery.warn(&format!(
+                    "部分送达 {n}/{} 项，仅重发未完成的 {} 项。下一项「{}」",
+                    trees.len(),
+                    trees.len() - n,
+                    tree[0].relative
+                ));
+                if !(progress.cancelled)() {
+                    delivery.warn(&error.to_string());
+                }
+                break;
+            }
+        }
     }
     // Retrying an already verified batch would create another copy.
-    let mut warning = String::new();
     if let Some(dir) = device["receipt_dir"].as_str().filter(|v| !v.is_empty())
-        && let Err(error) = receipt(s, dir, host, &paths)
+        && let Err(error) = receipts(s, dir, host, &delivery.paths)
     {
-        warning = format!("文件已送达，未能写入收件记录（{error}）");
+        delivery.warn(&format!("文件已送达，未能完整写入收件记录（{error}）"));
     }
-    Ok((paths, warning))
+    Ok(delivery)
 }
 
 /// Validate the entire selection before opening SSH. The callback receives
@@ -652,22 +904,39 @@ pub fn upload(
     paths: &[String],
     progress: &mut dyn FnMut(u64, u64, &str),
     cancelled: &dyn Fn() -> bool,
-) -> Result<(Vec<String>, String)> {
+    journal: Option<&dyn Checkpoint>,
+) -> Result<Delivery> {
     check(cancelled)?;
     if paths.is_empty() {
-        return Ok((Vec::new(), String::new()));
+        return Ok(Delivery::default());
     }
     let mut trees = Vec::with_capacity(paths.len());
     let mut total = 0u64;
+    let mut budget = ScanBudget::default();
     for path in paths {
         check(cancelled)?;
-        let tree = scan(&absolute(path)?, cancelled)?;
+        let tree = absolute(path)
+            .and_then(|p| scan(&p, cancelled, &mut budget))
+            .inspect_err(|_| {
+                if !cancelled()
+                    && let Some(checkpoint) = journal
+                {
+                    checkpoint.invalid_source();
+                }
+            })?;
         for node in &tree {
             total = total.checked_add(node.size).context("文件总大小超出上限")?;
         }
         trees.push(tree);
     }
     let host = hostname()?;
+    let (stamps, endpoint) = if let Some(checkpoint) = journal {
+        let stamps = selection_stamps(&trees, cancelled)?;
+        let endpoint = checkpoint.ready(&stamps[0])?;
+        (stamps, Some(endpoint))
+    } else {
+        (Vec::new(), None)
+    };
     let locks = env::var_os("LANHUB_HOME")
         .map(PathBuf::from)
         .unwrap_or_default()
@@ -677,12 +946,17 @@ pub fn upload(
         total,
         report: progress,
         cancelled,
+        journal,
+        stamps,
     };
     check(cancelled)?;
-    let mut s = Sftp::connect(device)?;
+    let mut s = match endpoint {
+        Some(endpoint) => Sftp::connect_pinned(device, &endpoint, None)?,
+        None => Sftp::connect(device)?,
+    };
     deliver(&mut s, device, &trees, &host, &locks, &mut state)
 }
 
 #[cfg(test)]
 #[path = "transfer_tests.rs"]
-mod tests;
+pub(crate) mod tests;

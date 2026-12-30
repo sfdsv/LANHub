@@ -32,8 +32,9 @@ mod operations;
 mod pair;
 #[path = "../tray/records.rs"]
 mod records;
-#[path = "../tray/sftp.rs"]
-mod sftp;
+#[path = "../tray/jobs/recovery_format.rs"]
+mod recovery_format;
+use lanhub_sftp as sftp;
 #[path = "../tray/ssh_config.rs"]
 mod ssh_config;
 #[path = "../tray/ssh_server.rs"]
@@ -209,12 +210,16 @@ fn cli(args: &[String]) -> Result<()> {
         "probe" if args.len() == 2 => println!("{}", sftp::probe(target(&cfg, &args[1])?)?),
         "send" if args.len() > 2 => {
             let device = target(&cfg, &args[1])?;
-            let (files, warning) =
-                transfer::upload(device, &args[2..], &mut |_, _, _| {}, &|| false)?;
-            if let Err(e) = jobs::record_sent(device, &files, &warning) {
-                eprintln!("文件已发送，无法保存发送记录：{e:#}")
+            let (delivery, saved) =
+                jobs::upload_and_record(device, &args[2..], &mut |_, _, _| {}, &|| false)?;
+            println!(
+                "{}",
+                json!({"paths":delivery.paths,"warning":delivery.warning})
+            );
+            ensure!(!delivery.incomplete, "{}", delivery.warning);
+            if !saved {
+                eprintln!("{}", delivery.warning);
             }
-            println!("{}", json!({"paths":files,"warning":warning}));
         }
         "menus" => integration::menus(&cfg)?,
         "integrate" => {

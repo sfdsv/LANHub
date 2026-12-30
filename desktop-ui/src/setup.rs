@@ -172,7 +172,7 @@ impl Hub {
                     .filter(|d| d["send"] == true)
                     .count();
                 content=content
-                    .child(section(format!("允许发送的设备  ·  {count} 台"),"在「我的设备 → ⋮ → 编辑设备与权限」开启「允许发送文件」，核对接收目录并点「测试连接和写入」。请确认目标账号可写入该目录。"))
+                    .child(section(format!("允许发送的设备  ·  {count} 台"),"在「我的设备」点击设备名称，选择「编辑设备」并开启「允许发送文件」，核对接收目录并点「测试连接和写入」。请确认目标账号可写入该目录。"))
                     .child(files_permission(cx));
                 footer =
                     footer
@@ -204,6 +204,10 @@ impl Hub {
             4 => {
                 content=content.child(section("读取与清理", "分析需要读取目录。受保护或不可读的项目会影响统计结果。可改选自己的目录重新扫描。清理需要写入权限，确认删除前请核对选中内容。"))
                     .child(files_permission(cx));
+                #[cfg(windows)]
+                {
+                    content = content.child(section("NTFS 高速扫描", "普通扫描无需提权。选择「高速扫描（管理员）」后，请在本机核对盘符并确认 Windows 的管理员授权提示。授权仅用于本次读取文件记录。"));
+                }
             }
             5 => {
                 let curl=section(command_label("FTP / FTPS 使用的 curl",self.setup.curl),

@@ -7,7 +7,7 @@ pub enum InputEmulationError {
 }
 
 #[cfg(any(libei, rdp))]
-use ashpd::{Error::Response, desktop::ResponseError};
+use ashpd::{desktop::ResponseError, Error::Response};
 use std::io;
 #[cfg(libei)]
 use std::time::Duration;
@@ -15,9 +15,9 @@ use thiserror::Error;
 
 #[cfg(wlroots)]
 use wayland_client::{
-    ConnectError, DispatchError,
     backend::WaylandError,
     globals::{BindError, GlobalError},
+    ConnectError, DispatchError,
 };
 
 #[derive(Debug, Error)]

@@ -244,10 +244,31 @@ pub fn safe_alias(alias: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
-fn ssh(alias: &str, script: &str, seconds: u64, stop: &AtomicBool) -> Reply<(i32, Vec<u8>)> {
-    if !safe_alias(alias) {
-        return Err("SSH 别名无效".into());
+#[derive(serde::Deserialize)]
+pub struct Endpoint {
+    alias: String,
+    host: String,
+    user: String,
+    port: u16,
+}
+
+impl Endpoint {
+    pub fn checked(value: serde_json::Value) -> Reply<Self> {
+        crate::sftp::validate_target(&value).map_err(|e| e.to_string())?;
+        let endpoint: Self = serde_json::from_value(value).map_err(|_| "无法核对挂载信息")?;
+        if !safe_alias(&endpoint.alias) || endpoint.port == 0 || endpoint.user.is_empty() {
+            return Err("SSH 挂载参数无效".into());
+        }
+        Ok(endpoint)
     }
+}
+
+fn ssh(
+    endpoint: &Endpoint,
+    script: &str,
+    seconds: u64,
+    stop: &AtomicBool,
+) -> Reply<(i32, Vec<u8>)> {
     #[cfg(windows)]
     let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("系统路径不可用")?)
         .join(r"System32\OpenSSH\ssh.exe");
@@ -256,6 +277,13 @@ fn ssh(alias: &str, script: &str, seconds: u64, stop: &AtomicBool) -> Reply<(i32
     let (code, out) = run(
         Command::new(exe).args([
             "-T",
+            // Retain the alias for key/proxy settings, but do not allow an
+            // edit between the OS probe and the scan to change the endpoint.
+            &format!("-oHostName={}", endpoint.host.replace('%', "%%")),
+            "-l",
+            &endpoint.user,
+            "-p",
+            &endpoint.port.to_string(),
             "-oBatchMode=yes",
             "-oStrictHostKeyChecking=yes",
             "-oConnectTimeout=6",
@@ -265,7 +293,7 @@ fn ssh(alias: &str, script: &str, seconds: u64, stop: &AtomicBool) -> Reply<(i32
             "-oServerAliveInterval=10",
             "-oServerAliveCountMax=2",
             "--",
-            alias,
+            &endpoint.alias,
             script,
         ]),
         seconds,
@@ -392,7 +420,7 @@ fn parse(bytes: &[u8], windows: bool, partial: bool) -> Reply<Home> {
     })
 }
 
-fn home(alias: &str, stop: &AtomicBool) -> Reply<Home> {
+fn home(alias: &Endpoint, stop: &AtomicBool) -> Reply<Home> {
     let (code, out) = ssh(alias, "uname -s", 10, stop)?;
     if String::from_utf8_lossy(&out)
         .to_ascii_lowercase()
@@ -443,7 +471,7 @@ fn home(alias: &str, stop: &AtomicBool) -> Reply<Home> {
     }
 }
 
-pub fn analyze(alias: String, job: &Job) -> Receiver<Reply<Home>> {
+pub fn analyze(alias: Endpoint, job: &Job) -> Receiver<Reply<Home>> {
     let (tx, rx) = async_channel::bounded(1);
     let stop = job.token();
     thread::spawn(move || {

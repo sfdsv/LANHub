@@ -35,6 +35,12 @@ $vars['LANHUB_MSVC_ENV'] = $dev
 $vars['LANHUB_UI_SRC'] = $project
 $vars['GPUI_FXC_PATH'] = $fxc.FullName
 $vars['CARGO_TARGET_DIR'] = $target
+# Pin this build's read-only helper before the UI can request elevation for it.
+$scanner = Join-Path $repo 'target\x86_64-pc-windows-msvc\release\lanhub-ntfs.exe'
+if (!(Test-Path -LiteralPath $scanner -PathType Leaf)) {
+    throw 'Build the x64 release lanhub-ntfs.exe before building the Windows UI.'
+}
+$vars['LANHUB_NTFS_SHA256'] = (Get-FileHash -Algorithm SHA256 -LiteralPath $scanner).Hash.ToLowerInvariant()
 $remap = @()
 foreach ($path in @($env:USERPROFILE, $env:CARGO_HOME, $repo)) {
     if ($path) {

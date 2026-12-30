@@ -1,6 +1,6 @@
 //! Execute an explicitly confirmed selection in a worker. Recycling and
 //! permanent cache removal are separate paths. Neither falls back to the other.
-use crate::usage::{self, Entry};
+use crate::usage::{self, CacheKind, Entry};
 use std::{
     env,
     fs::{self, File},
@@ -150,6 +150,27 @@ fn protected(home: &Path, path: &Path) -> bool {
         .is_some_and(|app| app.is_absolute() && (path.starts_with(&app) || app.starts_with(path)))
 }
 
+/// A build tree may contain deliverables anywhere under release/, debug/, etc.
+/// Name matching and aggregate sizes cannot prove these are expendable.
+pub fn can_purge(entry: &Entry) -> bool {
+    entry.is_dir
+        && entry.errors == 0
+        && !entry.approximate
+        && matches!(
+            entry.kind,
+            CacheKind::Bytecode
+                | CacheKind::Thumbnails
+                | CacheKind::Shaders
+                | CacheKind::Pip
+                | CacheKind::CargoRegistry
+        )
+        && !entry.path.iter().any(|s| s.eq_ignore_ascii_case("target"))
+}
+
+fn eligible(entry: &Entry, permanent: bool) -> bool {
+    !entry.approximate && entry.errors == 0 && (!permanent || can_purge(entry))
+}
+
 fn allowed_cache(home: &Path, entry: &Entry) -> bool {
     let Ok(rel) = entry.path.strip_prefix(home) else {
         return false;
@@ -158,8 +179,8 @@ fn allowed_cache(home: &Path, entry: &Entry) -> bool {
         return false;
     }
     match entry.kind {
-        "Python 字节码" => rel.ends_with("__pycache__"),
-        "Rust 构建产物" => {
+        CacheKind::Bytecode => rel.ends_with("__pycache__"),
+        CacheKind::CargoBuild => {
             rel.ends_with("target")
                 && entry.path.parent().is_some_and(|p| {
                     p.join("Cargo.toml")
@@ -172,16 +193,16 @@ fn allowed_cache(home: &Path, entry: &Entry) -> bool {
                     .symlink_metadata()
                     .is_ok_and(|m| m.is_file())
         }
-        "Cargo 下载缓存" => rel == Path::new(".cargo/registry/cache"),
-        "缩略图缓存" => rel == Path::new(".cache/thumbnails"),
-        "图形着色器缓存" => {
+        CacheKind::CargoRegistry => rel == Path::new(".cargo/registry/cache"),
+        CacheKind::Thumbnails => rel == Path::new(".cache/thumbnails"),
+        CacheKind::Shaders => {
             rel.parent() == Some(Path::new(".cache"))
                 && matches!(
                     rel.file_name().and_then(|s| s.to_str()),
                     Some("mesa_shader_cache" | "mesa_shader_cache_db" | "mesa_shader_cache_sf")
                 )
         }
-        "pip 下载缓存" => {
+        CacheKind::Pip => {
             rel.parent().is_some_and(|p| {
                 p == Path::new(".cache/pip") || p == Path::new("AppData/Local/pip/Cache")
             }) && matches!(
@@ -201,6 +222,10 @@ fn check_cancel(cancel: &AtomicBool) -> Check<()> {
     }
 }
 
+fn hex(value: &str, length: usize) -> bool {
+    value.len() == length && value.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
 // Reject unexpected content and hold Cargo's build locks for the duration
 // of cleanup. Never modify permissions or stop another application's work.
 fn inspect_cache(entry: &Entry, cancel: &AtomicBool) -> Check<Vec<File>> {
@@ -213,7 +238,6 @@ fn inspect_cache(entry: &Entry, cancel: &AtomicBool) -> Check<Vec<File>> {
     let mut directories = 1u64;
     let mut files = 0u64;
     let mut apparent = 0u64;
-    #[cfg(unix)]
     let mut inode_set = std::collections::HashSet::new();
     #[cfg(unix)]
     {
@@ -266,26 +290,49 @@ fn inspect_cache(entry: &Entry, cancel: &AtomicBool) -> Check<Vec<File>> {
             return Err(UNSUPPORTED);
         }
         let dir = meta.is_dir();
+        let depth = dirs.len();
         let ext = Path::new(name).extension().and_then(|s| s.to_str());
+        // Limit removal to known layouts. A PNG in an arbitrary subfolder
+        // of thumbnails, for example, may be a user's original image.
         let expected = match entry.kind {
-            "Python 字节码" => !dir && ext == Some("pyc"),
-            "缩略图缓存" => dir || ext == Some("png"),
-            "Cargo 下载缓存" => dir || ext == Some("crate"),
-            "pip 下载缓存" if entry.path.ends_with("wheels") => {
-                dir || ext == Some("whl") || name == "origin.json"
-            }
-            "pip 下载缓存" => {
-                dir || name
-                    .strip_suffix(".body")
-                    .unwrap_or(name)
-                    .bytes()
-                    .all(|c| c.is_ascii_hexdigit())
-            }
-            "图形着色器缓存" => {
-                dir || name.bytes().all(|c| c.is_ascii_hexdigit())
-                    || matches!(name, "index" | "mesa_cache.db" | "mesa_cache.idx")
-            }
-            "Rust 构建产物" if dirs.len() == 1 => {
+            CacheKind::Bytecode => !dir && ext == Some("pyc"),
+            CacheKind::Thumbnails => match (depth, dir) {
+                (1, true) => matches!(name, "normal" | "large" | "x-large" | "xx-large" | "fail"),
+                (2, true) => item.path().parent().is_some_and(|p| p.ends_with("fail")),
+                (2 | 3, false) => name.strip_suffix(".png").is_some_and(|s| hex(s, 32)),
+                _ => false,
+            },
+            CacheKind::CargoRegistry => match (depth, dir) {
+                (1, true) => name
+                    .rsplit_once('-')
+                    .is_some_and(|(host, id)| !host.is_empty() && hex(id, 16)),
+                (2, false) => ext == Some("crate"),
+                _ => false,
+            },
+            CacheKind::Pip if entry.path.ends_with("wheels") => match (depth, dir) {
+                (1..=3, true) => hex(name, 2),
+                (4, true) => hex(name, 50) || hex(name, 58),
+                (5, false) => ext == Some("whl") || name == "origin.json",
+                _ => false,
+            },
+            CacheKind::Pip => match (depth, dir) {
+                (1..=5, true) => hex(name, 1),
+                (6, false) => hex(name.strip_suffix(".body").unwrap_or(name), 56),
+                _ => false,
+            },
+            CacheKind::Shaders => match (depth, dir) {
+                (1, true) => {
+                    hex(name, 2)
+                        || name
+                            .strip_prefix("part")
+                            .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+                }
+                (1 | 2, false) => {
+                    hex(name, 38) || matches!(name, "index" | "mesa_cache.db" | "mesa_cache.idx")
+                }
+                _ => false,
+            },
+            CacheKind::CargoBuild if dirs.len() == 1 => {
                 if dir {
                     matches!(
                         name,
@@ -302,7 +349,7 @@ fn inspect_cache(entry: &Entry, cancel: &AtomicBool) -> Check<Vec<File>> {
                     matches!(name, ".rustc_info.json" | "CACHEDIR.TAG" | ".cargo-lock")
                 }
             }
-            "Rust 构建产物" => true,
+            CacheKind::CargoBuild => true,
             _ => false,
         };
         if !expected {
@@ -320,15 +367,20 @@ fn inspect_cache(entry: &Entry, cancel: &AtomicBool) -> Check<Vec<File>> {
             dirs.push(fs::read_dir(item.path()).map_err(|_| CHANGED)?);
         } else {
             #[cfg(unix)]
-            let duplicate = {
+            let file_id = {
                 use std::os::unix::fs::MetadataExt;
-                if inode_set.len() >= 524_288 {
-                    return Err(UNSUPPORTED);
-                }
-                meta.nlink() > 1 && !inode_set.insert(meta.ino())
+                (meta.nlink() > 1).then(|| meta.ino())
             };
             #[cfg(windows)]
-            let duplicate = false;
+            let file_id = Some(usage::cleanup_file_id(&item.path()).map_err(|_| CHANGED)?);
+            let duplicate = if let Some(id) = file_id {
+                if id == 0 || (inode_set.len() >= usage::MAX_IDS && !inode_set.contains(&id)) {
+                    return Err(UNSUPPORTED);
+                }
+                !inode_set.insert(id)
+            } else {
+                false
+            };
             if !duplicate {
                 files += 1;
                 apparent = apparent.saturating_add(meta.len());
@@ -386,6 +438,9 @@ fn recycle(path: &Path) -> Check<()> {
 
 fn process(home: &Path, entry: &Entry, permanent: bool, cancel: &AtomicBool) -> Check<()> {
     check_cancel(cancel)?;
+    if !eligible(entry, permanent) {
+        return Err(UNSUPPORTED);
+    }
     if protected(home, &entry.path) {
         return Err(UNSAFE);
     }
@@ -415,7 +470,7 @@ fn process(home: &Path, entry: &Entry, permanent: bool, cancel: &AtomicBool) -> 
         }
         locks
     } else {
-        if permanent || !entry.kind.is_empty() {
+        if permanent || entry.kind != CacheKind::None {
             return Err(UNSUPPORTED);
         }
         Vec::new()
@@ -438,6 +493,9 @@ fn process(home: &Path, entry: &Entry, permanent: bool, cancel: &AtomicBool) -> 
 pub fn run(home: &Path, entries: &[Entry], permanent: bool, cancel: &AtomicBool) -> String {
     if entries.is_empty() {
         return "未选择清理项目".into();
+    }
+    if entries.iter().any(|e| !eligible(e, permanent)) {
+        return "包含不可清理或仅可回收的项目，未执行清理".into();
     }
     if home.parent().is_none()
         || home_dir().as_deref() != Some(home)
@@ -777,6 +835,69 @@ mod tests {
     }
 
     #[test]
+    fn hard_links_count_once_and_unverified_totals_never_authorize_cleanup() {
+        let home = Temp::new();
+        let cache = home.cache();
+        fs::hard_link(cache.path.join("test.pyc"), cache.path.join("alias.pyc")).unwrap();
+        let flag = AtomicBool::new(false);
+        let mut entry = usage::scan(&home.0, &flag, |_| {})
+            .unwrap()
+            .caches
+            .remove(0);
+        assert_eq!(entry.files, 1);
+        assert!(inspect_cache(&entry, &flag).is_ok());
+        assert!(can_purge(&entry));
+        entry.approximate = true;
+        assert!(!can_purge(&entry));
+        for permanent in [false, true] {
+            assert_eq!(process(&home.0, &entry, permanent, &flag), Err(UNSUPPORTED));
+        }
+        assert!(cache.path.join("test.pyc").exists());
+    }
+
+    #[test]
+    fn unexpected_pictures_are_not_thumbnails() {
+        let home = Temp::new();
+        let cache = home.0.join(".cache/thumbnails/normal");
+        fs::create_dir_all(&cache).unwrap();
+        let pic = cache.join("family.png");
+        fs::write(&pic, vec![0; 8192]).unwrap();
+        let flag = AtomicBool::new(false);
+        let scan = || {
+            usage::scan(&home.0, &flag, |_| {})
+                .unwrap()
+                .caches
+                .remove(0)
+        };
+        assert_eq!(process(&home.0, &scan(), true, &flag), Err(UNSUPPORTED));
+        assert!(pic.exists());
+        fs::rename(pic, cache.join("0123456789abcdef0123456789abcdef.png")).unwrap();
+        assert!(inspect_cache(&scan(), &flag).is_ok());
+    }
+
+    #[test]
+    fn build_subtrees_with_deliverables_are_recycle_only() {
+        let home = Temp::new();
+        let target = home.0.join("target");
+        fs::create_dir_all(target.join("release")).unwrap();
+        fs::write(home.0.join("Cargo.toml"), b"").unwrap();
+        fs::write(target.join(".rustc_info.json"), b"{}").unwrap();
+        let report = target.join("release/report.xlsx");
+        fs::write(&report, vec![1; 8192]).unwrap();
+        let flag = AtomicBool::new(false);
+        let entry = usage::scan(&home.0, &flag, |_| {})
+            .unwrap()
+            .caches
+            .remove(0);
+        assert_eq!(entry.kind, CacheKind::CargoBuild);
+        assert!(!can_purge(&entry));
+        assert!(allowed_cache(&home.0, &entry));
+        assert!(inspect_cache(&entry, &flag).is_ok());
+        assert_eq!(process(&home.0, &entry, true, &flag), Err(UNSUPPORTED));
+        assert!(report.exists());
+    }
+
+    #[test]
     fn active_cargo_build_is_preserved() {
         let home = Temp::new();
         let target = home.0.join("target");
@@ -792,7 +913,8 @@ mod tests {
             .unwrap()
             .caches
             .remove(0);
-        assert_eq!(process(&home.0, &entry, true, &flag), Err(BUSY));
+        assert_eq!(process(&home.0, &entry, true, &flag), Err(UNSUPPORTED));
+        assert_eq!(process(&home.0, &entry, false, &flag), Err(BUSY));
         assert!(blob.exists());
         drop(lock);
     }

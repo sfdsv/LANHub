@@ -61,6 +61,14 @@ fn encode(mut body: Value, token: &str) -> anyhow::Result<Vec<u8>> {
 }
 
 impl Client {
+    pub fn connected(&self) -> bool {
+        !self.tx.is_closed()
+    }
+
+    pub fn disconnect(&self) {
+        self.tx.close();
+    }
+
     pub fn connect() -> anyhow::Result<(Client, Value, Events)> {
         let port = env::var("LANHUB_PORT")
             .context("请从托盘打开 LANHub")?

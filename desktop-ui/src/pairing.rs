@@ -61,6 +61,23 @@ fn pair_code(label: &'static str, code: String) -> Div {
 }
 
 impl Hub {
+    pub(super) fn pairing_navigation(
+        &mut self,
+        direction: gpui::NavigationDirection,
+        cx: &mut Context<Self>,
+    ) {
+        if direction != gpui::NavigationDirection::Back {
+            return;
+        }
+        if self.pairing.hosting.is_none() {
+            self.close(cx);
+        } else if !self.pairing.available() {
+            self.note = "正在处理配对请求，请稍后再试。".into();
+        } else {
+            self.confirm_leave(cx);
+        }
+    }
+
     pub(super) fn start_pairing(&mut self, device: Value, cx: &mut Context<Self>) {
         self.begin("pairing", cx);
         self.pairing = PairState {
@@ -211,12 +228,20 @@ impl Hub {
             self.note = "配对已结束，请刷新设备列表。".into();
             return;
         }
-        self.confirm("配对成功 · 启用剪贴板同步？",
-            format!("已与「{name}」配对。启用后将切换到此设备，密码、令牌和截图也可能发送给对方。\n\n两端都开启且显示「已连接」后，再复制新内容。键鼠共享需单独开启。"),
-            cx,move|h,cx|h.call("activate",json!({"deviceId":id}),cx,|h,r,cx|{
-                h.note=match r{Ok(_)=>"本机已开启同步，请在对方也开启。".into(),Err(e)=>e};
-                h.refresh(cx);
-            }));
+        self.confirm(
+            "配对成功 · 启用剪贴板同步？",
+            format!("已与「{name}」配对。同步后密码、令牌和截图也可能发送给对方。两端都显示「已连接」后再复制新内容。键鼠共享需单独开启。"),
+            cx,
+            move |h, cx| {
+                h.call("activate", json!({"deviceId":id}), cx, |h, r, cx| {
+                    h.note = match r {
+                        Ok(_) => "本机已开启同步，请在对方也开启。".into(),
+                        Err(e) => e,
+                    };
+                    h.refresh(cx);
+                })
+            },
+        );
     }
 
     fn pair_fields(&self, hosting: bool, cx: &mut Context<Self>) -> Div {
@@ -230,9 +255,9 @@ impl Hub {
             let hint = if p.state["discovery"] != true {
                 "附近设备发现不可用（UDP 47523），可直接输入对方的 IP。"
             } else if peers.is_empty() {
-                "正在查找附近设备，也可以直接输入 IP。"
+                "查找附近设备中，也可输入 IP。"
             } else {
-                "附近等待配对的设备 · 点击填入 IP"
+                "附近设备 · 点击填入 IP"
             };
             content = content.child(text(hint, 14., QUIET));
             if !peers.is_empty() {
@@ -276,16 +301,17 @@ impl Hub {
             cx,
         ));
         if hosting {
-            content = content.child(pair_code("一次性配对码", s(&p.state["pin"])))
+            content = content
+                .child(pair_code("一次性配对码", s(&p.state["pin"])))
                 .child(text(
-                    "点击「等待连接」后，将这组数字告诉对方。等待时仅在所选局域网广播主机名，配对码不会广播。",
+                    "等待连接后请告知对方配对码。仅在所选局域网广播主机名，不广播配对码。",
                     13.,
                     QUIET,
                 ));
         } else {
             content = content
                 .child(
-                    self.field("pair-pin", "一次性配对码 · 6 位数字", cx)
+                    self.field("pair-pin", "6 位一次性配对码", cx)
                         .id("pair-pin-field")
                         .on_key_down(cx.listener(|h, key: &gpui::KeyDownEvent, _, cx| {
                             if key.keystroke.key == "enter" {
@@ -296,7 +322,7 @@ impl Hub {
                         })),
                 )
                 .child(text(
-                    "请让对方先点击「等待连接」。附近设备尚未验证，请核对后再配对。",
+                    "请让对方先点「等待连接」。附近设备未经验证，请核对身份。",
                     13.,
                     QUIET,
                 ));
@@ -322,11 +348,7 @@ impl Hub {
             body = body
                 .child(strong(format!("对方设备 · {}", s(&state["name"])), 16.))
                 .child(pair_code("双方校验码", s(&state["code"])))
-                .child(text(
-                    "请核对两边显示的设备名称和校验码。校验码必须完全一致。",
-                    14.,
-                    INK,
-                ))
+                .child(text("请核对两端设备名，校验码须完全一致。", 14., INK))
                 .child(
                     row()
                         .child(text("对方证书 SHA-256", 13., QUIET))
@@ -397,10 +419,25 @@ impl Hub {
             let a = p.device.clone();
             let b = a.clone();
             return body
-                .child(text("在一台电脑上发起配对，在另一台电脑输入配对码。核对双方显示的校验码后，两端都需要确认。",14.,QUIET))
-                .child(row().justify_end().gap(px(10.))
-                    .child(button("join-pair","输入配对码",cx,move |h,_,cx|h.pair_device(b.clone(),false,cx)))
-                    .child(primary("host-pair","发起配对",cx,move |h,_,cx|h.pair_device(a.clone(),true,cx))));
+                .child(text(
+                    "一端发起，另一端输入配对码。核对校验码后双方确认。",
+                    14.,
+                    QUIET,
+                ))
+                .child(
+                    row()
+                        .justify_end()
+                        .gap(px(10.))
+                        .child(button(
+                            "join-pair",
+                            "输入配对码",
+                            cx,
+                            move |h, _, cx| h.pair_device(b.clone(), false, cx),
+                        ))
+                        .child(primary("host-pair", "发起配对", cx, move |h, _, cx| {
+                            h.pair_device(a.clone(), true, cx)
+                        })),
+                );
         };
         body = body.child(match stage {
             "loading" => text("正在准备配对…", 14., QUIET),
@@ -410,16 +447,19 @@ impl Hub {
                 .child(text("请用新的配对码重试。若无法连接，核对发起端的局域网 IP 和 TCP 47522。搜不到设备时可手动输入 IP。",13.,QUIET)),
             _ => self.pair_progress(hosting, cx),
         });
-        let mut buttons = row().gap(px(10.)).justify_end().child(button(
-            "pair-cancel",
-            if stage == "verify" {
-                "拒绝"
-            } else {
-                "取消"
-            },
-            cx,
-            |h, _, cx| h.close(cx),
-        ));
+        let mut buttons = row().gap(px(10.)).justify_end();
+        if matches!(stage, "verify" | "waiting" | "confirmed") || !p.available() {
+            buttons = buttons.child(button(
+                "pair-cancel",
+                if stage == "verify" {
+                    "拒绝"
+                } else {
+                    "取消配对"
+                },
+                cx,
+                |h, _, cx| h.close(cx),
+            ));
+        }
         let action = match stage {
             "ready" => Some((if hosting { "等待连接" } else { "连接" }, "pairStart")),
             "verify" => Some(("一致，确认配对", "pairConfirm")),

@@ -297,13 +297,15 @@ impl Publisher {
 
     pub fn tick(&mut self, cfg: &Value, done: impl FnOnce(bool) + Send + 'static) -> Result<()> {
         if self.running.is_none()
-            && let Some(d) = self.pending.pop_front()
+            && let Some(d) = self.pending.front()
         {
+            // Keep the pending item on a transient spawn error. The owner
+            // schedules the next attempt alongside the status-file retry.
             let item = d.clone();
             thread::Builder::new().spawn(move || {
                 done(std::panic::catch_unwind(|| publish(&item).is_ok()).unwrap_or(false));
             })?;
-            self.running = Some(d);
+            self.running = self.pending.pop_front();
         }
         if !self.dirty {
             return Ok(());

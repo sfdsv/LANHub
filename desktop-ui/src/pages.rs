@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{ClipboardItem, PathPromptOptions};
+use gpui::{ExternalPaths, PathPromptOptions};
 
 fn items(data: &Value) -> &[Value] {
     data.as_array().map(Vec::as_slice).unwrap_or_default()
@@ -60,6 +60,67 @@ impl Hub {
                 }
             },
         )
+    }
+
+    fn confirm_drop(&mut self, device: &Value, files: &ExternalPaths, cx: &mut Context<Self>) {
+        if self.page != 0
+            || self.picking
+            || self.confirm_box.is_some()
+            || !self.modal.is_empty()
+            || device["send"] != true
+            || self.data["standalone"] == true
+        {
+            return;
+        }
+        let paths = files.paths();
+        if paths.is_empty()
+            || paths.iter().any(|p| {
+                !p.is_absolute()
+                    || p.file_name().is_none()
+                    || p.to_str().is_none_or(|s| s.chars().any(char::is_control))
+            })
+        {
+            self.note = "请拖入本地文件或文件夹，路径须为有效文字。".into();
+            cx.notify();
+            return;
+        }
+        // No stat or canonicalization on the render thread, even for a
+        // disconnected network drive. The transfer worker checks every node.
+        let preview = paths
+            .iter()
+            .take(4)
+            .map(|p| {
+                let name = p.file_name().unwrap().to_string_lossy();
+                if name.chars().count() > 72 {
+                    format!("{}…", name.chars().take(72).collect::<String>())
+                } else {
+                    name.into_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let folder = device["folder"]
+            .as_str()
+            .filter(|f| !f.is_empty())
+            .unwrap_or("~/LANHub");
+        let message = format!(
+            "目标设备　{}（{}）\n接收目录　{folder}\n\n{preview}{}\n\n同名项目会自动重命名。",
+            s(&device["name"]),
+            s(&device["host"]),
+            if paths.len() > 4 {
+                format!("\n另有 {} 项", paths.len() - 4)
+            } else {
+                String::new()
+            }
+        );
+        let args = json!({"deviceId":device["id"],"paths":paths,
+            "expected":{"host":device["host"],"port":device["port"],"user":device["user"],"folder":device["folder"]}});
+        self.confirm(
+            format!("发送 {} 项", paths.len()),
+            message,
+            cx,
+            move |h, cx| h.run("send", args, cx),
+        );
     }
 
     pub(super) fn inbox(&mut self, cx: &mut Context<Self>) {
@@ -145,6 +206,25 @@ impl Hub {
             let pair = d.clone();
             form = form
                 .child(strong(s(&d["name"]), 16.))
+                .when(d["send"] == true, |v| {
+                    let target = d.clone();
+                    v.child(button(
+                        "browse-inbox",
+                        "浏览接收目录",
+                        cx,
+                        move |h, _, cx| {
+                            h.close(cx);
+                            h.open_inbox_sftp(target.clone(), cx)
+                        },
+                    ))
+                })
+                .child({
+                    let target = d.clone();
+                    button("device-sent", "发送记录", cx, move |h, _, cx| {
+                        h.close(cx);
+                        h.sent_to(&target, cx)
+                    })
+                })
                 .when(d["host"].as_str().is_some_and(|v| !v.is_empty()), |v| {
                     let target = d.clone();
                     v.child(button(
@@ -157,15 +237,16 @@ impl Hub {
                         },
                     ))
                 })
-                .child(button(
-                    "edit",
-                    "编辑设备与权限",
-                    cx,
-                    move |h, _, cx| h.edit_device(edit.clone(), cx),
-                ))
+                .child(button("edit", "编辑设备", cx, move |h, _, cx| {
+                    h.edit_device(edit.clone(), cx)
+                }))
                 .child(button(
                     "pair",
-                    "发起或加入配对",
+                    if d["paired"] == true {
+                        "重新配对"
+                    } else {
+                        "配对"
+                    },
                     cx,
                     move |h, _, cx| h.start_pairing(pair.clone(), cx),
                 ));
@@ -173,11 +254,13 @@ impl Hub {
             if let Some(action) = self.input_share_action(d, cx) {
                 form = form.child(action);
             }
-            if d["paired"] == true {
+            if d["paired"] == true
+                && !(self.data["active"] == d["id"] && self.data["enabled"] == true)
+            {
                 let peer = d.clone();
                 form = form.child(button(
                     "activate",
-                    "切换剪贴板到此设备",
+                    "切换剪贴板",
                     cx,
                     move |h, _, cx| h.confirm_clipboard(peer.clone(), cx),
                 ));
@@ -333,7 +416,18 @@ impl Hub {
                         |h, _, cx| h.begin("connections-连接详情", cx),
                     )),
             )
-            .child(text(format!("已配置设备  ·  {}", devices.len()), 13., QUIET).mt(px(6.)));
+            .when(!devices.is_empty(), |v| {
+                v.child(
+                    row()
+                        .justify_between()
+                        .child(text(format!("{} 台设备", devices.len()), 13., QUIET))
+                        .when(
+                            devices.iter().any(|d| d["send"] == true)
+                                && self.data["standalone"] != true,
+                            |v| v.child(text("拖到设备上发送", 13., QUIET)),
+                        ),
+                )
+            });
         for (i, d) in devices.iter().enumerate() {
             let can_send = d["send"] == true;
             let mut labels = vec![];
@@ -342,7 +436,7 @@ impl Hub {
             }
             labels.push(
                 if !can_send {
-                    "文件发送已关闭"
+                    "未启用发送"
                 } else if d["menu"] == true {
                     "右键可发送"
                 } else {
@@ -356,48 +450,49 @@ impl Hub {
             // Share one immutable snapshot between the card's click handlers.
             let edit = std::rc::Rc::new(d.clone());
             let menu = edit.clone();
-            let mut top = row()
-                .gap(px(10.))
-                .child(
-                    row()
-                        .size(px(38.))
-                        .flex_shrink_0()
-                        .rounded(px(10.))
-                        .justify_center()
-                        .bg(rgb(0xe4f3f1))
-                        .child(icon(
-                            if d["paired"] == true {
-                                "screen"
-                            } else {
-                                "server"
-                            },
-                            21.,
-                            TEAL,
-                        )),
-                )
-                .child(
-                    column()
-                        .flex_1()
-                        .min_w_0()
-                        .child(strong(s(&d["name"]), 16.).truncate())
-                        .child(text(labels.join("  ·  "), 13., QUIET).truncate()),
-                );
+            let details = action(("device-details", i), cx, move |h, _, cx| {
+                h.selected = (*menu).clone();
+                h.begin("device-设备操作", cx)
+            })
+            .flex_1()
+            .min_w_0()
+            .gap(px(10.))
+            .child(
+                row()
+                    .size(px(38.))
+                    .flex_shrink_0()
+                    .rounded(px(10.))
+                    .justify_center()
+                    .bg(rgb(0xe4f3f1))
+                    .child(icon(
+                        if d["paired"] == true {
+                            "screen"
+                        } else {
+                            "server"
+                        },
+                        21.,
+                        TEAL,
+                    )),
+            )
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .child(strong(s(&d["name"]), 16.).truncate())
+                    .child(text(labels.join("  ·  "), 13., QUIET).truncate()),
+            )
+            .child(icon("more", 18., QUIET));
+            let mut top = row().gap(px(10.)).child(details);
             if d["host"].as_str().is_some_and(|v| !v.is_empty()) {
                 let target = edit.clone();
                 let browse = edit.clone();
                 top = top
-                    .child(button(
-                        ("ssh-shell", i),
-                        "SSH 终端",
-                        cx,
-                        move |h, _, cx| h.open_terminal(terminal::Client::Ssh, &target, cx),
-                    ))
-                    .child(button(
-                        ("sftp-files", i),
-                        "SFTP 浏览",
-                        cx,
-                        move |h, _, cx| h.open_sftp((*browse).clone(), cx),
-                    ));
+                    .child(button(("ssh-shell", i), "SSH", cx, move |h, _, cx| {
+                        h.open_terminal(terminal::Client::Ssh, &target, cx)
+                    }))
+                    .child(button(("sftp-files", i), "SFTP", cx, move |h, _, cx| {
+                        h.open_sftp((*browse).clone(), cx)
+                    }));
             }
             if can_send {
                 let folder = d["id"].clone();
@@ -414,205 +509,112 @@ impl Hub {
                         h.pick(file.clone(), false, cx)
                     }));
             }
-            top = top.child(
-                action(("menu", i), cx, move |h, _, cx| {
-                    h.selected = (*menu).clone();
-                    h.begin("device-设备操作", cx)
-                })
-                .size(px(32.))
-                .child(icon("more", 20., QUIET)),
-            );
+            let drop_target = edit.clone();
+            let inspect = edit.clone();
             body = body.child(
-                surface().gap(px(12.)).child(top).child(
-                    row()
-                        .gap(px(10.))
-                        .border_t_1()
-                        .border_color(rgb(BORDER))
-                        .pt(px(10.))
-                        .child(text("接收目录", 13., QUIET))
-                        .child(
-                            text(s(&d["folder"]), 14., INK)
+                surface()
+                    .id(("target", i))
+                    .when(can_send && self.data["standalone"] != true, |v| {
+                        v.drag_over::<ExternalPaths>(|style, _, _, _| {
+                            style.bg(rgb(0xe3f3f0)).border_color(rgb(TEAL))
+                        })
+                        .on_drop(cx.listener(
+                            move |h, files: &ExternalPaths, _, cx| {
+                                h.confirm_drop(&drop_target, files, cx)
+                            },
+                        ))
+                    })
+                    .gap(px(8.))
+                    .py(px(12.))
+                    .child(top)
+                    .child(
+                        row()
+                            .gap(px(10.))
+                            .border_t_1()
+                            .border_color(rgb(BORDER))
+                            .pt(px(8.))
+                            .child(
+                                action(("path", i), cx, move |h, _, cx| {
+                                    h.edit_folder((*edit).clone(), cx)
+                                })
                                 .flex_1()
                                 .min_w_0()
-                                .truncate(),
-                        )
-                        .child(
-                            text(s(&d["inboxStatus"]), 12., TEAL)
-                                .max_w(px(120.))
-                                .truncate(),
-                        )
-                        .child(
-                            action(("path", i), cx, move |h, _, cx| {
-                                h.edit_folder((*edit).clone(), cx)
-                            })
-                            .px(px(7.))
-                            .h(px(30.))
-                            .child(text("修改目录", 14., TEAL)),
-                        ),
-                ),
+                                .px(px(7.))
+                                .h(px(30.))
+                                .child(icon("inbox", 17., QUIET))
+                                .child(
+                                    text(s(&d["folder"]), 14., INK)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate(),
+                                )
+                                .child(text("修改目录", 14., TEAL).flex_shrink_0()),
+                            )
+                            .when_some(
+                                d["inboxStatus"].as_str().filter(|s| !s.is_empty()),
+                                |v, status| {
+                                    v.child(
+                                        text(status.to_owned(), 12., TEAL)
+                                            .max_w(px(120.))
+                                            .truncate(),
+                                    )
+                                },
+                            )
+                            .when(can_send && self.data["standalone"] != true, |v| {
+                                v.child(
+                                    action(("check-inbox", i), cx, move |h, _, cx| {
+                                        h.check_inbox(&inspect, cx)
+                                    })
+                                    .px(px(7.))
+                                    .h(px(30.))
+                                    .child(text(
+                                        "检查空间",
+                                        14.,
+                                        TEAL,
+                                    )),
+                                )
+                            }),
+                    ),
             );
         }
         body.when(devices.is_empty(), |v| {
-            v.child(surface().child(text(
-                "点击「添加设备」配置文件发送目标，或发起设备配对。",
-                14.,
-                QUIET,
-            )))
+            v.child(surface().child(text("暂无设备，可添加 SSH 主机或配对。", 14., QUIET)))
         })
     }
 
-    pub(super) fn transfers(&self, cx: &mut Context<Self>) -> Div {
-        let mut tabs = row().gap(px(10.));
-        for (i, label) in ["全部", "已接收", "已发送"].into_iter().enumerate() {
-            let selected = i == self.filter;
-            tabs = tabs.child(
-                action(("tab", i), cx, move |h, _, _| h.filter = i)
-                    .px(px(16.))
-                    .h(px(34.))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(if selected { 0xcce5e1 } else { WHITE }))
-                    .child(text(label, 14., INK)),
-            );
-        }
-        let mut body = list().child(tabs);
-        let mut count = 0;
-        for (i, t) in items(&self.data["tasks"]).iter().enumerate() {
-            let incoming = t["direction"] == "in";
-            if self.filter != 0 && (self.filter == 1) != incoming {
-                continue;
-            }
-            count += 1;
-            let paused = t["state"] == "已暂停";
-            let active = t["state"] == "传输中";
-            let mut head = row()
-                .gap(px(10.))
-                .child(
-                    strong(
-                        format!(
-                            "{}  {}",
-                            if incoming { "来自" } else { "发往" },
-                            s(&t["target"])
-                        ),
-                        15.,
-                    )
-                    .flex_1()
-                    .min_w_0()
-                    .truncate(),
-                )
-                .child(text(s(&t["when"]), 12., QUIET))
-                .child(text(
-                    s(&t["state"]),
-                    14.,
-                    if t["state"] == "失败" {
-                        0xb33730
-                    } else {
-                        TEAL
-                    },
-                ));
-            if t["canPause"] == true || paused {
-                let args = json!({"index":t["index"]});
-                head = head.child(button(
-                    ("pause", i),
-                    if paused { "继续传输" } else { "暂停" },
-                    cx,
-                    move |h, _, cx| {
-                        h.run(if paused { "resume" } else { "pause" }, args.clone(), cx)
-                    },
-                ));
-            }
-            if active || paused {
-                let args = json!({"index":t["index"]});
-                head = head.child(button(("cancel", i), "取消", cx, move |h, _, cx| {
-                    h.run("cancel", args.clone(), cx)
-                }));
-            }
-            let mut card = surface().gap(px(9.)).child(head);
-            if active || paused {
-                let fraction =
-                    (t["progress"].as_f64().unwrap_or_default() / 100.).clamp(0., 1.) as f32;
-                card = card.child(
-                    div()
-                        .w_full()
-                        .bg(rgb(BORDER))
-                        .rounded_full()
-                        .h(px(6.))
-                        .child(
-                            div()
-                                .h_full()
-                                .bg(rgb(TEAL))
-                                .rounded_full()
-                                .w(gpui::relative(fraction)),
-                        ),
-                );
-            }
-            if items(&t["paths"]).is_empty() {
-                card = card.child(text(s(&t["detail"]), 13., QUIET))
-            }
-            for (j, item) in items(&t["paths"]).iter().enumerate() {
-                let path = s(item);
-                let copied = path.clone();
-                let id = |action: &str| SharedString::from(format!("task-{i}-{j}-{action}"));
-                let mut entry = row()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .pt(px(10.))
-                    .gap(px(7.))
-                    .child(
-                        column()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                strong(
-                                    path.rsplit(['/', '\\']).next().unwrap_or("").to_owned(),
-                                    14.,
-                                )
-                                .truncate(),
-                            )
-                            .child(text(path.clone(), 13., QUIET).truncate()),
-                    )
-                    .child(button(id("copy"), "复制路径", cx, move |h, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                        h.note = "已复制路径".into();
-                    }));
-                if incoming {
-                    for (action, label, folder) in
-                        [("locate", "定位", true), ("open", "打开", false)]
-                    {
-                        let args = json!({"record":t["id"],"index":j,"folder":folder});
-                        entry = entry.child(button(id(action), label, cx, move |h, _, cx| {
-                            h.run("openReceived", args.clone(), cx)
-                        }));
-                    }
-                } else if self.data["standalone"] != true {
-                    let task = json!({"deviceId":t["deviceId"],"id":t["id"],"target":t["target"]});
-                    entry = entry.child(button(
-                        id("remote"),
-                        "查看远程目录",
-                        cx,
-                        move |h, _, cx| h.browse_remote(task.clone(), path.clone(), cx),
-                    ));
-                }
-                card = card.child(entry);
-            }
-            if let Some(warning) = t["warning"].as_str() {
-                card = card.child(text(warning.to_owned(), 13., 0xb85a13))
-            }
-            body = body.child(card);
-        }
-        body.when(count == 0, |v| {
-            v.child(surface().child(text("暂无传输记录", 14., QUIET)))
-        })
-    }
     pub(super) fn settings(&self, cx: &mut Context<Self>) -> Div {
         let auto = self.data["auto"] == true;
         let portable = self.data["portable"] == true;
-        list().child(surface().py(px(28.)).child(row().gap(px(14.)).child(icon("power",22.,QUIET))
-            .child(info("登录后自动启动",if portable{"便携版不注册登录自启和右键菜单"}else{"关闭窗口后保留托盘和后台传输"}))
-            .when(!portable,|v|v.child(switch("auto",auto,cx,move|h,_,cx|h.run("auto",json!({"value":!auto}),cx))))))
-          .child(surface().py(px(28.)).child(row().gap(px(14.)).child(icon("shield",22.,QUIET))
-            .child(info("剪贴板隐私","同步期间，密码、令牌和截图也可能发送至当前设备。可在设备菜单中限制方向、文字和图片。"))))
-          .child(text(format!("LANHub {}   ·   Rust / GPUI",env!("CARGO_PKG_VERSION")),13.,QUIET))
+        let startup = if portable {
+            info("便携模式", "不注册登录自启和右键菜单")
+        } else {
+            info("登录自启", "关闭窗口后保留托盘和后台传输")
+        };
+        list()
+            .child(
+                surface().child(
+                    row()
+                        .gap(px(14.))
+                        .child(icon("power", 22., QUIET))
+                        .child(startup)
+                        .when(!portable, |v| {
+                            v.child(switch("auto", auto, cx, move |h, _, cx| {
+                                h.run("auto", json!({"value":!auto}), cx)
+                            }))
+                        }),
+                ),
+            )
+            .child(
+                surface().child(
+                    row()
+                        .gap(px(14.))
+                        .child(icon("shield", 22., QUIET))
+                        .child(info(
+                            "剪贴板隐私",
+                            "密码、令牌和截图可能被同步。可在「编辑设备」限制方向和内容。",
+                        )),
+                ),
+            )
     }
 }
 

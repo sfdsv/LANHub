@@ -138,7 +138,7 @@ pub(super) fn status(data: &Value, peer: Option<&Value>) -> (&'static str, Strin
     let hint = if peer.is_some() {
         "两端都开启后，可用任一套键鼠控制另一台电脑。"
     } else if paired(data).next().is_some() {
-        "在目标设备的「⋮」菜单中选择「开启键鼠共享」。"
+        "在「我的设备」点击目标设备名称，选择「开启键鼠共享」。"
     } else {
         "请先配对设备。"
     };

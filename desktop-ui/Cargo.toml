@@ -5,7 +5,12 @@ edition = "2024"
 rust-version = "1.100"
 publish = false
 
+[dev-dependencies]
+lanhub-ntfs = { path = "../crates/lanhub-ntfs" }
+lanhub-sftp = { path = "../crates/lanhub-sftp", features = ["test-server"] }
+
 [dependencies]
+lanhub-sftp = { path = "../crates/lanhub-sftp" }
 anyhow = "1"
 base64 = "=0.23.1"
 getrandom = "0.2"
@@ -23,6 +28,7 @@ debug = 0
 strip = "debuginfo"
 
 [target.'cfg(windows)'.dependencies]
+lanhub-ntfs = { path = "../crates/lanhub-ntfs" }
 windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_Foundation"] }
 windows-core = "=0.62.2"
 

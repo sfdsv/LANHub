@@ -43,7 +43,7 @@ pub fn validate_target(device: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn executable() -> PathBuf {
+pub fn executable() -> PathBuf {
     #[cfg(windows)]
     {
         // Git for Windows OpenSSH handles redirected binary pipes, including SFTP.
@@ -85,7 +85,7 @@ fn overrides(cmd: &mut Command, device: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn sftp_command(device: &Value) -> Result<Command> {
+fn sftp_base() -> Command {
     let mut cmd = background();
     cmd.args([
         "-T",
@@ -102,8 +102,67 @@ pub(super) fn sftp_command(device: &Value) -> Result<Command> {
         "-o",
         "ControlPath=none",
     ]);
+    cmd
+}
+
+pub(super) fn sftp_command(device: &Value) -> Result<Command> {
+    let mut cmd = sftp_base();
     overrides(&mut cmd, device)?;
     cmd.args(["-s", device["host"].as_str().unwrap(), "sftp"]);
+    Ok(cmd)
+}
+
+fn endpoint_host(raw: &str) -> Result<&str> {
+    let host = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    ensure!(safe_host(host), "SSH 主机地址无效");
+    if host.contains(':') {
+        let ip = if let Some((ip, zone)) = host.split_once('%') {
+            ensure!(
+                safe_host(zone) && !zone.contains(['%', ':']),
+                "IPv6 区域无效"
+            );
+            ip
+        } else {
+            host
+        };
+        ensure!(ip.parse::<std::net::Ipv6Addr>().is_ok(), "IPv6 地址无效");
+    } else {
+        ensure!(raw == host && !host.contains('%'), "SSH 主机地址无效");
+    }
+    Ok(host)
+}
+
+/// Keep the original Host stanza for identities and jump hosts. Override
+/// the destination tuple on the command line so a second config read cannot
+/// silently retarget a previously checked transfer.
+pub(super) fn pinned_sftp_command(device: &Value, endpoint: &str) -> Result<Command> {
+    validate_target(device)?;
+    let (user, address) = endpoint.split_once('@').context("缺少 SSH 登录用户")?;
+    // resolve() uses user@host:port, including unbracketed IPv6 literals.
+    let (raw, port) = address.rsplit_once(':').context("缺少 SSH 端口")?;
+    let host = endpoint_host(raw)?;
+    ensure!(port.bytes().all(|b| b.is_ascii_digit()), "SSH 端口无效");
+    let port = port.parse::<u16>().context("SSH 端口无效")?;
+    ensure!(port > 0 && safe_user(user), "SSH 登录用户或端口无效");
+    ensure!(
+        device["user"]
+            .as_str()
+            .is_none_or(|u| u.is_empty() || u == user)
+            && device["port"]
+                .as_u64()
+                .is_none_or(|p| p == 0 || p == u64::from(port)),
+        "SSH 用户或端口已变更，请重新核对目标"
+    );
+    let mut cmd = sftp_base();
+    // OpenSSH expands percent tokens in HostName, including IPv6 zone IDs.
+    cmd.args(["-o", "CanonicalizeHostname=no", "-o"])
+        .arg(format!("HostName={}", host.replace('%', "%%")))
+        .args(["-l", user, "-p"])
+        .arg(port.to_string())
+        .args(["-s", device["host"].as_str().unwrap(), "sftp"]);
     Ok(cmd)
 }
 
@@ -115,10 +174,7 @@ pub fn resolve(device: &Value) -> Result<String> {
 
 /// The editor validates its staged file with the same OpenSSH executable and
 /// bounded process lifetime as normal resolution, before atomic publication.
-pub(crate) fn resolve_with_config(
-    device: &Value,
-    config: Option<&std::path::Path>,
-) -> Result<String> {
+pub fn resolve_with_config(device: &Value, config: Option<&std::path::Path>) -> Result<String> {
     let mut cmd = background();
     cmd.arg("-G");
     if let Some(path) = config {
@@ -177,7 +233,7 @@ pub(crate) fn resolve_with_config(
             .map(|(_, val)| val.trim())
             .unwrap_or("")
     };
-    let (host, user) = (field("hostname"), field("user"));
+    let (host, user) = (endpoint_host(field("hostname"))?, field("user"));
     let port = field("port").parse::<u16>().context("设备端口无效")?;
     validate_target(&json!({"host":host,"user":user,"port":port}))?;
     ensure!(port > 0 && !user.is_empty(), "SSH 配置解析失败");

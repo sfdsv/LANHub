@@ -186,11 +186,19 @@ fn last_used(entry: &Value) -> String {
     format!("{origin}  {time}")
 }
 
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+enum DiskView {
+    #[default]
+    Mounted,
+    History,
+    Report,
+}
+
 #[derive(Default)]
 pub(super) struct DiskState {
     volumes: HashMap<String, space::Reply<Volume>>,
     checking: Option<space::Job>,
-    home_alias: String,
+    scan_instance: String,
     scan: Option<space::Job>,
     report: Option<space::Reply<space::Home>>,
     status: Value,
@@ -199,7 +207,8 @@ pub(super) struct DiskState {
     busy: String,
     message: String,
     failed: bool,
-    history: bool,
+    view: DiskView,
+    trail: crate::navigation::Trail<DiskView>,
     draft: Draft,
 }
 
@@ -209,12 +218,67 @@ struct Draft {
     smb: bool,
     alias: String,
     choosing_alias: bool,
+    reopen_alias: bool,
     auto_target: String,
     drive: String,
     error: String,
 }
 
+impl Draft {
+    fn navigate_alias(&mut self, direction: gpui::NavigationDirection) -> bool {
+        use gpui::NavigationDirection::{Back, Forward};
+        if self.smb || self.alias.is_empty() {
+            return false;
+        }
+        match direction {
+            Back if self.choosing_alias => {
+                self.choosing_alias = false;
+                self.reopen_alias = true;
+            }
+            Forward if self.reopen_alias => {
+                self.choosing_alias = true;
+                self.reopen_alias = false;
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 impl DiskState {
+    fn visit(&mut self, next: DiskView) -> bool {
+        if next == self.view
+            || (next == DiskView::Report && self.scan.is_none() && self.report.is_none())
+        {
+            return false;
+        }
+        self.trail.visit(self.view);
+        self.view = next;
+        true
+    }
+
+    fn travel(&mut self, direction: gpui::NavigationDirection) -> bool {
+        while let Some(view) = self.trail.step(self.view, direction) {
+            if view != self.view {
+                self.view = view;
+                return true;
+            }
+        }
+        false
+    }
+
+    // There is just one live job or cached reply. A remount or a new request
+    // must not make old history entries point at another host's report.
+    fn discard_report(&mut self) {
+        self.scan = None;
+        self.report = None;
+        self.scan_instance.clear();
+        if self.view == DiskView::Report {
+            self.view = DiskView::Mounted;
+        }
+        self.trail.retain(|view| *view != DiskView::Report);
+    }
+
     fn analysis_alias<'a>(&self, entry: &'a Value) -> Option<&'a str> {
         if entry["owned"] != true || smb(entry) {
             return None;
@@ -309,15 +373,48 @@ impl DiskState {
 }
 
 impl Hub {
+    pub(super) fn disk_dialog_navigation(
+        &mut self,
+        direction: gpui::NavigationDirection,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.modal, NEW | EDIT) || !self.disks.busy.is_empty() {
+            return;
+        }
+        if self.disks.draft.navigate_alias(direction) {
+            cx.notify();
+        } else if direction == gpui::NavigationDirection::Back {
+            self.confirm_leave(cx);
+        }
+    }
+
+    fn display_disk_view(&mut self, view: DiskView, cx: &mut Context<Self>) {
+        if self.disks.visit(view) {
+            self.branch_navigation();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn disk_navigation(
+        &mut self,
+        direction: gpui::NavigationDirection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let handled = self.disks.travel(direction);
+        if handled {
+            cx.notify();
+        }
+        handled
+    }
+
     fn read_volumes(&mut self, cx: &mut Context<Self>) {
         let d = &mut self.disks;
         if !d
             .rows("mounts")
             .iter()
-            .any(|entry| d.analysis_alias(entry) == Some(d.home_alias.as_str()))
+            .any(|entry| d.analysis_alias(entry).is_some() && entry["instance"] == d.scan_instance)
         {
-            d.scan = None;
-            d.report = None;
+            d.discard_report();
         }
         let targets = std::iter::once(String::new())
             .chain(d.rows("mounts").iter().filter_map(|item| {
@@ -354,30 +451,45 @@ impl Hub {
         .detach();
     }
 
-    fn analyze_home(&mut self, alias: String, cx: &mut Context<Self>) {
-        if self.disks.scan.is_some() || !self.disks.aliases.contains(&alias) {
+    fn analyze_home(&mut self, entry: &Value, cx: &mut Context<Self>) {
+        if self.disks.scan.is_some() || self.disks.analysis_alias(entry).is_none() {
             return;
         }
         let job = space::Job::default();
         let token = job.token();
-        let rx = space::analyze(alias.clone(), &job);
-        self.disks.home_alias = alias;
-        self.disks.report = None;
+        self.disks.discard_report();
+        self.disks.scan_instance = s(&entry["instance"]);
         self.disks.scan = Some(job);
-        cx.spawn(async move |this, cx| {
-            let result = rx
-                .recv()
-                .await
-                .unwrap_or_else(|_| Err("未能完成远端统计。".into()));
-            let _ = this.update(cx, |h, cx| {
-                if h.disks.scan.as_ref().is_some_and(|job| job.matches(&token)) {
-                    h.disks.report = Some(result);
+        self.display_disk_view(DiskView::Report, cx);
+        let args =
+            json!({"source":entry["source"],"target":entry["target"],"instance":entry["instance"]});
+        self.call("sshMountInspect", args, cx, move |h, result, cx| {
+            let Some(job) = h.disks.scan.as_ref().filter(|job| job.matches(&token)) else {
+                return;
+            };
+            let rx = match result.and_then(space::Endpoint::checked) {
+                Ok(endpoint) => space::analyze(endpoint, job),
+                Err(e) => {
+                    h.disks.report = Some(Err(e));
                     h.disks.scan = None;
-                    cx.notify();
+                    return;
                 }
-            });
-        })
-        .detach();
+            };
+            cx.spawn(async move |this, cx| {
+                let result = rx
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err("未能完成远端统计。".into()));
+                let _ = this.update(cx, |h, cx| {
+                    if h.disks.scan.as_ref().is_some_and(|job| job.matches(&token)) {
+                        h.disks.report = Some(result);
+                        h.disks.scan = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        });
     }
 
     pub(super) fn enter_disks(&mut self, cx: &mut Context<Self>) {
@@ -437,6 +549,9 @@ impl Hub {
             "sshMountOpen" => ("正在打开挂载目录…", ""),
             _ => return,
         };
+        if matches!(op, "sshMount" | "sshRemount") {
+            self.branch_navigation();
+        }
         self.disks.busy = busy.into();
         self.disks.message.clear();
         self.call(op, args, cx, move |hub, reply, cx| {
@@ -450,7 +565,7 @@ impl Hub {
                         state.status = status;
                     }
                     if matches!(op, "sshMount" | "sshRemount") {
-                        state.history = false;
+                        state.visit(DiskView::Mounted);
                     }
                     state.message = done.into();
                     if matches!(op, "sshMount" | "sshRemount" | "sshUnmount") {
@@ -557,6 +672,7 @@ impl Hub {
         }
         self.disks.draft.alias = alias.into();
         self.disks.draft.choosing_alias = false;
+        self.disks.draft.reopen_alias = false;
         self.disks.draft.error.clear();
     }
 
@@ -655,22 +771,31 @@ impl Hub {
                 .flex_shrink_0(),
             );
         let mut panel = None;
-        if let Some(alias) = alias {
+        if alias.is_some() {
             let d = &self.disks;
-            let selected = d.home_alias == alias;
-            let name = alias.to_owned();
-            if d.scan.is_none() {
+            let selected = entry["instance"] == d.scan_instance;
+            if selected && d.view != DiskView::Report && (d.scan.is_some() || d.report.is_some()) {
+                let label = if d.scan.is_some() {
+                    "查看进度"
+                } else {
+                    "查看报告"
+                };
+                head = head.child(button(("home-show", i), label, cx, |h, _, cx| {
+                    h.display_disk_view(DiskView::Report, cx)
+                }));
+            } else if d.scan.is_none() {
+                let current = entry.clone();
                 let label = if selected && d.report.is_some() {
                     "重新分析"
                 } else {
-                    "分析远端主目录"
+                    "分析主目录"
                 };
                 head = head.child(button(("home-scan", i), label, cx, move |h, _, cx| {
-                    h.analyze_home(name.clone(), cx)
+                    h.analyze_home(&current, cx)
                 }));
                 if selected && let Some(result) = &d.report {
-                    head = head.child(button(("home-close", i), "收起", cx, |h, _, _| {
-                        h.disks.report = None
+                    head = head.child(button(("home-close", i), "收起", cx, |h, _, cx| {
+                        h.display_disk_view(DiskView::Mounted, cx)
                     }));
                     panel = Some(match result {
                         Ok(summary) => home_summary(summary),
@@ -682,7 +807,7 @@ impl Hub {
                     h.disks.scan = None;
                     h.disks.report = Some(Err("已取消本次查询。".into()));
                 }));
-                panel = Some(text("正在远端统计当前账号的主目录…", 13., TEAL));
+                panel = Some(text("正在统计远端主目录…", 13., TEAL));
             }
         }
         if self.disks.busy.is_empty()
@@ -718,12 +843,42 @@ impl Hub {
         let missing = state.missing_alias(entry);
         let problem = saved_target_issue(&state.status, entry);
         let id = s(&entry["id"]);
-        let mut head = row()
+        let has_id = !id.is_empty();
+        let summary = row()
             .gap(px(10.))
+            .min_w_0()
+            .flex_1()
             .child(icon("server", 21., TEAL))
             .child(text(protocol(entry), 14., TEAL))
-            .child(strong(s(&entry["alias"]), 15.).min_w_0().flex_1());
-        if idle && !id.is_empty() {
+            .child(strong(s(&entry["alias"]), 15.).min_w_0().truncate());
+        let can_edit = idle && state.available(smb(entry));
+        let mut head = row().gap(px(10.));
+        if can_edit {
+            let item = entry.clone();
+            head = head.child(
+                action(("disk-history-edit", i), cx, move |hub, _, cx| {
+                    hub.edit_disk(Some(&item), cx)
+                })
+                .flex_1()
+                .min_w_0()
+                .p(px(4.))
+                .child(summary)
+                .child(text("编辑 ›", 13., TEAL).flex_shrink_0()),
+            );
+        } else {
+            head = head.child(summary);
+        }
+        if can_edit && !missing && problem.is_none() && has_id {
+            head = head.child(primary(
+                ("disk-remount", i),
+                "重新挂载",
+                cx,
+                move |hub, _, cx| {
+                    hub.disk_request("sshRemount", json!({"historyId":id}), cx);
+                },
+            ));
+        }
+        if idle && has_id {
             let item = entry.clone();
             head = head.child(button(
                 ("disk-forget", i),
@@ -733,13 +888,14 @@ impl Hub {
             ));
         }
         let mut card = surface()
-            .gap(px(6.))
+            .py(px(10.))
+            .gap(px(4.))
             .child(head)
             .child(text(format!("远端  {}", s(&entry["remote"])), 13., QUIET))
             .child(text(format!("本机  {}", s(&entry["target"])), 14., INK))
             .child(text(last_used(entry), 13., QUIET));
         if missing {
-            card = card.child(text("SSH 别名已不存在，请重新选择 SSH 主机。", 13., WARN));
+            card = card.child(text("SSH 别名已失效，请更换主机。", 13., WARN));
         }
         if let Some(issue) = problem {
             card = card.child(text(
@@ -751,26 +907,6 @@ impl Hub {
                     WARN
                 },
             ));
-        }
-        if idle && state.available(smb(entry)) {
-            let mut actions = row().gap(px(8.)).mt(px(4.));
-            if !missing && problem.is_none() && !id.is_empty() {
-                actions = actions.child(primary(
-                    ("disk-remount", i),
-                    "重新挂载",
-                    cx,
-                    move |hub, _, cx| {
-                        hub.disk_request("sshRemount", json!({"historyId":id}), cx);
-                    },
-                ));
-            }
-            let item = entry.clone();
-            card = card.child(actions.child(button(
-                ("disk-modify", i),
-                "修改后挂载",
-                cx,
-                move |hub, _, cx| hub.edit_disk(Some(&item), cx),
-            )));
         }
         card
     }
@@ -792,7 +928,7 @@ impl Hub {
                 let title = if cfg!(target_os = "macos") && key == "available" && ready {
                     "已找到 SSHFS 命令".to_owned()
                 } else {
-                    format!("本机 {kind} {}", if ready { "可用" } else { "不可用" })
+                    format!("{kind} {}", if ready { "可用" } else { "不可用" })
                 };
                 head = head.child(
                     text(title, 15., if ready { TEAL } else { QUIET })
@@ -820,14 +956,10 @@ impl Hub {
             card = card.child(text("本机没有空闲盘符。", 13., WARN));
         }
         if status["smbAvailable"] == true {
-            card = card.child(text("SMB 使用系统认证，LANHub 不保存密码。", 13., QUIET));
+            card = card.child(text("SMB 由系统认证，LANHub 不保存密码。", 13., QUIET));
         }
         if disks.can_add() || !disks.rows("mounts").is_empty() {
-            card = card.child(text(
-                "在挂载目录中修改或删除文件，会直接影响远端原件。",
-                13.,
-                QUIET,
-            ));
+            card = card.child(text("修改或删除挂载文件会直接影响远端原件。", 13., QUIET));
         }
         if let Some(info) = status["historyWarning"].as_str().filter(|v| !v.is_empty()) {
             card = card.child(text(info.to_owned(), 13., WARN));
@@ -837,27 +969,31 @@ impl Hub {
 
     pub(super) fn disks_page(&self, cx: &mut Context<Self>) -> Div {
         let disks = &self.disks;
+        let history_selected = disks.view == DiskView::History;
         let mut tabs = row().gap(px(8.)).flex_wrap();
         for (id, label, key, history) in [
             ("disk-current", "已挂载", "mounts", false),
             ("disk-history", "挂载历史", "history", true),
         ] {
             let title = format!("{label}  {}", disks.rows(key).len());
-            let click = move |hub: &mut Hub, _: &mut Window, _: &mut Context<Hub>| {
-                hub.disks.history = history
+            let click = move |hub: &mut Hub, _: &mut Window, cx: &mut Context<Hub>| {
+                let view = if history {
+                    DiskView::History
+                } else {
+                    DiskView::Mounted
+                };
+                hub.display_disk_view(view, cx);
             };
-            tabs = tabs.child(if disks.history == history {
+            tabs = tabs.child(if history_selected == history {
                 primary(id, title, cx, click)
             } else {
                 button(id, title, cx, click)
             });
         }
         if disks.busy.is_empty() {
-            tabs =
-                tabs.child(spacer())
-                    .child(button("disk-refresh", "刷新", cx, |hub, _, cx| {
-                        hub.enter_disks(cx)
-                    }));
+            tabs = tabs
+                .child(spacer())
+                .child(refresh_button(cx, |hub, _, cx| hub.enter_disks(cx)));
             if disks.can_add() {
                 tabs = tabs.child(primary("disk-add", "新建挂载", cx, |hub, _, cx| {
                     hub.edit_disk(None, cx)
@@ -881,46 +1017,44 @@ impl Hub {
         if disks.status.is_null() {
             return body;
         }
-        if !disks.history {
+        if !history_selected {
             body = body.child(
                 surface()
                     .py(px(9.))
                     .gap(px(3.))
                     .child(
-                        row()
-                            .gap(px(10.))
+                        action("local-title", cx, |h, _, cx| h.navigate(4, cx))
+                            .w_full()
+                            .p(px(4.))
                             .child(icon("devices", 21., TEAL))
-                            .child(strong("本机 · 用户主目录所在卷", 15.))
-                            .child(spacer())
-                            .child(button("local-analysis", "磁盘分析", cx, |h, _, cx| {
-                                h.navigate(4, cx)
-                            })),
+                            .child(strong("本机 · 主目录所在卷", 15.).flex_1())
+                            .child(text("磁盘分析 ›", 13., TEAL)),
                     )
                     .child(self.volume_line("")),
             );
         }
-        let rows = disks.rows(if disks.history { "history" } else { "mounts" });
+        let rows = disks.rows(if history_selected {
+            "history"
+        } else {
+            "mounts"
+        });
         if rows.is_empty() {
-            let label = if disks.history {
+            let label = if history_selected {
                 "暂无挂载历史。"
             } else if disks.can_add() {
-                "暂无网络磁盘，点击「新建挂载」连接远端目录。"
+                "暂无网络磁盘。"
             } else {
-                "暂无网络磁盘。请检查上方提示后刷新。"
+                "暂无网络磁盘，请检查挂载条件。"
             };
             return body
                 .child(self.disk_status())
                 .child(surface().child(text(label, 14., QUIET)));
         }
-        if disks.history {
-            body = body.child(text(
-                "仅手动挂载。重新挂载会沿用原来的主机和目录。",
-                13.,
-                QUIET,
-            ));
+        if history_selected {
+            body = body.child(text("手动挂载，沿用原主机和目录。", 13., QUIET));
         }
         for (i, row) in rows.iter().enumerate() {
-            body = body.child(if disks.history {
+            body = body.child(if history_selected {
                 self.history_disk(i, row, cx)
             } else {
                 self.live_disk(i, row, cx)
@@ -960,7 +1094,8 @@ impl Hub {
                 .gap(px(10.))
                 .child(content.flex_1().min_w_0())
                 .child(button("disk-choose", "更换主机", cx, |hub, _, _| {
-                    hub.disks.draft.choosing_alias = true
+                    hub.disks.draft.choosing_alias = true;
+                    hub.disks.draft.reopen_alias = false;
                 }));
         }
         content.child(
@@ -1037,6 +1172,7 @@ impl Hub {
                 }
                 let click = move |hub: &mut Hub, _: &mut Window, _: &mut Context<Hub>| {
                     hub.disks.draft.smb = share;
+                    hub.disks.draft.reopen_alias = false;
                     hub.disks.draft.error.clear();
                 };
                 choices = choices.child(if share == draft.smb {
@@ -1051,18 +1187,14 @@ impl Hub {
         }
         if draft.smb {
             form = form
-                .child(self.field("disk-server", "服务器 · DNS 名称或 IPv4 地址", cx))
-                .child(self.field("disk-share", "共享名", cx))
-                .child(text("只填共享名，不含服务器地址或子目录。", 13., QUIET));
+                .child(self.field("disk-server", "服务器 · DNS 或 IPv4", cx))
+                .child(self.field("disk-share", "共享名 · 不含地址或路径", cx));
         } else {
-            form = form
-                .child(self.disk_aliases(cx))
-                .child(self.field("disk-remote", "远程目录", cx))
-                .child(text(
-                    "使用 ~ 访问主目录，或输入绝对路径，例如 /data 或 /C:/Data。",
-                    13.,
-                    QUIET,
-                ));
+            form = form.child(self.disk_aliases(cx)).child(self.field(
+                "disk-remote",
+                "远程目录 · ~ 或绝对路径（/data、/C:/Data）",
+                cx,
+            ));
         }
         if state.windows() {
             form = form.child(self.disk_drives(cx));
@@ -1071,18 +1203,14 @@ impl Hub {
         } else {
             form = form
                 .child(self.field("disk-target", "本机挂载点", cx))
-                .child(text(
-                    "选择主机后自动填写，也可改为自己可读写的空目录，填写绝对路径。",
-                    13.,
-                    QUIET,
-                ));
+                .child(text("请填写可读写空目录的绝对路径。", 13., QUIET));
         }
         form = form
             .child(text(
                 if draft.smb {
-                    "SMB 使用系统认证。如需登录，请在系统窗口输入凭据。"
+                    "如需 SMB 登录，请在系统窗口输入凭据。"
                 } else {
-                    "请先核对主机指纹，并在「SSH 管理」中测试免密登录。"
+                    "先核对主机指纹，在「SSH 管理」测试免密登录。"
                 },
                 13.,
                 QUIET,
@@ -1096,9 +1224,6 @@ impl Hub {
         let footer = row()
             .justify_end()
             .gap(px(8.))
-            .child(button("disk-cancel", "取消", cx, |hub, _, cx| {
-                hub.close(cx)
-            }))
             .when(can_submit, |r| {
                 r.child(primary("disk-go", "挂载", cx, |hub, _, cx| {
                     hub.mount_disk(cx)
@@ -1176,6 +1301,69 @@ fn home_summary(home: &space::Home) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::NavigationDirection::{Back, Forward};
+
+    #[test]
+    fn disk_tabs_only_record_changes_and_branch_on_explicit_navigation() {
+        let mut state = DiskState::default();
+        assert!(!state.visit(DiskView::Mounted));
+        assert!(!state.visit(DiskView::Report));
+        assert!(state.visit(DiskView::History));
+        assert!(!state.visit(DiskView::History));
+        assert!(state.travel(Back));
+        assert_eq!(state.view, DiskView::Mounted);
+        assert!(!state.travel(Back));
+        assert!(state.travel(Forward));
+        assert_eq!(state.view, DiskView::History);
+        assert!(state.travel(Back));
+        state.report = Some(Err("offline".into()));
+        assert!(state.visit(DiskView::Report));
+        assert!(!state.travel(Forward));
+    }
+
+    #[test]
+    fn navigating_around_a_report_does_not_restart_or_cancel_the_scan() {
+        let mut state = DiskState {
+            scan: Some(space::Job::default()),
+            scan_instance: "mount-a".into(),
+            ..Default::default()
+        };
+        let token = state.scan.as_ref().unwrap().token();
+        assert!(state.visit(DiskView::Report));
+        assert!(state.visit(DiskView::History));
+        assert!(state.travel(Back));
+        assert_eq!(state.view, DiskView::Report);
+        assert!(state.travel(Back));
+        assert_eq!(state.view, DiskView::Mounted);
+        assert!(state.travel(Forward));
+        assert!(state.scan.as_ref().unwrap().matches(&token));
+        assert!(!token.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(state.travel(Forward));
+        state.discard_report();
+        assert!(token.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(state.travel(Back));
+        assert_eq!(state.view, DiskView::Mounted);
+        assert!(!state.travel(Back));
+        assert!(state.travel(Forward));
+        assert_eq!(state.view, DiskView::History);
+    }
+
+    #[test]
+    fn alias_picker_only_navigates_when_an_existing_choice_can_be_restored() {
+        let mut draft = Draft {
+            choosing_alias: true,
+            ..Default::default()
+        };
+        assert!(!draft.navigate_alias(Back));
+        draft.alias = "lab".into();
+        assert!(draft.navigate_alias(Back));
+        assert!(!draft.choosing_alias);
+        assert!(draft.navigate_alias(Forward));
+        assert!(draft.choosing_alias);
+        assert_eq!(draft.alias, "lab");
+        draft.smb = true;
+        assert!(!draft.navigate_alias(Back));
+    }
 
     #[test]
     fn smb_does_not_need_ssh_and_uses_system_authentication() {

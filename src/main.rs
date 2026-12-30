@@ -51,11 +51,31 @@ impl Clip {
     /// Windows may offer both an image and a caption. Filter before asking
     /// the OS for any bytes, and prefer the image when both are allowed.
     #[cfg(any(windows, test))]
-    fn capture_windows(send: u8, mut read: impl FnMut(u8) -> Result<Vec<u8>>) -> Option<Self> {
-        [2, 1]
-            .into_iter()
-            .filter(|kind| send & kind != 0)
-            .find_map(|kind| Self::new(kind, read(kind).ok()?).ok())
+    fn capture_windows(
+        send: u8,
+        mut read: impl FnMut(u8) -> Result<Vec<u8>>,
+    ) -> Result<Option<Self>> {
+        for kind in [2, 1].into_iter().filter(|kind| send & kind != 0) {
+            match read(kind) {
+                Ok(data) => {
+                    if let Ok(clip) = Self::new(kind, data) {
+                        return Ok(Some(clip));
+                    }
+                }
+                // A busy clipboard isn't evidence that the preferred format is absent.
+                #[cfg(windows)]
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<arboard::Error>(),
+                        Some(arboard::Error::ClipboardOccupied)
+                    ) =>
+                {
+                    return Err(e);
+                }
+                Err(_) => (),
+            }
+        }
+        Ok(None)
     }
 
     /// Framing is identical over the private shell pipes and inside TLS.
@@ -296,7 +316,7 @@ mod tests {
                     b"caption".to_vec()
                 })
             });
-            assert_eq!(clip.map(|c| c.kind), expected);
+            assert_eq!(clip.unwrap().map(|c| c.kind), expected);
             assert_eq!(reads, expected.into_iter().collect::<Vec<_>>());
         }
     }
@@ -311,7 +331,7 @@ mod tests {
                 Ok(b"text".to_vec())
             });
             assert_eq!(reads, expected);
-            assert_eq!(clip.map(|c| c.kind), (send == 3).then_some(1));
+            assert_eq!(clip.unwrap().map(|c| c.kind), (send == 3).then_some(1));
         }
     }
 }

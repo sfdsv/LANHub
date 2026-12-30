@@ -11,8 +11,12 @@ use std::{
     time::SystemTime,
 };
 
+#[path = "jobs/recovery_view.rs"]
+mod recovery_view;
+
 const LIMIT: usize = 100;
 const TASK_BYTES: usize = 1024 * 1024;
+const ROW_BYTES: usize = 128 * 1024;
 
 use crate::records::*;
 
@@ -67,6 +71,73 @@ pub fn release() {
     CACHE.set(None);
 }
 
+/// Only shorten a suffix. The viewer resolves each visible index against the
+/// unabridged record on disk, and requires an exact match for outgoing paths.
+fn preview(row: &mut Value, budget: usize) -> usize {
+    let Value::Array(paths) = row["paths"].take() else {
+        return 0;
+    };
+    let total = paths.len();
+    let warning = row["warning"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .take(512)
+        .collect::<String>();
+    let label = |shown| {
+        let note = format!("共 {total} 项，任务列表仅展示前 {shown} 项");
+        if warning.is_empty() {
+            note
+        } else {
+            format!("{warning} · {note}")
+        }
+    };
+    row["pathCount"] = json!(total);
+    row["paths"] = json!([]);
+    // Reserve enough digits for the final count before fitting whole paths.
+    row["warning"] = json!(label(total));
+    let mut size = row.to_string().len();
+    let mut shown = Vec::new();
+    for path in paths {
+        let next = path.to_string().len() + usize::from(!shown.is_empty());
+        if size + next > budget {
+            break;
+        }
+        size += next;
+        shown.push(path);
+    }
+    row["warning"] = json!(label(shown.len()));
+    row["paths"] = Value::Array(shown);
+    size
+}
+
+/// Fit small rows first and share the remaining snapshot budget across large
+/// batches. Preserve chronological order and never rewrite either history.
+fn bound_history(rows: &mut Vec<Value>) {
+    let mut sizes: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| (row.to_string().len(), i))
+        .collect();
+    sizes.sort_unstable();
+    let mut available = TASK_BYTES - 2 - rows.len().saturating_sub(1);
+    for (rank, (size, i)) in sizes.into_iter().enumerate() {
+        let budget = ROW_BYTES.min(available / (rows.len() - rank));
+        let used = if size <= budget {
+            size
+        } else {
+            preview(&mut rows[i], budget)
+        };
+        if used == 0 || used > budget {
+            // Oversized metadata must not suppress other valid rows.
+            rows[i] = Value::Null;
+        } else {
+            available -= used;
+        }
+    }
+    rows.retain(|row| !row.is_null());
+}
+
 /// Both writers publish by rename. Avoid rescanning up to 200 records on every UI poll.
 fn tasks(root: &Path, home: &Path) -> Vec<Value> {
     let sent = root.join("sent.json");
@@ -105,19 +176,7 @@ fn tasks(root: &Path, home: &Path) -> Vec<Value> {
             rows.extend(batch.iter().take(LIMIT).filter_map(outgoing));
         }
         rows.sort_by(|a, b| b["when"].as_str().cmp(&a["when"].as_str()));
-        let mut available = TASK_BYTES;
-        let n = rows
-            .iter()
-            .take_while(|v| {
-                let size = v.to_string().len() + 1;
-                if size > available {
-                    return false;
-                }
-                available -= size;
-                true
-            })
-            .count();
-        rows.truncate(n);
+        bound_history(&mut rows);
         *cache = Some((key, rows.clone()));
         rows
     })
@@ -197,7 +256,10 @@ pub fn read(root: &Path, home: &Path) -> Result<Value> {
     });
     result["devices"] = Value::Array(devices);
     result["inboxes"] = Value::Array(inboxes);
-    result["tasks"] = Value::Array(tasks(root, home));
+    // Locks and checkpoints can change independently of delivery history.
+    let mut rows = recovery_view::rows(root);
+    rows.extend(tasks(root, home));
+    result["tasks"] = Value::Array(rows);
     Ok(result)
 }
 
@@ -224,6 +286,55 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn oversized_newest_batch_preserves_other_history_and_disk_indices() -> Result<()> {
+        let dir = Fixture::new();
+        let latest = (0..5000)
+            .map(|i| format!("/files/{}/{i}.txt", "a".repeat(210)))
+            .collect::<Vec<_>>();
+        let history = json!([
+            {"id":"a".repeat(32),"target":"test","deviceId":"d","when":"2026-12-29 11:20","paths":latest,"warning":"部分送达"},
+            {"id":"b".repeat(32),"target":"test","deviceId":"d","when":"2026-12-29 10:00","paths":["/file.txt"]}
+        ]);
+        let source = serde_json::to_vec(&history)?;
+        assert!(source.len() > TASK_BYTES);
+        let path = dir.0.join("sent.json");
+        fs::write(&path, &source)?;
+        let rows = tasks(&dir.0, &dir.0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], "a".repeat(32));
+        assert_eq!(rows[0]["pathCount"], latest.len());
+        assert!(rows[0]["warning"].as_str().unwrap().contains("部分送达"));
+        assert!(rows[0].to_string().len() <= ROW_BYTES);
+        let shown = rows[0]["paths"].as_array().unwrap();
+        assert!(!shown.is_empty());
+        assert_eq!(
+            shown,
+            &history[0]["paths"].as_array().unwrap()[..shown.len()]
+        );
+        assert_eq!(rows[1]["paths"], json!(["/file.txt"]));
+        assert_eq!(fs::read(path)?, source);
+        Ok(())
+    }
+
+    #[test]
+    fn many_large_rows_share_the_snapshot_budget() {
+        let mut rows = (0..100)
+            .map(|i| json!({"id":i, "paths": vec!["中文".repeat(60); 50]}))
+            .collect::<Vec<_>>();
+        let last = json!({"id":100,"paths":["/tiny"]});
+        rows.push(last.clone());
+        bound_history(&mut rows);
+        assert_eq!(rows.len(), 101);
+        assert_eq!(rows.last().unwrap(), &last);
+        assert!(
+            rows[..100]
+                .iter()
+                .all(|row| row["pathCount"] == 50 && row["paths"][0].is_string())
+        );
+        assert!(serde_json::to_vec(&rows).unwrap().len() <= TASK_BYTES);
     }
 
     #[test]

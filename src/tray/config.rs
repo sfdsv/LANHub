@@ -297,7 +297,9 @@ pub fn stop() -> Result<()> {
     Ok(())
 }
 
-pub fn start(d: &Value) -> Result<()> {
+/// Called only after stopping the previous agent. Its first state record
+/// confirms the new process actually loaded the profile and started.
+pub fn start_stopped(d: &Value) -> Result<()> {
     #[cfg(any(windows, target_os = "macos"))]
     ensure!(crate::running()?, "请先在桌面启动 LANHub");
     let m = mask(d)?;
@@ -311,7 +313,6 @@ pub fn start(d: &Value) -> Result<()> {
     );
     let cert = STANDARD.decode(d["cert"].as_str().context("请先配对")?)?;
     ensure!(!cert.is_empty(), "请先配对");
-    stop()?;
     put("peer.der", cert)?;
     put("endpoint", endpoint)?;
     put(
@@ -320,6 +321,8 @@ pub fn start(d: &Value) -> Result<()> {
     )?;
     #[cfg(any(windows, target_os = "macos"))]
     {
+        // The native tray acknowledges only its own child's first live
+        // connection record. A PID file on its own is never authoritative.
         agent("start")
     }
     #[cfg(target_os = "linux")]

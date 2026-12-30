@@ -104,6 +104,79 @@ impl Worker {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn unavailable_portable_extension_cannot_commit_a_failed_peer_switch() {
+    let profile = Profile::new();
+    let root = &profile.0;
+    // No extension exists in this isolated XDG_DATA_HOME. The portable
+    // worker must refuse to touch any desktop extension outside it.
+    fs::write(root.join("portable.flag"), "").unwrap();
+    let device = |id: &str| {
+        json!({
+            "id":id, "name":"test", "host":"localhost", "cert":"AQ==",
+            "direction":"both", "role":"connect", "endpoint":"127.0.0.1:47521",
+            "text":true, "image":true, "reconnect":true, "send":false
+        })
+    };
+    let old = "a".repeat(32);
+    let new = "b".repeat(32);
+    let cfg = json!({"devices":[device(&old),device(&new)], "active":old,"enabled":true});
+    let path = root.join("devices.json");
+    for request in [
+        json!({"op":"activate","deviceId":new}),
+        json!({"op":"enable","value":true}),
+        json!({"op":"bootstrap"}),
+    ] {
+        fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let mut worker = profile.worker();
+        let response = worker.request(request);
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("install-clipboard.sh")
+        );
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["active"], old);
+        assert_eq!(saved["enabled"], false);
+        assert_eq!(saved["devices"], cfg["devices"]);
+        assert!(
+            fs::read_to_string(root.join("tray.state"))
+                .unwrap()
+                .starts_with("0\n")
+        );
+        for stale in ["profile", "endpoint", "peer.der"] {
+            assert!(!root.join(stale).exists());
+        }
+        worker.stop();
+    }
+}
+
+#[test]
+fn status_file_errors_do_not_terminate_the_worker_or_drop_its_replies() {
+    let profile = Profile::new();
+    let root = &profile.0;
+    fs::write(root.join("portable.flag"), "").unwrap();
+    let state = root.join("tray.state");
+    let meta = root.join("view-meta.json");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&meta).unwrap();
+    let mut worker = profile.worker();
+    let refresh = json!({"op":"refresh-meta"});
+    assert!(worker.request(refresh.clone())["error"].is_null());
+    fs::remove_dir(&state).unwrap();
+    fs::remove_dir(&meta).unwrap();
+    // Publication must retry without waiting for another UI request.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !state.is_file() || !meta.is_file() {
+        assert!(std::time::Instant::now() < deadline, "status retry stalled");
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(worker.request(refresh)["error"].is_null());
+    worker.stop();
+}
+
 #[test]
 fn settings_permissions_and_retirement_without_an_interpreter() {
     let profile = Profile::new();
@@ -283,6 +356,17 @@ fn disabled_clipboard_requires_explicit_consent_and_preserves_newer_config() {
 #[cfg(target_os = "macos")]
 #[test]
 fn clipboard_consent_precedes_launch_and_missing_pid_does_not_bypass_stop() {
+    exercise_clipboard_consent(false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn failed_launch_and_failed_stop_still_roll_back_auto_start() {
+    exercise_clipboard_consent(true);
+}
+
+#[cfg(target_os = "macos")]
+fn exercise_clipboard_consent(fail_launch: bool) {
     let profile = Profile::new();
     let root = profile.0.clone();
     disabled_clipboard(&profile);
@@ -290,7 +374,7 @@ fn clipboard_consent_precedes_launch_and_missing_pid_does_not_bypass_stop() {
     let lock = fs::File::create(root.join("native.lock")).unwrap();
     lock.try_lock().unwrap();
     let tray = thread::spawn(move || {
-        for expected in ["stop", "start", "stop"] {
+        for (step, expected) in ["stop", "start", "stop"].into_iter().enumerate() {
             let started = std::time::Instant::now();
             while fs::rename(root.join("agent.cmd"), root.join("agent.processing")).is_err() {
                 assert!(
@@ -308,16 +392,31 @@ fn clipboard_consent_precedes_launch_and_missing_pid_does_not_bypass_stop() {
                     serde_json::from_slice(&fs::read(root.join("devices.json")).unwrap()).unwrap();
                 assert_eq!(cfg["enabled"], true);
             }
-            fs::write(root.join("reply.tmp"), format!("{id} ok")).unwrap();
+            let status = if fail_launch && step > 0 {
+                "error"
+            } else {
+                "ok"
+            };
+            fs::write(root.join("reply.tmp"), format!("{id} {status}")).unwrap();
             fs::rename(root.join("reply.tmp"), root.join("agent.reply")).unwrap();
         }
     });
     let mut worker = profile.worker();
-    for op in ["start", "stop"] {
-        let response = worker.request(json!({"op":op}));
-        assert!(response["error"].is_null(), "{response}");
+    let start = worker.request(json!({"op":"start"}));
+    if fail_launch {
+        assert!(
+            start["error"].as_str().unwrap().contains("无法确认"),
+            "{start}"
+        );
+    } else {
+        assert!(start["error"].is_null(), "{start}");
+        let stop = worker.request(json!({"op":"stop"}));
+        assert!(stop["error"].is_null(), "{stop}");
     }
     tray.join().unwrap();
+    for stale in ["profile", "endpoint", "peer.der"] {
+        assert!(!profile.0.join(stale).exists(), "{stale}");
+    }
     worker.stop();
     let cfg: Value =
         serde_json::from_slice(&fs::read(profile.0.join("devices.json")).unwrap()).unwrap();

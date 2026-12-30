@@ -11,10 +11,10 @@ use std::{
 };
 
 // The shared SFTP client pipelines up to 64 requests of 32 KiB each.
-const BLOCK: usize = 1024 * 1024;
+pub(super) const BLOCK: usize = 1024 * 1024;
 type Listing = (String, Vec<(String, bool, u64)>);
 
-fn check(cancel: &AtomicBool) -> Result<()> {
+pub(super) fn check(cancel: &AtomicBool) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "已取消");
     Ok(())
 }
@@ -25,7 +25,7 @@ fn temporary_name() -> Result<String> {
     Ok(format!(".lanhub-{:032x}.part", u128::from_ne_bytes(bytes)))
 }
 
-fn ftp_site<'a>(site: &'a Site, password: &'a str) -> Result<ftp::Site<'a>> {
+pub(super) fn ftp_site<'a>(site: &'a Site, password: &'a str) -> Result<ftp::Site<'a>> {
     ensure!(
         matches!(site.protocol.as_str(), "ftp" | "ftps"),
         "未知文件协议"
@@ -39,12 +39,18 @@ fn ftp_site<'a>(site: &'a Site, password: &'a str) -> Result<ftp::Site<'a>> {
     })
 }
 
-fn connect(site: &Site) -> Result<Sftp> {
-    Sftp::connect(&json!({"host":site.host, "port":site.port, "user":site.user}))
-        .context("SFTP 连接失败，请核对 SSH 主机指纹、密钥和登录权限")
+fn connect<'a>(site: &Site, browse_cancel: Option<&'a AtomicBool>) -> Result<Sftp<'a>> {
+    let session = Sftp::connect_with_browse_cancel(
+        &json!({"host":site.host, "port":site.port, "user":site.user}),
+        browse_cancel,
+    );
+    if let Some(cancel) = browse_cancel {
+        check(cancel)?;
+    }
+    session.context("SFTP 连接失败，请核对 SSH 主机指纹、密钥和登录权限")
 }
 
-fn valid_part(part: &str) -> bool {
+pub(super) fn valid_part(part: &str) -> bool {
     !matches!(part, "" | "." | "..")
         && part.len() <= 4096
         && !part.contains(['/', '\\'])
@@ -84,7 +90,7 @@ pub fn list(site: &Site, password: &str, path: &str, cancel: &AtomicBool) -> Res
     check(cancel)?;
     check_folder(path)?;
     if site.protocol == "sftp" {
-        list_ssh(&mut connect(site)?, path, cancel)
+        list_ssh(&mut connect(site, Some(cancel))?, path, cancel)
     } else {
         let folder = ftp_folder(path)?;
         let entries = ftp::list(&ftp_site(site, password)?, &folder, cancel)?;
@@ -98,7 +104,7 @@ fn list_ssh(session: &mut Sftp, path: &str, cancel: &AtomicBool) -> Result<Listi
     session.require_dir(&folder)?;
     check(cancel)?;
     let mut result = Vec::new();
-    for entry in session.list(&folder)? {
+    for entry in session.list_visible(&folder, &|| cancel.load(Ordering::Relaxed))? {
         check(cancel)?;
         let directory = entry.attrs.is_dir();
         if !valid_part(&entry.name) || !(directory || entry.attrs.is_file()) {
@@ -125,7 +131,7 @@ pub fn upload(
         "请选择本机普通文件，不能上传链接或目录"
     );
     if site.protocol == "sftp" {
-        upload_ssh(&mut connect(site)?, remote, local, cancel)
+        upload_ssh(&mut connect(site, None)?, remote, local, cancel)
     } else {
         ftp::upload(&ftp_site(site, password)?, remote, local, cancel)
     }
@@ -133,13 +139,32 @@ pub fn upload(
 
 fn upload_ssh(session: &mut Sftp, remote: &str, local: &Path, cancel: &AtomicBool) -> Result<()> {
     check(cancel)?;
-    let dir = file_parent(remote)?;
-    session.require_dir(dir)?;
+    let mut file = File::open(local).context("无法打开本机文件")?;
     ensure!(
-        session.lstat(remote)?.is_none(),
+        upload_open(session, remote, &mut file, cancel, |_| {}, |_, _, _| Ok(()))?,
         "远端已有同名文件，请先更改文件名"
     );
-    let mut file = File::open(local).context("无法打开本机文件")?;
+    Ok(())
+}
+
+/// Both single-file uploads and directory publishing use exclusive temporary
+/// creation and SFTP v3 non-replacing rename. The latter additionally checks
+/// the uploaded bytes against the already-open local file before committing.
+/// Returns false if a destination already exists, without creating a stage.
+pub(super) fn upload_open(
+    session: &mut Sftp,
+    remote: &str,
+    file: &mut File,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(usize),
+    verify: impl FnOnce(&mut Sftp, &str, &mut File) -> Result<()>,
+) -> Result<bool> {
+    check(cancel)?;
+    let dir = file_parent(remote)?;
+    session.require_dir(dir)?;
+    if session.lstat(remote)?.is_some() {
+        return Ok(false);
+    }
     let before = file.metadata()?;
     ensure!(before.is_file(), "请选择普通文件");
     let mut buffer = vec![0; before.len().min(BLOCK as u64) as usize];
@@ -155,6 +180,7 @@ fn upload_ssh(session: &mut Sftp, remote: &str, local: &Path, cancel: &AtomicBoo
                 .context("读取本机文件失败")?;
             session.write(&handle, offset, &buffer[..len])?;
             offset += len as u64;
+            progress(len);
         }
         let after = file.metadata()?;
         ensure!(
@@ -166,20 +192,28 @@ fn upload_ssh(session: &mut Sftp, remote: &str, local: &Path, cancel: &AtomicBoo
     let close = session.close(&handle);
     let result = transfer.and(close).and_then(|_| {
         check(cancel)?;
+        session.require_dir(dir)?;
         verify_size(session, &tmp, before.len())?;
+        verify(session, &tmp, file)?;
+        session.require_dir(dir)?;
         check(cancel)?;
         // SFTP v3 RENAME, not posix-rename, also rejects a racing writer.
         session
             .rename(&tmp, remote)
             .context("发布失败，请检查是否存在同名文件")
     });
-    if result.is_err() {
+    if result.is_err()
+        && session.require_dir(dir).is_ok()
+        && session
+            .lstat(&tmp)
+            .is_ok_and(|a| a.is_some_and(|a| a.is_file()))
+    {
         let _ = session.remove(&tmp);
     }
-    result
+    result.map(|_| true)
 }
 
-fn verify_size(session: &mut Sftp, path: &str, size: u64) -> Result<()> {
+pub(super) fn verify_size(session: &mut Sftp, path: &str, size: u64) -> Result<()> {
     ensure!(
         session
             .lstat(path)?
@@ -290,7 +324,20 @@ fn publish_new(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn publish_new(from: &Path, to: &Path) -> Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both C strings remain valid during this call. RENAME_EXCL
+    // rejects an existing destination even on volumes without hard links.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn publish_new(from: &Path, to: &Path) -> Result<()> {
     fs::hard_link(from, to)?;
     fs::remove_file(from)?;
@@ -341,7 +388,7 @@ pub fn download(
     file_parent(remote)?;
     publish(local, cancel, |tmp| {
         if site.protocol == "sftp" {
-            download_ssh(&mut connect(site)?, remote, tmp, cancel)
+            download_ssh(&mut connect(site, None)?, remote, tmp, cancel)
         } else {
             ftp::download(&ftp_site(site, password)?, remote, tmp, cancel)
         }
@@ -356,7 +403,10 @@ mod tests {
     struct Sandbox(PathBuf);
     impl Sandbox {
         fn new() -> Result<Self> {
-            let path = std::env::temp_dir().join(temporary_name()?);
+            let root = std::env::temp_dir();
+            #[cfg(unix)]
+            let root = root.canonicalize()?;
+            let path = root.join(temporary_name()?);
             fs::create_dir(&path)?;
             Ok(Self(path))
         }
@@ -418,7 +468,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn local_sftp_lists_and_round_trips_multiple_batches() -> Result<()> {
-        if !Path::new("/usr/lib/openssh/sftp-server").is_file() {
+        if !Path::new(lanhub_sftp::LOCAL_SERVER).is_file() {
             return Ok(());
         }
         let box_dir = Sandbox::new()?;
@@ -431,11 +481,15 @@ mod tests {
         fs::write(&src, &payload)?;
         fs::create_dir(&remote)?;
         fs::create_dir(remote.join("child"))?;
+        fs::write(remote.join(r"draft\notes"), b"skip")?;
         std::os::unix::fs::symlink(&src, remote.join("link"))?;
         let dir = remote.to_str().unwrap();
         let path = format!("{dir}/数据 1.bin");
         let cancel = AtomicBool::new(false);
         let mut session = Sftp::local()?;
+        let missing = remote.join("not-yet-created");
+        assert!(list_ssh(&mut session, missing.to_str().unwrap(), &cancel).is_err());
+        assert!(!missing.exists());
         upload_ssh(&mut session, &path, &src, &cancel)?;
         fs::write(&src, b"do not overwrite")?;
         assert!(upload_ssh(&mut session, &path, &src, &cancel).is_err());

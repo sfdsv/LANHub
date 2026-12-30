@@ -44,7 +44,7 @@ fn executable() -> Option<&'static str> {
         .into_iter()
         .find(|p| Path::new(p).is_file())
 }
-fn stored(v: &Volume) -> Option<String> {
+fn stored(v: &Volume) -> Option<Value> {
     let nonce = v.source.strip_prefix("lanhub-sshfs-")?;
     if !crate::records::identifier(nonce) {
         return None;
@@ -53,13 +53,28 @@ fn stored(v: &Volume) -> Option<String> {
     if data["target"] != v.target || data["identity"] != v.identity {
         return None;
     }
-    Some(data["source"].as_str()?.to_owned())
+    mount_record(v, &data)
+}
+
+fn mount_record(v: &Volume, data: &Value) -> Option<Value> {
+    // SSHFS uses "host:" for the home directory. Preserve the canonical
+    // "host:~" spelling used for history, inspection and mount ownership.
+    let raw = data["source"].as_str()?;
+    let source = if raw.ends_with(':') {
+        format!("{raw}~")
+    } else {
+        raw.to_string()
+    };
+    Some(
+        json!({"source":source,"target":v.target,"instance":v.source,"owned":true,
+        "endpointDigest":data["endpointDigest"]}),
+    )
 }
 pub fn status() -> Result<Value> {
     let mut rows = vec![];
     for v in volumes()? {
-        if let Some(source) = stored(&v) {
-            rows.push(json!({"source":source,"target":v.target,"owned":true}))
+        if let Some(row) = stored(&v) {
+            rows.push(row)
         }
     }
     let ready = executable().is_some();
@@ -67,7 +82,7 @@ pub fn status() -> Result<Value> {
         json!({"available":ready,"message":if ready{"SSHFS 可用"}else{"挂载 SSH 目录需要 macFUSE 和 SSHFS，SFTP 可直接使用"},"mounts":rows,"drives":[]}),
     )
 }
-pub fn mount(alias: &str, remote: &str, target: &str) -> Result<()> {
+pub fn mount(alias: &str, remote: &str, target: &str, digest: &str) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let program = executable().context("请先安装 macFUSE 和 SSHFS")?;
     let dir = Path::new(target);
@@ -95,13 +110,15 @@ pub fn mount(alias: &str, remote: &str, target: &str) -> Result<()> {
         .context("无法核对新挂载，请用 Finder 查看")?;
     config::put(
         format!("mount-{id}.json"),
-        serde_json::to_vec(&json!({"target":target,"source":source,"identity":v.identity}))?,
+        serde_json::to_vec(
+            &json!({"target":target,"source":source,"identity":v.identity,"endpointDigest":digest}),
+        )?,
     )
 }
 pub fn unmount(source: &str, target: &str) -> Result<()> {
     let v = volumes()?
         .into_iter()
-        .find(|v| v.target == target && stored(v).as_deref() == Some(source))
+        .find(|v| v.target == target && stored(v).is_some_and(|row| row["source"] == source))
         .context("挂载已变更")?;
     eject(target)?;
     fs::remove_file(format!("mount-{}.json", &v.source["lanhub-sshfs-".len()..]))?;
@@ -116,4 +133,21 @@ pub(crate) fn eject(target: &str) -> Result<()> {
         "无法卸载，请先关闭使用中的文件"
     );
     Ok(())
+}
+
+#[test]
+fn home_mount_inspection_uses_the_recorded_endpoint_and_current_instance() {
+    let v = Volume {
+        kind: "macfuse".into(),
+        source: "lanhub-sshfs-example".into(),
+        target: "/mnt/example".into(),
+        identity: "0:1".into(),
+    };
+    let row = mount_record(&v, &json!({"source":"example:","endpointDigest":"pinned"})).unwrap();
+    assert_eq!(row["source"], "example:~");
+    assert_eq!(row["instance"], v.source);
+    assert_eq!(row["endpointDigest"], "pinned");
+    let legacy = mount_record(&v, &json!({"source":"example:/data"})).unwrap();
+    assert_eq!(legacy["source"], "example:/data");
+    assert!(legacy["endpointDigest"].is_null());
 }

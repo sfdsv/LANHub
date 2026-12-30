@@ -116,6 +116,8 @@ pub fn status() -> Result<Value> {
             row["owned"] = json!(true);
             row["source"] = record["source"].clone();
             row["service"] = json!(format!("{}.service", m.source));
+            row["instance"] = json!(m.source);
+            row["endpointDigest"] = record["endpointDigest"].clone();
         }
         rows.push(row);
     }
@@ -275,7 +277,13 @@ fn detach(target: &str) -> Result<()> {
     Ok(())
 }
 
-fn wait_for_mount(marker: &str, source: &str, target: &str, nonce: &str) -> Result<()> {
+fn wait_for_mount(
+    marker: &str,
+    source: &str,
+    target: &str,
+    nonce: &str,
+    digest: &str,
+) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(22);
     let mut next_check = Instant::now() + Duration::from_millis(400);
     loop {
@@ -285,7 +293,8 @@ fn wait_for_mount(marker: &str, source: &str, target: &str, nonce: &str) -> Resu
                 .marker()
                 .filter(|_| m.source == marker)
                 .context("挂载点已被占用，未接管该挂载")?;
-            let record = m.record(&table.boot, source, nonce);
+            let mut record = m.record(&table.boot, source, nonce);
+            record["endpointDigest"] = json!(digest);
             if let Err(e) = config::put(record_path(tag), serde_json::to_vec(&record)?) {
                 // No persistent ownership record: roll back only this exact
                 // freshly created mount, using the normal non-lazy unmount.
@@ -319,7 +328,7 @@ fn wait_for_mount(marker: &str, source: &str, target: &str, nonce: &str) -> Resu
     }
 }
 
-pub fn mount(alias: &str, remote: &str, target: &str) -> Result<()> {
+pub fn mount(alias: &str, remote: &str, target: &str, digest: &str) -> Result<()> {
     validate(alias, remote)?;
     available()?;
     ensure!(
@@ -336,7 +345,7 @@ pub fn mount(alias: &str, remote: &str, target: &str) -> Result<()> {
         run(&mut launch(alias, remote, target, &marker), 8)?,
         "无法启动当前用户的 SSHFS 服务"
     );
-    wait_for_mount(&marker, &source, target, &nonce)
+    wait_for_mount(&marker, &source, target, &nonce, digest)
 }
 
 pub fn unmount(source: &str, target: &str) -> Result<()> {

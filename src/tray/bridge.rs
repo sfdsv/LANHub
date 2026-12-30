@@ -31,6 +31,21 @@ enum Event {
 
 pub struct Bridge(SyncSender<Event>);
 
+fn merge_tasks(rows: &mut Vec<Value>, current: &[Value]) {
+    // A live snapshot can briefly outlast its lock. A failed task must not
+    // hide the recovery actions that become available when the lock drops.
+    let live: HashSet<_> = current
+        .iter()
+        .filter(|t| {
+            t["index"].is_u64()
+                && matches!(t["state"].as_str(), Some("传输中" | "排队中" | "已暂停"))
+        })
+        .filter_map(|t| t["recoveryId"].as_str())
+        .collect();
+    rows.retain(|t| t["recoveryId"].as_str().is_none_or(|id| !live.contains(id)));
+    rows.splice(..0, current.iter().cloned());
+}
+
 impl Bridge {
     pub fn start(root: PathBuf, home: PathBuf) -> Self {
         let (tx, rx) = mpsc::sync_channel(128);
@@ -53,6 +68,28 @@ impl Bridge {
     }
 
     pub fn dispatch(&self, action: &str) {
+        if action == "quit" {
+            if closing() {
+                return;
+            }
+            // The tray thread consumes shell requests and initiates quit in
+            // order. Seal the outbox before checking for unpublished work.
+            if fs::write("tray.closing", b"").is_err() {
+                let _ = refuse_quit("无法准备退出，请检查磁盘空间");
+                return;
+            }
+            if fs::read_dir("shell-outbox").is_ok_and(|entries| {
+                entries.flatten().any(|item| {
+                    matches!(
+                        item.path().extension().and_then(|s| s.to_str()),
+                        Some("json" | "retry")
+                    )
+                })
+            }) {
+                let _ = refuse_quit("有待处理的右键发送请求，请在「传输任务」中查看");
+                return;
+            }
+        }
         let event = match action {
             "settings" | "tasks" | "pick-files" | "pick-folder" => Event::Open(action.into()),
             "bootstrap" | "toggle" | "toggle-auto" | "start" | "stop" | "reconnect"
@@ -61,7 +98,13 @@ impl Bridge {
             }
             _ => return,
         };
-        let _ = self.0.try_send(event);
+        if self.0.try_send(event).is_err() {
+            if action == "quit" {
+                let _ = refuse_quit("后台繁忙，请稍后退出");
+                return;
+            }
+            notify("后台繁忙，暂时无法执行操作，请稍后重试");
+        }
     }
 
     pub fn send_files(&self, device: &str, paths: &[String]) -> bool {
@@ -71,6 +114,13 @@ impl Bridge {
             ))
             .is_ok()
     }
+}
+
+/// Recover if the worker or window died before replying to the quit request.
+pub fn closing() -> bool {
+    fs::metadata("tray.closing")
+        .and_then(|file| file.modified())
+        .is_ok_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(30))
 }
 
 /// Right-click transfers remain usable after the user explicitly quit the tray.
@@ -99,6 +149,15 @@ impl Drop for Bridge {
 
 fn notify(body: &str) {
     let _ = fs::write("tray.message", body);
+}
+
+fn refuse_quit(message: &str) -> Result<()> {
+    let _ = fs::remove_file("tray.closing");
+    notify(message);
+    // A CLI caller may already be polling for the worker's acknowledgement.
+    fs::write("tray.ack.tmp", message)?;
+    fs::rename("tray.ack.tmp", "tray.ack")?;
+    Ok(())
 }
 
 fn line(reader: &mut impl BufRead, limit: usize) -> Result<Value> {
@@ -171,15 +230,22 @@ struct View {
     child: Child,
     socket: Option<TcpStream>,
     queued: Option<String>,
+    quit_requested: Option<Instant>,
 }
 
-impl Drop for View {
-    fn drop(&mut self) {
-        if let Some(socket) = self.socket.take() {
+impl View {
+    fn close(mut self) {
+        if let Some(socket) = self.socket {
+            // An authenticated window can still own a transfer if its IPC
+            // failed. Let its normal close guard run without blocking the tray.
             let _ = socket.shutdown(std::net::Shutdown::Both);
+            thread::spawn(move || {
+                let _ = self.child.wait();
+            });
+        } else {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -209,6 +275,14 @@ struct Service {
     pending: HashSet<(u64, i64)>,
 }
 
+impl Drop for Service {
+    fn drop(&mut self) {
+        if let Some(view) = self.view.take() {
+            view.close();
+        }
+    }
+}
+
 impl Service {
     fn new(root: PathBuf, home: PathBuf, sender: SyncSender<Event>, standalone: bool) -> Self {
         Self {
@@ -227,8 +301,15 @@ impl Service {
     }
 
     fn send_view(&mut self, message: Value) -> Result<()> {
-        if let Some(socket) = self.view.as_mut().and_then(|v| v.socket.as_mut()) {
-            write(socket, &message)?;
+        if let Some(socket) = self.view.as_mut().and_then(|v| v.socket.as_mut())
+            && let Err(error) = write(socket, &message)
+        {
+            if !error.is::<std::io::Error>() {
+                return Err(error);
+            }
+            // The window can close during a snapshot response. Wake the
+            // reader to dispatch Closed, without dropping the worker's stdin.
+            let _ = socket.shutdown(std::net::Shutdown::Both);
         }
         Ok(())
     }
@@ -282,6 +363,7 @@ impl Service {
             child,
             socket: None,
             queued: None,
+            quit_requested: None,
         });
         let sender = self.sender.clone();
         thread::spawn(move || {
@@ -293,7 +375,9 @@ impl Service {
 
     fn close_view(&mut self) -> Result<()> {
         snapshot::release();
-        self.view = None;
+        if let Some(view) = self.view.take() {
+            view.close();
+        }
         self.pending.clear();
         if self.worker.is_some() {
             self.operation(0, json!({"op":"closed"}))?;
@@ -355,6 +439,21 @@ impl Service {
 
     fn request(&mut self, session: u64, request: Value) -> Result<()> {
         let id = request["id"].as_i64().context("无效请求")?;
+        if !self.standalone
+            && matches!(
+                request["op"].as_str(),
+                Some(
+                    "send"
+                        | "resume"
+                        | "recoverTransfer"
+                        | "forgetTransfer"
+                        | "inputStart"
+                        | "displaySet"
+                )
+            )
+        {
+            ensure!(!closing(), "托盘正在退出，请稍后重试");
+        }
         if request["op"] == "snapshot" {
             let mut model = snapshot::read(&self.root, &self.home)?;
             model["standalone"] = self.standalone.into();
@@ -364,7 +463,7 @@ impl Service {
             }
             if !self.tasks.is_empty() {
                 let rows = model["tasks"].as_array_mut().context("任务列表无效")?;
-                rows.splice(..0, self.tasks.iter().cloned());
+                merge_tasks(rows, &self.tasks);
             }
             self.send_view(json!({"id":id,"result":model}))
         } else {
@@ -419,6 +518,7 @@ impl Service {
                             | "sshServerStatus"
                             | "sshServerInstall"
                             | "sshMountStatus"
+                            | "sshMountInspect"
                             | "sshMount"
                             | "sshRemount"
                             | "sshMountForget"
@@ -426,6 +526,7 @@ impl Service {
                             | "sshMountOpen"
                             | "resolve"
                             | "probe"
+                            | "inspectInbox"
                             | "browse"
                             | "remote"
                             | "save"
@@ -435,6 +536,8 @@ impl Service {
                             | "cancel"
                             | "pause"
                             | "resume"
+                            | "recoverTransfer"
+                            | "forgetTransfer"
                             | "pairBegin"
                             | "pairStart"
                             | "pairStatus"
@@ -463,11 +566,22 @@ impl Service {
             Event::Menu(request) if request["op"] == "inputStop" && !self.standalone => {
                 self.input.disable(&self.root)?;
             }
-            Event::Menu(request) => self.operation(0, request)?,
+            Event::Menu(mut request) => {
+                if request["op"] == "quit" && current.is_some() {
+                    request["checkWindow"] = json!(true);
+                }
+                self.operation(0, request)?;
+            }
             Event::Connected(id, socket) if current == Some(id) => {
                 self.view.as_mut().unwrap().socket = Some(socket);
             }
             Event::Request(session, request) if current == Some(session) => {
+                if request["op"] == "quit-refused" {
+                    if self.view.as_mut().unwrap().quit_requested.take().is_some() {
+                        refuse_quit("远程文件传输或磁盘清理仍在进行，请完成后再退出")?;
+                    }
+                    return Ok(());
+                }
                 let id = request["id"].clone();
                 if let Err(err) = self.request(session, request) {
                     self.send_view(json!({"id":id,"error":err.to_string()}))?;
@@ -477,12 +591,33 @@ impl Service {
                 }
             }
             Event::Closed(id) if current == Some(id) => {
-                if self.view.as_ref().unwrap().socket.is_none() {
+                let view = self.view.as_ref().unwrap();
+                if view.socket.is_none() {
                     notify("界面连接失败，请重新打开 LANHub");
                 }
+                let quit = view
+                    .quit_requested
+                    .is_some_and(|at| at.elapsed() < HANDSHAKE);
                 self.close_view()?;
+                if quit {
+                    // Recheck the worker in case another transfer started
+                    // while the desktop was deciding whether to close.
+                    self.operation(0, json!({"op":"quit"}))?;
+                }
             }
             Event::Worker(id, msg) if worker == Some(id) => match msg["event"].as_str() {
+                Some("request-close") => {
+                    if let Some(view) = self.view.as_mut() {
+                        if let Some(socket) = view.socket.as_mut() {
+                            write(socket, &msg)?;
+                            view.quit_requested = Some(Instant::now());
+                        } else {
+                            refuse_quit("窗口正在启动，请稍后退出")?;
+                        }
+                    } else {
+                        self.operation(0, json!({"op":"quit"}))?;
+                    }
+                }
                 Some("idle") if msg["_seq"].as_u64() == Some(self.sequence) => {
                     self.worker = None;
                 }
@@ -508,6 +643,9 @@ impl Service {
                 _ => {}
             },
             Event::Ended(id) if worker == Some(id) => {
+                if !self.standalone {
+                    let _ = fs::remove_file("tray.closing");
+                }
                 self.worker = None;
                 self.tasks.clear();
                 let requests = std::mem::take(&mut self.pending);
@@ -529,16 +667,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shell_dispatch_reports_queue_pressure() {
-        let (tx, rx) = mpsc::sync_channel(1);
-        let bridge = Bridge(tx);
-        assert!(bridge.send_files("fixture", &["a".into()]));
-        assert!(!bridge.send_files("fixture", &["b".into()]));
-        assert!(matches!(rx.recv().unwrap(), Event::Menu(request) if request["paths"][0] == "a"));
-        drop(rx);
-    }
-
-    #[test]
     fn sharing_requires_an_authenticated_non_standalone_view() {
         for standalone in [false, true] {
             let (tx, _rx) = mpsc::sync_channel(1);
@@ -548,6 +676,42 @@ mod tests {
             }
             assert!(service.worker.is_none() && !service.input.enabled());
         }
+    }
+
+    #[test]
+    fn only_live_rows_hide_their_own_checkpoint() {
+        let mut rows = vec![
+            json!({"recoveryId":"a"}),
+            json!({"recoveryId":"b"}),
+            json!({"id":"receipt"}),
+        ];
+        let current = [
+            json!({"index":0,"state":"已暂停","recoveryId":"a"}),
+            json!({"index":1,"state":"失败","recoveryId":"b"}),
+        ];
+        merge_tasks(&mut rows, &current);
+        assert_eq!(&rows[..2], &current);
+        assert_eq!(
+            &rows[2..],
+            &[json!({"recoveryId":"b"}), json!({"id":"receipt"})]
+        );
+    }
+
+    #[test]
+    fn full_bridge_reports_backpressure_to_the_outbox() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let bridge = Bridge(tx);
+        let files = ["sample".to_owned()];
+        assert!(bridge.send_files("first", &files));
+        assert!(!bridge.send_files("second", &files));
+        assert!(
+            matches!(rx.try_recv(), Ok(Event::Menu(request)) if request["deviceId"] == "first" && request["paths"][0] == "sample")
+        );
+        assert!(bridge.send_files("second", &files));
+        assert!(
+            matches!(rx.try_recv(), Ok(Event::Menu(request)) if request["deviceId"] == "second")
+        );
+        drop(rx);
     }
 
     #[test]

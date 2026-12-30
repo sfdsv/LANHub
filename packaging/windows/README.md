@@ -22,14 +22,15 @@
 - 在「我的设备」或「SSH 管理」中打开 SSH 或 SFTP 终端。优先使用 Windows Terminal，未检测到时尝试系统控制台。交互式登录优先使用系统 OpenSSH，找不到客户端时尝试标准安装目录下 Git for Windows 的 OpenSSH。首次连接请核对指纹。「SFTP 浏览」使用密钥或 SSH Agent，若终端可用但图形浏览失败，请检查两个客户端使用的配置和主机指纹。
 - 「远程文件 → 添加站点」支持 SFTP、FTP 与显式 FTPS。FTP/FTPS 调用 `%SystemRoot%\System32\curl.exe`，可在 PowerShell 执行 `& "$env:SystemRoot\System32\curl.exe" --version` 检查协议支持。匿名和账号密码均使用被动模式直连。FTP 明文发送密码和文件，发布时优先使用 SFTP 或显式 FTPS。FTP/FTPS 上传可能覆盖已有文件，中断后可能留下不完整的文件。
 - 「网络磁盘 → 已挂载」查看本机和挂载容量。由 LANHub 管理且仍能匹配 SSH 别名的 SSHFS 挂载可选「分析远端主目录」。需要本机 `System32\OpenSSH\ssh.exe`、免密登录和远程命令权限。Linux 目标需 GNU `du`，Windows 目标需 Windows PowerShell。只查看该账号主目录汇总，不提供远端清理。
-- 「磁盘分析」可逐层读取本地目录、定位大文件和筛选缓存。普通文件只能移入系统回收站。核对无误后再手动清空回收站释放空间。「永久清理缓存」不可恢复，仅可用于核验通过的缓存与构建产物。关闭窗口前请完成或取消磁盘操作和站点传输。
+- 「磁盘分析」可逐层读取本地目录、定位大文件和筛选缓存。普通文件只能移入系统回收站。核对无误后再手动清空回收站释放空间。「永久清理缓存」不可恢复，仅可用于核验通过的缓存。Rust 构建目录只允许移入回收站。关闭窗口前请完成或取消磁盘操作和站点传输。
+- 在磁盘列表中选择本机 NTFS 固定磁盘，可按需启用高速扫描。确认 Windows 管理员权限请求时，请核对程序名 `lanhub-ntfs.exe` 和所在目录。仅此辅助程序提权，读取所选卷的主文件表后退出。高速视图按文件逻辑大小汇总，支持逐层浏览，不提供清理操作。拒绝授权后仍可使用普通分析。
 
 两种版本的 `sites.json` 均位于上表的数据目录，明文记录站点名称、协议、主机、端口、用户名和目录，不保存密码。安装版可能缓存目录占用估算，便携版不持久化该缓存。详见[使用说明](../../README.md)。
 
 ## 安装、升级与卸载
 
 1. 先比对发布者提供的 SHA-256。此构建脚本未对安装程序和启动器执行代码签名。
-2. 升级时请先保存工作，完成传输、卸载 LANHub 创建的挂载，并从托盘选择「退出 LANHub」。关掉窗口仍会保留托盘。运行中的程序会阻止覆盖。
+2. 升级时请先保存工作，结束高速扫描、完成传输、卸载 LANHub 创建的挂载，并从托盘选择「退出 LANHub」。关掉窗口仍会保留托盘。运行中的程序会阻止覆盖。
 3. 手工安装在 `%LOCALAPPDATA%\LANHub` 的旧版本可以原地升级。建议先在本机私有目录备份 `device.key`、`device.der`、`peer.der`、`devices.json`、`sites.json`、`sshfs-history.json`、`profile`、`endpoint` 和 `sent.json` 中已有的文件。不要把私钥移动到其他电脑。
 4. 全新安装在首次打开前创建本机身份，已有身份会复用。如果密钥和证书只剩一份、文件为空，或存在旧配置却找不到身份，安装会停止。请从同一台电脑的备份恢复，不要重复初始化。
 5. 安装器将应用加入当前用户的开始菜单，并刷新已授权的「发送到」目标。原有登录自启偏好保留。使用系统 Windows PowerShell 处理安装和快捷方式，脚本使用的 `RemoteSigned` 设置仅对该进程生效。若组织策略禁止运行脚本，请联系系统管理员。
@@ -45,7 +46,7 @@
 
 准备 Rust 1.100.0 的 `x86_64-pc-windows-msvc` 工具链、Visual Studio Build Tools 的 x64 MSVC 工具集和 Windows SDK。`cargo.exe` 需要能在当前 PowerShell 中直接调用。SDK 的 `rc.exe` 编译图标资源，`fxc.exe` 编译 Direct3D 着色器。使用 64 位 PowerShell，从仓库根目录执行。
 
-**正式构建使用同一版本的完整仓库。** 如果仅将 GPUI 工程同步到 Windows 构建机，必须同时复制 `desktop-ui/`、`src/tray/sftp.rs` 和整个 `src/tray/sftp/` 子目录，保持仓库相对布局。`build-ui.ps1` 构建的界面直接引用这些 SFTP 源码。发行包按运行清单收录二进制和资源，系统 curl 在运行时调用。
+**正式构建使用同一版本的完整仓库。** GPUI 工程依赖共享库 `crates/lanhub-sftp/` 和 `crates/lanhub-ntfs/`。先将后端构建到仓库根目录的 `target/`，再运行 `build-ui.ps1`。脚本读取下表中的 `lanhub-ntfs.exe`，通过 `LANHUB_NTFS_SHA256` 将其 SHA-256 写入界面程序。请始终成套分发这两个文件，重新编译或签名扫描程序后也要重新构建界面。校验不通过时，界面会拒绝为该程序请求提权。
 
 ```powershell
 $previous = $env:CARGO_ENCODED_RUSTFLAGS
@@ -70,10 +71,11 @@ try {
 | Windows 构建产物或资源 | 运行目录中的位置 |
 | --- | --- |
 | `target\x86_64-pc-windows-msvc\release\lanhub.exe` | `lanhub-agent.exe` |
-| 同目录的 `lanhub-tray.exe`、`lanhub-worker.exe` 和 `lanhub-kvm.exe` | 根目录，保留原名 |
+| 同目录的 `lanhub-tray.exe`、`lanhub-worker.exe`、`lanhub-kvm.exe` 和 `lanhub-ntfs.exe` | 根目录，保留原名 |
 | [`vendor/input-capture/LICENSE`](../../vendor/input-capture/LICENSE) | `LAN-MOUSE-LICENSE.txt` |
 | `desktop-ui\target\x86_64-pc-windows-msvc\release\lanhub-ui.exe` | `ui/lanhub.exe` |
 | `desktop-ui\GPUI-LICENSE.txt` | `ui/GPUI-LICENSE.txt` |
+| `crates/lanhub-ntfs/DISKTREE-LICENSE.txt` | `ui/DISKTREE-LICENSE.txt` |
 | `desktop-ui\lanhub.ico` | `lanhub.ico` |
 | [清单](runtime.list) 中的 `desktop/` 图标 | 保留原相对路径 |
 

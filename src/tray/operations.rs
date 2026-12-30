@@ -39,7 +39,13 @@ fn ssh_lookup(req: &Value) -> bool {
     exclusive_ssh(req)
         || matches!(
             req["op"].as_str(),
-            Some("sshCheck" | "sshServerStatus" | "sshMountStatus" | "sshMountOpen")
+            Some(
+                "sshCheck"
+                    | "sshServerStatus"
+                    | "sshMountStatus"
+                    | "sshMountOpen"
+                    | "sshMountInspect"
+            )
         )
 }
 
@@ -56,6 +62,12 @@ fn emit(msg: Value) -> Result<()> {
     out.flush()?;
     Ok(())
 }
+fn clear_clipboard_profile() {
+    for path in ["peer.der", "profile", "endpoint"] {
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn notify(err: &anyhow::Error) -> Result<()> {
     emit(json!({"event":"notify","message":format!("{err:#}"),"error":true}))
 }
@@ -81,6 +93,7 @@ struct Operations {
     last: String,
     last_tasks: Value,
     last_state: String,
+    status_retry: Option<Instant>,
 }
 
 impl Operations {
@@ -99,6 +112,7 @@ impl Operations {
             last: state.lines().nth(4).unwrap_or_default().to_owned(),
             last_tasks: Value::Null,
             last_state: state,
+            status_retry: None,
         })
     }
 
@@ -113,63 +127,105 @@ impl Operations {
     fn enable(&mut self, enabled: bool) -> Result<()> {
         ensure!(!self.standalone, "请从托盘管理剪贴板");
         if !enabled {
-            // Always let the user stop the owned agent, including when the
-            // view has gone stale. Preserve newer device edits on disk.
+            // Even a stale view can stop the owned agent. Do not overwrite
+            // newer device edits when persisting the disabled state.
             if cfg!(any(windows, target_os = "macos")) || active(&self.cfg).is_some() {
                 config::stop()?;
             }
-            let mut latest = config::load()?;
-            latest["enabled"] = json!(false);
-            config::save(&latest)?;
-            self.cfg = latest;
-            return Ok(());
+            return self.record_disabled();
         }
-
         if active(&self.cfg).is_none() {
+            self.record_disabled()?;
             emit(json!({"event":"show","page":"devices"}))?;
             bail!("请先配对，再选择要同步的设备")
         }
         self.activate(&self.cfg["active"].clone())
     }
 
-    /// The post-pairing prompt, device menu and clipboard switch must all
-    /// use the same consent transaction, including when switching peers.
+    /// The pairing prompt, device menu and switch share one consent transaction.
     fn activate(&mut self, id: &Value) -> Result<()> {
         ensure!(!self.standalone, "请从托盘管理剪贴板");
         ensure!(
             config::load()? == self.cfg,
             "设备配置已变化，请重新打开设置"
         );
-        let device = find(&self.cfg, id)?;
-        ensure!(device["cert"] != "", "请先配对");
-        let was_enabled = self.cfg["enabled"] == true;
-        if was_enabled {
-            if &self.cfg["active"] == id {
-                return config::start(device);
-            }
-            // Never send to the old peer after committing a change of target.
-            config::stop()?;
-        }
+        ensure!(find(&self.cfg, id)?["cert"] != "", "请先配对");
         let mut next = self.cfg.clone();
         next["active"] = id.clone();
         next["enabled"] = json!(true);
-        config::save(&next)?;
-        if let Err(error) = config::start(device) {
-            let stopped = config::stop();
-            if config::load()? == next {
-                // Keep the old selection but do not silently resume sending to it.
-                let mut fallback = self.cfg.clone();
-                fallback["enabled"] = json!(false);
-                config::save(&fallback).context("启动失败，无法还原剪贴板同步设置")?;
-                self.cfg = fallback;
-            }
-            stopped?;
-            if was_enabled {
-                return Err(error).context("切换失败，剪贴板同步已停止，请手动重新启用");
+        self.apply_sync(&next)?;
+        self.cfg = next;
+        Ok(())
+    }
+
+    fn record_disabled(&mut self) -> Result<()> {
+        clear_clipboard_profile();
+        let mut latest = config::load()?;
+        if latest["enabled"] == true {
+            latest["enabled"] = json!(false);
+            config::save(&latest).context("无法保存剪贴板同步停用状态")?;
+        }
+        self.jobs.enforce_permissions(&latest);
+        self.cfg = latest;
+        Ok(())
+    }
+
+    /// Only commit a new target after its agent is ready. An explicit enable
+    /// for the already selected native peer records consent before launch.
+    fn apply_sync(&mut self, next: &Value) -> Result<()> {
+        let start = next["enabled"] == true;
+        let was_enabled = self.cfg["enabled"] == true;
+        if (start || active(&self.cfg).is_some())
+            && let Err(error) = config::stop()
+        {
+            // A removed GNOME extension can also fail the initial disable.
+            if crate::records::status(Path::new(".")).is_none() {
+                self.record_disabled()?;
             }
             return Err(error);
         }
-        self.cfg = next;
+        let result = (|| -> Result<()> {
+            ensure!(
+                config::load()? == self.cfg,
+                "设备配置已变化，请重新打开设置"
+            );
+            let consent = cfg!(any(windows, target_os = "macos"))
+                && start
+                && !was_enabled
+                && self.cfg["active"] == next["active"]
+                && self.cfg["devices"] == next["devices"];
+            if consent {
+                config::save(next)?;
+            }
+            if start {
+                config::start_stopped(active(next).context("请先选择配对设备")?)?;
+                // Agent startup can take several seconds. Never clobber newer edits.
+                let expected = if consent { next } else { &self.cfg };
+                ensure!(
+                    &config::load()? == expected,
+                    "设备配置已变化，请重新打开设置"
+                );
+            }
+            if !consent && next != &self.cfg {
+                config::save(next)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            // A timed-out launch may still have left an agent running. Never
+            // leave auto-start enabled because the tray failed to acknowledge.
+            let stopped = if start { config::stop() } else { Ok(()) };
+            self.record_disabled()?;
+            stopped.context("切换失败，无法确认剪贴板进程已停止")?;
+            return if was_enabled {
+                Err(error.context("切换失败，剪贴板同步已停止，请手动重新启用"))
+            } else {
+                Err(error)
+            };
+        }
+        if !start {
+            clear_clipboard_profile();
+        }
         Ok(())
     }
 
@@ -180,20 +236,13 @@ impl Operations {
             "设备配置已变化，请重新打开设置"
         );
         if restart {
-            config::stop()?;
+            self.apply_sync(&next)?;
+        } else {
+            config::save(&next)?;
         }
-        config::save(&next)?;
         self.jobs.enforce_permissions(&next);
         self.cfg = next;
-        if restart && active(&self.cfg).is_none() {
-            for path in ["peer.der", "profile"] {
-                let _ = fs::remove_file(path);
-            }
-        }
         self.publisher.schedule(&self.cfg);
-        if restart && self.cfg["enabled"] == true {
-            config::start(active(&self.cfg).context("未选择设备")?)?;
-        }
         if !config::portable() {
             integration::menus(&self.cfg).context("设备已保存，更新右键菜单失败")?;
         }
@@ -264,7 +313,15 @@ impl Operations {
             self.maintenance |= exclusive;
             return Ok(());
         }
-        let device = if req["op"] == "remote" {
+        let device = if req["op"] == "inspectInbox" {
+            let current = config::load()?;
+            let d = find(&current, &req["deviceId"])?;
+            ensure!(
+                d["send"] == true && find(&self.cfg, &req["deviceId"])? == d,
+                "授权或设备配置已变化，请重新选择"
+            );
+            d.clone()
+        } else if req["op"] == "remote" {
             let record = jobs::sent()?
                 .into_iter()
                 .find(|r| r["id"] == req["record"])
@@ -289,6 +346,7 @@ impl Operations {
             let result = match req["op"].as_str() {
                 Some("resolve") => sftp::resolve(&device).map(Value::String),
                 Some("probe") => sftp::probe(&device).map(Value::String),
+                Some("inspectInbox") => sftp::inspect_inbox(&device),
                 _ => sftp::browse(&device, req["op"] == "remote"),
             };
             let _ = tx.send(Event::Done(req, result));
@@ -330,8 +388,8 @@ impl Operations {
                 }
                 self.publisher.schedule(&self.cfg);
                 if self.cfg["enabled"] == true {
-                    config::start(active(&self.cfg).context("请先选择配对设备")?)?;
-                } else if cfg!(unix) && active(&self.cfg).is_some() {
+                    self.enable(true)?;
+                } else if cfg!(target_os = "linux") && active(&self.cfg).is_some() {
                     config::stop()?;
                 }
                 if self.cfg["devices"].as_array().unwrap().is_empty() {
@@ -346,9 +404,15 @@ impl Operations {
             }
             "quit" => {
                 ensure!(!self.maintenance, "SSH 配置正在进行，请稍后退出");
-                if self.jobs.active() > 0 {
+                if self.jobs.active() > 0 || self.jobs.paused() {
                     emit(json!({"event":"show","page":"tasks"}))?;
+                    if self.jobs.paused() {
+                        bail!("仍有暂停的任务，请在「传输任务」中继续或取消后再退出")
+                    }
                     bail!("还有传输任务，请先取消或等待完成")
+                }
+                if req["checkWindow"] == true {
+                    return Ok(Value::Null);
                 }
                 self.pairing.close();
                 if self.cfg["enabled"] == true {
@@ -383,7 +447,8 @@ impl Operations {
             }
             "inbox" => self.open_inbox(id)?,
             "openReceived" => return viewer::open_received(req),
-            "send" | "send-id" | "pause" | "resume" | "cancel" => {
+            "send" | "send-id" | "pause" | "resume" | "cancel" | "recoverTransfer"
+            | "forgetTransfer" => {
                 self.jobs.request(req)?;
                 if op == "send-id" {
                     emit(json!({"event":"show","page":"tasks"}))?;
@@ -449,13 +514,28 @@ impl Operations {
             emit(json!({"event":"tasks","tasks":tasks}))?;
             self.last_tasks = tasks;
         }
-        if self.standalone {
+        if self.standalone || self.status_retry.is_some_and(|when| when > Instant::now()) {
             return Ok(());
         }
-        let notify = tx.clone();
-        self.publisher.tick(&self.cfg, move |success| {
-            let _ = notify.send(Event::Published(success));
-        })?;
+        // A full disk or a sharing violation in a status file must never
+        // tear down active SFTP workers. Try both projections independently.
+        let completion = tx.clone();
+        let inbox = self.publisher.tick(&self.cfg, move |success| {
+            let _ = completion.send(Event::Published(success));
+        });
+        let tray = self.publish_tray();
+        if let Err(error) = inbox.and(tray) {
+            if self.status_retry.is_none() {
+                notify(&error.context("暂时无法更新托盘或接收目录状态，将自动重试"))?;
+            }
+            self.status_retry = Some(Instant::now() + Duration::from_secs(1));
+        } else {
+            self.status_retry = None;
+        }
+        Ok(())
+    }
+
+    fn publish_tray(&mut self) -> Result<()> {
         let label = active(&self.cfg)
             .and_then(|d| d["name"].as_str())
             .unwrap_or_default()
@@ -490,6 +570,10 @@ fn answer(req: &Value, result: Result<Value>) -> Result<()> {
     }
     if let Err(e) = &result {
         notify(e)?;
+    } else if req["op"] == "quit" && req["checkWindow"] == true {
+        // The window owns remote browser transfers and disk cleanup. Only
+        // its normal close path can acknowledge that those jobs are done.
+        return emit(json!({"event":"request-close"}));
     }
     if matches!(
         req["op"].as_str(),
@@ -499,10 +583,21 @@ fn answer(req: &Value, result: Result<Value>) -> Result<()> {
             Ok(_) => "ok".to_owned(),
             Err(e) => format!("{e:#}"),
         };
-        config::put("tray.ack", status)?;
-        if req["op"] == "quit" && result.is_ok() {
-            config::put("tray.exit", "quit")?;
-            config::wake();
+        if req["op"] == "quit" {
+            if result.is_ok() {
+                if let Err(error) = config::put("tray.exit", "quit") {
+                    let _ = fs::remove_file("tray.closing");
+                    notify(&error.context("无法退出托盘，请稍后重试"))?;
+                    let _ = config::put("tray.ack", "无法退出托盘");
+                    return Ok(());
+                }
+                config::wake();
+            } else {
+                let _ = fs::remove_file("tray.closing");
+            }
+        }
+        if let Err(error) = config::put("tray.ack", status) {
+            notify(&error.context("无法写入操作回执"))?;
         }
     }
     Ok(())
@@ -550,18 +645,20 @@ pub fn run() -> Result<()> {
     loop {
         // SSH results and transfer progress wake the owner directly. Paused
         // jobs and a ready pairing dialog can wait indefinitely for input.
-        let wait = if let Some(since) = idle {
-            Some(IDLE.saturating_sub(since.elapsed()))
-        } else {
-            ops.pairing
-                .deadline()
-                .map(|t| t.saturating_duration_since(Instant::now()))
-        };
+        let wait = [
+            idle.map(|since| since + IDLE),
+            ops.pairing.deadline(),
+            ops.status_retry,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|when| when.saturating_duration_since(Instant::now()));
         let event = match wait {
             Some(wait) => rx.recv_timeout(wait).ok(),
             None => Some(rx.recv()?),
         };
-        if event.is_none() && idle.is_some() {
+        if event.is_none() && idle.is_some_and(|since| since.elapsed() >= IDLE) {
             emit(json!({"event":"idle","_seq":last_seq}))?;
             idle = None;
             continue;
@@ -583,7 +680,7 @@ pub fn run() -> Result<()> {
                 last_seq = req["_seq"].as_u64().context("缺少请求序号")?;
                 if matches!(
                     req["op"].as_str(),
-                    Some("resolve" | "probe" | "browse" | "remote")
+                    Some("resolve" | "probe" | "browse" | "remote" | "inspectInbox")
                 ) || ssh_lookup(&req)
                 {
                     match ops.lookup(&req, tx.clone()) {
@@ -600,9 +697,14 @@ pub fn run() -> Result<()> {
                 None
             }
             None => {
-                // The only remaining timer is pairing expiry. Release it
-                // even when an unrelated paused job keeps the worker alive.
-                ops.pairing.close();
+                // A status retry must not revoke a still-valid pairing.
+                if ops
+                    .pairing
+                    .deadline()
+                    .is_some_and(|when| when <= Instant::now())
+                {
+                    ops.pairing.close();
+                }
                 None
             }
             Some(Event::Jobs) => None,

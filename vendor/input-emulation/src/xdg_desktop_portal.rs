@@ -1,10 +1,10 @@
 use ashpd::{
     desktop::{
-        PersistMode, Session,
         remote_desktop::{
             Axis, DeviceType, KeyState, NotifyPointerAxisOptions, RemoteDesktop,
             SelectDevicesOptions,
         },
+        PersistMode, Session,
     },
     zbus::AsyncDrop,
 };
@@ -17,10 +17,10 @@ use input_event::{
     KeyboardEvent, PointerEvent,
 };
 
-use crate::{WindowIdentifier, error::EmulationError};
+use crate::{error::EmulationError, WindowIdentifier};
 
 use super::scroll_accumulator::Scroll120Accumulator;
-use super::{Emulation, EmulationHandle, error::XdpEmulationCreationError};
+use super::{error::XdpEmulationCreationError, Emulation, EmulationHandle};
 
 pub(crate) struct DesktopPortalEmulation {
     proxy: RemoteDesktop,

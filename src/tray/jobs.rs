@@ -1,9 +1,16 @@
 //! Background uploads, cooperative pause/resume, and serialized delivery history.
-use crate::{config, records, transfer};
+#[path = "jobs/recovery.rs"]
+mod recovery;
+use crate::{
+    config, records,
+    transfer::{self, Delivery},
+};
 use anyhow::{Context, Result, bail, ensure};
+use recovery::Journal;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     fmt::Write as _,
     fs::{self, OpenOptions, TryLockError},
     path::Path,
@@ -18,6 +25,30 @@ use std::{
 
 const MAX_RECORDS: usize = 100;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RUNNING: usize = 3;
+const MAX_WAITING: usize = 100;
+const MAX_FINISHED: usize = 24;
+const MAX_SELECTION_BYTES: usize = 16 * 1024 * 1024;
+
+/// Keep the newest complete rows under both limits. A full history should
+/// rotate old records, never prevent every subsequent delivery being logged.
+fn encode_history(rows: &[Value], limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = vec![b'['];
+    for (i, row) in rows.iter().take(MAX_RECORDS).enumerate() {
+        let start = bytes.len();
+        if i != 0 {
+            bytes.push(b',');
+        }
+        serde_json::to_writer(&mut bytes, row)?;
+        if bytes.len() as u64 >= limit {
+            ensure!(i != 0, "发送记录过大");
+            bytes.truncate(start);
+            break;
+        }
+    }
+    bytes.push(b']');
+    Ok(bytes)
+}
 
 /// Retain the original Python json.dumps([host, user, port]) fingerprint so
 /// existing history cannot be redirected by changing a saved SSH destination.
@@ -110,21 +141,55 @@ fn append(root: &Path, device: &Value, paths: &[String], warning: &str) -> Resul
     }
     let path = root.join("sent.json");
     let mut rows = read_sent(&path)?;
-    rows.truncate(MAX_RECORDS - 1);
     rows.insert(0, item);
-    let bytes = serde_json::to_vec(&rows)?;
-    ensure!(bytes.len() as u64 <= MAX_BYTES, "发送记录过大");
-    config::put(path, bytes)
+    config::put(path, encode_history(&rows, MAX_BYTES)?)
 }
 
-pub fn record_sent(device: &Value, paths: &[String], warning: &str) -> Result<()> {
-    append(Path::new("."), device, paths, warning)
+/// Both the tray and CLI persist the confirmed prefix before reporting the
+/// result. A local history failure must never turn into a second upload.
+pub fn upload_and_record(
+    device: &Value,
+    paths: &[String],
+    report: &mut dyn FnMut(u64, u64, &str),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Delivery, bool)> {
+    let journal = Journal::create(Path::new("."), device, paths, false)?;
+    let result = run_upload(device, paths, report, cancelled, &journal);
+    if !matches!(&result, Ok((delivery, _)) if !delivery.incomplete) {
+        journal.interrupted(false)?;
+    }
+    result
+}
+
+fn run_upload(
+    device: &Value,
+    paths: &[String],
+    report: &mut dyn FnMut(u64, u64, &str),
+    cancelled: &dyn Fn() -> bool,
+    journal: &Journal,
+) -> Result<(Delivery, bool)> {
+    journal.begin()?;
+    journal.pin(device, crate::sftp::resolve)?;
+    let mut delivery = transfer::upload(device, paths, report, cancelled, Some(journal))?;
+    if let Err(error) = append(Path::new("."), device, &delivery.paths, &delivery.warning) {
+        delivery.warn(&format!("发送记录未保存：{error}"));
+        return Ok((delivery, false));
+    }
+    if !delivery.incomplete
+        && let Err(error) = journal.remove()
+    {
+        delivery.warn(&format!("已送达，恢复记录未清除：{error}"));
+        return Ok((delivery, false));
+    }
+    Ok((delivery, true))
 }
 
 struct Task {
     index: u32,
     device: Value,
     paths: Vec<String>,
+    journal: Option<Arc<Journal>>,
+    recovery_id: Option<String>,
     menu: bool,
     stop: Arc<AtomicBool>,
     pausing: bool,
@@ -135,8 +200,69 @@ struct Task {
 }
 
 impl Task {
+    fn live(&self) -> bool {
+        matches!(self.state, "传输中" | "已暂停" | "排队中")
+    }
+
     fn can_pause(&self) -> bool {
-        self.state == "传输中" && self.paths.len() == 1 && !self.stop.load(Ordering::Relaxed)
+        self.state == "传输中" && !self.stop.load(Ordering::Relaxed)
+    }
+
+    fn validate_destination(&self, device: &Value) -> Result<()> {
+        ensure!(
+            ["id", "host", "user", "port", "folder"]
+                .iter()
+                .all(|&k| self.device[k] == device[k]),
+            "目标主机或接收目录已变更，请重新选择发送目标"
+        );
+        ensure!(
+            device["send"] == true && (!self.menu || device["menu"] == true),
+            "目标权限已撤销"
+        );
+        Ok(())
+    }
+
+    fn run(&mut self, tx: Sender<Event>, wake: Arc<dyn Fn() + Send + Sync>) -> Result<()> {
+        let journal = self.journal.clone().context("缺少传输恢复记录")?;
+        let (index, device, paths, stop) = (
+            self.index,
+            self.device.clone(),
+            self.paths.clone(),
+            self.stop.clone(),
+        );
+        thread::Builder::new().spawn(move || {
+            // A failed transfer thread must not leave a permanently busy tray.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker(index, device, paths, stop, &tx, &*wake, &journal)
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("文件发送线程意外退出")));
+            let _ = tx.send(Event::Done(index, result));
+            wake();
+        })?;
+        self.state = "传输中";
+        Ok(())
+    }
+
+    fn interrupted(&mut self, error: String) {
+        if self.pausing {
+            self.state = "已暂停";
+            self.detail = format!(
+                "待发 {} 项 · 继续时校验并从「{}」续传",
+                self.paths.len(),
+                self.paths[0]
+            );
+        } else if self.stop.load(Ordering::Relaxed) {
+            self.state = "已取消";
+            self.percent = 0;
+            self.detail = format!(
+                "重新选择未完成的 {} 项发送到同一目录可续传",
+                self.paths.len()
+            );
+        } else {
+            self.state = "失败";
+            self.percent = 0;
+            self.detail = error;
+        }
     }
 
     fn notice(&self) -> String {
@@ -156,7 +282,7 @@ impl Task {
 
 enum Event {
     Progress(u32, u64, String),
-    Done(u32, Result<(Vec<String>, String)>, bool),
+    Done(u32, Result<(Delivery, bool)>),
 }
 
 /// Blocking SFTP and persistence happen outside the controller thread.
@@ -167,7 +293,8 @@ fn worker(
     stop: Arc<AtomicBool>,
     tx: &Sender<Event>,
     wake: &dyn Fn(),
-) {
+    journal: &Journal,
+) -> Result<(Delivery, bool)> {
     let started = Instant::now();
     let mut last: Option<Instant> = None;
     let mut report = |done: u64, total: u64, name: &str| {
@@ -186,26 +313,19 @@ fn worker(
         let _ = tx.send(Event::Progress(index, pct, text));
         wake();
     };
-    let mut result = transfer::upload(&device, &paths, &mut report, &|| {
-        stop.load(Ordering::Relaxed)
-    });
-    let mut saved = false;
-    if let Ok((targets, warning)) = &mut result {
-        match record_sent(&device, targets, warning) {
-            Ok(()) => saved = true,
-            Err(error) => {
-                if !warning.is_empty() {
-                    warning.push_str(" · ");
-                }
-                let _ = write!(warning, "发送记录未保存：{error}");
-            }
-        }
-    }
-    let _ = tx.send(Event::Done(index, result, saved));
+    run_upload(
+        &device,
+        &paths,
+        &mut report,
+        &|| stop.load(Ordering::Relaxed),
+        journal,
+    )
 }
 
 pub struct Jobs {
     rows: Vec<Task>,
+    waiting: VecDeque<u32>,
+    preparer: Option<Sender<std::sync::Weak<Journal>>>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -220,6 +340,8 @@ impl Default for Jobs {
         Self {
             rows: Vec::new(),
             wake: Arc::new(|| ()),
+            waiting: VecDeque::new(),
+            preparer: None,
             tx,
             rx,
             next: None,
@@ -227,6 +349,15 @@ impl Default for Jobs {
             last: String::new(),
         }
     }
+}
+
+/// Compare the confirmation dialog's scalar fields against the persisted grant.
+/// Snapshot defaults must agree with older device files that omitted a field.
+fn matches_expected(device: &Value, expected: &Value) -> bool {
+    ["host", "user", "folder"]
+        .iter()
+        .all(|key| expected[*key].as_str() == Some(device[*key].as_str().unwrap_or("")))
+        && expected["port"].as_u64() == Some(device["port"].as_u64().unwrap_or(0))
 }
 
 impl Jobs {
@@ -239,7 +370,7 @@ impl Jobs {
     /// applies to later batches, whereas changing the SSH target revokes this one.
     pub fn enforce_permissions(&mut self, cfg: &Value) {
         for row in &mut self.rows {
-            if row.state != "传输中" {
+            if !matches!(row.state, "传输中" | "排队中") {
                 continue;
             }
             let authorized = config::find(cfg, &row.device["id"]).is_ok_and(|d| {
@@ -252,12 +383,52 @@ impl Jobs {
             if !authorized {
                 row.pausing = false;
                 row.stop.store(true, Ordering::Relaxed);
+                // Re-enabling a grant before this slot opens must not send an
+                // old selection. Remove queued work just like a user cancel.
+                if row.state == "排队中" {
+                    self.waiting.retain(|&index| index != row.index);
+                    row.state = "已取消";
+                    row.detail = "目标权限已撤销，请重新选择发送目标".into();
+                    if let Some(journal) = &row.journal
+                        && let Err(error) = journal.cancel()
+                    {
+                        row.warning = format!("任务已取消，恢复记录未清除：{error}");
+                    }
+                    self.last = row.state.into();
+                    self.notices.push(row.notice());
+                }
             }
         }
     }
 
+    /// A paused upload can hold the worker open indefinitely. Keep all live
+    /// selections, but release terminal batches and cap transient messages.
+    fn compact(&mut self) {
+        let mut discard = self
+            .rows
+            .iter()
+            .filter(|r| !r.live())
+            .count()
+            .saturating_sub(MAX_FINISHED);
+        self.rows.retain_mut(|row| {
+            if row.live() {
+                return true;
+            }
+            if discard > 0 {
+                discard -= 1;
+                return false;
+            }
+            row.paths = Vec::new();
+            row.journal = None;
+            true
+        });
+    }
+
     pub fn active(&self) -> usize {
-        self.rows.iter().filter(|t| t.state == "传输中").count()
+        self.rows
+            .iter()
+            .filter(|t| matches!(t.state, "传输中" | "排队中"))
+            .count()
     }
 
     pub fn paused(&self) -> bool {
@@ -281,6 +452,7 @@ impl Jobs {
         paths: Vec<String>,
         menu: bool,
         resume: Option<usize>,
+        journal: Option<Arc<Journal>>,
     ) -> Result<()> {
         ensure!(
             device["send"] == true && (!menu || device["menu"] == true),
@@ -289,24 +461,35 @@ impl Jobs {
         let index = if let Some(row) = resume {
             let old = &self.rows[row];
             ensure!(old.state == "已暂停", "任务未暂停");
-            ensure!(
-                ["host", "user", "port", "folder"]
-                    .iter()
-                    .all(|&k| old.device[k] == device[k]),
-                "目标主机或接收目录已变更，请重新选择发送目标"
-            );
+            old.validate_destination(&device)?;
             old.index
         } else {
+            let live = self.rows.iter().filter(|r| r.live());
+            ensure!(
+                live.clone().count() < MAX_RUNNING + MAX_WAITING,
+                "队列已满，请完成或取消已有任务"
+            );
+            let selected = live
+                .flat_map(|t| &t.paths)
+                .chain(&paths)
+                .map(|p| p.len() + std::mem::size_of::<String>())
+                .sum::<usize>();
+            ensure!(
+                selected <= MAX_SELECTION_BYTES,
+                "待发路径列表过大，请分批发送或直接选择目录"
+            );
             self.allocate()?
         };
-        let task = Task {
+        let mut task = Task {
             index,
-            device: device.clone(),
-            paths: paths.clone(),
+            device,
+            paths,
+            recovery_id: journal.as_ref().map(|j| j.id.clone()),
+            journal,
             menu,
             stop: Arc::new(AtomicBool::new(false)),
             pausing: false,
-            state: "传输中",
+            state: "排队中",
             percent: 0,
             detail: if resume.is_some() {
                 "正在检查续传进度…"
@@ -316,23 +499,22 @@ impl Jobs {
             .into(),
             warning: String::new(),
         };
-        let stop = task.stop.clone();
-        let tx = self.tx.clone();
-        let wake = self.wake.clone();
-        thread::Builder::new().spawn(move || {
-            // A failed transfer thread must not leave a permanently busy tray.
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                worker(index, device, paths, stop, &tx, &*wake)
-            }));
-            if result.is_err() {
-                let _ = tx.send(Event::Done(
-                    index,
-                    Err(anyhow::anyhow!("文件发送线程意外退出")),
-                    false,
-                ));
+        if self.active() < MAX_RUNNING && self.waiting.is_empty() {
+            task.run(self.tx.clone(), self.wake.clone())?;
+        } else {
+            ensure!(self.waiting.len() < MAX_WAITING, "队列已满，请稍后发送");
+            if let Some(journal) = task.journal.as_ref() {
+                if self.preparer.is_none() {
+                    self.preparer = Some(recovery::preparer()?);
+                }
+                self.preparer
+                    .as_ref()
+                    .unwrap()
+                    .send(Arc::downgrade(journal))
+                    .map_err(|_| anyhow::anyhow!("无法准备排队任务"))?;
             }
-            wake();
-        })?;
+            self.waiting.push_back(index);
+        }
         if let Some(row) = resume {
             self.rows[row] = task;
         } else {
@@ -342,9 +524,61 @@ impl Jobs {
         Ok(())
     }
 
+    /// A queued task can outlive a settings edit. Resolve grants again before
+    /// opening SSH, and never silently retarget an already selected batch.
+    fn dispatch(&mut self, notices: &mut Vec<String>) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let mut running = self.rows.iter().filter(|row| row.state == "传输中").count();
+        while running < MAX_RUNNING {
+            let Some(index) = self.waiting.pop_front() else {
+                break;
+            };
+            let Some(task) = self
+                .rows
+                .iter_mut()
+                .find(|t| t.index == index && t.state == "排队中")
+            else {
+                continue;
+            };
+            let result = (|| -> Result<()> {
+                let device = config::find(&config::load()?, &task.device["id"])?.clone();
+                task.validate_destination(&device)?;
+                task.device = device;
+                task.run(self.tx.clone(), self.wake.clone())
+            })();
+            if let Err(error) = result {
+                if let Some(journal) = task.journal.as_ref() {
+                    let _ = journal.changed();
+                }
+                task.interrupted(error.to_string());
+                self.last = task.state.into();
+                notices.push(task.notice());
+            } else {
+                running += 1;
+            }
+        }
+    }
+
     /// Resolve persisted grants at dispatch time, including on every resume.
     pub fn request(&mut self, req: &Value) -> Result<()> {
         let op = req["op"].as_str().context("无效的任务操作")?;
+        if matches!(op, "recoverTransfer" | "forgetTransfer") {
+            let journal = Journal::claim(Path::new("."), req)?;
+            if op == "forgetTransfer" {
+                journal.remove()?;
+                self.rows
+                    .retain(|r| r.recovery_id.as_ref() != Some(&journal.id));
+                return Ok(());
+            }
+            let (device, paths, menu) = journal.restore(&config::load()?)?;
+            let id = journal.id.clone();
+            self.start(device, paths, menu, None, Some(journal))?;
+            self.rows
+                .retain(|r| r.live() || r.recovery_id.as_ref() != Some(&id));
+            return Ok(());
+        }
         if matches!(op, "send" | "send-id") {
             let paths: Vec<String> =
                 serde_json::from_value(req["paths"].clone()).context("本地路径无效")?;
@@ -356,7 +590,19 @@ impl Jobs {
                 "请选择本机绝对路径"
             );
             let device = config::find(&config::load()?, &req["deviceId"])?.clone();
-            return self.start(device, paths, op == "send-id", None);
+            if let Some(expected) = req.get("expected") {
+                ensure!(
+                    matches_expected(&device, expected),
+                    "目标配置已变化，请重新选择并确认发送"
+                );
+            }
+            let menu = op == "send-id";
+            let journal = Journal::create(Path::new("."), &device, &paths, menu)?;
+            let result = self.start(device, paths, menu, None, Some(journal.clone()));
+            if result.is_err() {
+                journal.remove()?;
+            }
+            return result;
         }
         let id = req["index"].as_u64().context("任务不存在")?;
         let pos = self
@@ -375,9 +621,13 @@ impl Jobs {
                 row.pausing = false;
                 if row.state == "传输中" {
                     row.stop.store(true, Ordering::Relaxed);
-                } else if row.state == "已暂停" {
+                } else if matches!(row.state, "已暂停" | "排队中") {
+                    if let Some(journal) = &row.journal {
+                        journal.cancel()?;
+                    }
+                    self.waiting.retain(|&index| index != row.index);
                     row.state = "已取消";
-                    row.detail = "可重新选择原文件或文件夹继续发送".into();
+                    row.detail = "可重新选择未完成的文件或文件夹继续发送".into();
                     row.percent = 0;
                     self.last = row.state.into();
                     self.notices.push(row.notice());
@@ -386,7 +636,8 @@ impl Jobs {
             "resume" => {
                 let device = config::find(&config::load()?, &row.device["id"])?.clone();
                 let (paths, menu) = (row.paths.clone(), row.menu);
-                return self.start(device, paths, menu, Some(pos));
+                let journal = row.journal.clone();
+                return self.start(device, paths, menu, Some(pos), journal);
             }
             _ => bail!("无效的任务操作"),
         }
@@ -405,52 +656,82 @@ impl Jobs {
                 continue;
             };
             let row = &mut self.rows[pos];
-            let Event::Done(_, result, saved) = event else {
+            let Event::Done(_, result) = event else {
                 if let Event::Progress(_, percent, label) = event {
                     row.percent = percent;
                     row.detail = label;
                 }
                 continue;
             };
+            let mut in_history = false;
             match result {
-                Ok((paths, warning)) => {
+                Ok((delivery, _)) if delivery.incomplete => {
+                    row.paths.drain(..delivery.paths.len());
+                    row.warning = delivery.warning;
+                    row.interrupted(format!(
+                        "未完成 {} 项，从「{}」开始",
+                        row.paths.len(),
+                        row.paths[0]
+                    ));
+                }
+                Ok((delivery, saved)) => {
+                    in_history = saved;
                     row.state = "完成";
                     row.percent = 100;
-                    row.detail = paths.join(" · ");
-                    row.warning = warning;
+                    row.detail = if delivery.paths.len() == 1 {
+                        delivery.paths[0].clone()
+                    } else {
+                        format!("已送达 {} 项", delivery.paths.len())
+                    };
+                    row.warning = delivery.warning;
                 }
-                Err(_) if row.pausing => {
-                    row.state = "已暂停";
-                    row.detail = format!("{} · 继续时将校验已传内容", row.paths[0]);
-                }
-                Err(_) if row.stop.load(Ordering::Relaxed) => {
-                    row.state = "已取消";
-                    row.percent = 0;
-                    row.detail = "重新发送原文件或文件夹到同一目录可续传未完成的项目".into();
-                }
-                Err(error) => {
-                    row.state = "失败";
-                    row.percent = 0;
-                    row.detail = error.to_string();
+                Err(error) => row.interrupted(error.to_string()),
+            }
+            if row.state != "完成"
+                && let Some(journal) = &row.journal
+            {
+                let status = if row.state == "已取消" {
+                    journal.cancel()
+                } else {
+                    journal.interrupted(row.state == "已暂停")
+                };
+                if let Err(error) = status {
+                    // An outstanding RENAME takes precedence over a later
+                    // pause/cancel and any lengthy partial-delivery warning.
+                    row.state = "需核对";
+                    row.detail = "请先核对接收目录，避免重复发送。".into();
+                    row.warning = format!("{error} · {}", row.warning);
                 }
             }
             self.last = row.state.into();
             notices.push(row.notice());
-            if saved {
+            if in_history {
                 self.rows.remove(pos);
             }
         }
+        self.dispatch(&mut notices);
+        self.compact();
         notices
     }
 
     pub fn snapshot(&self) -> Value {
         Value::Array(self.rows.iter().rev().map(|t| {
             let mut row = json!({
-                "index":t.index, "direction":"out", "target":t.device["name"], "progress":t.percent,
-                "canPause":t.can_pause(), "detail":t.detail, "state":t.state
+                "index":t.index, "direction":"out", "target":t.device["name"], "deviceId":t.device["id"], "progress":t.percent,
+                "canPause":t.can_pause(), "detail":t.detail.chars().take(400).collect::<String>(), "state":t.state
             });
             if !t.warning.is_empty() {
-                row["warning"] = json!(t.warning);
+                row["warning"] = json!(t.warning.chars().take(400).collect::<String>());
+            }
+            if let Some(id) = &t.recovery_id {
+                row["recoveryId"] = json!(id);
+            }
+            let first = t.paths.first().and_then(|p| Path::new(p).file_name())
+                .map(|s| s.to_string_lossy().chars().take(110).collect::<String>()).unwrap_or_default();
+            row["itemCount"] = json!(t.paths.len());
+            row["firstName"] = json!(first);
+            if let Some(position) = self.waiting.iter().position(|&index| index == t.index) {
+                row["detail"] = json!(format!("队列第 {} 位 · 最多同时发送 {MAX_RUNNING} 个任务", position + 1));
             }
             row
         }).collect())
@@ -460,6 +741,22 @@ impl Jobs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_confirmation_cannot_follow_a_changed_destination() {
+        let expected = json!({"host":"lab","user":"","folder":"~/LANHub","port":0});
+        let device = json!({"host":"lab","folder":"~/LANHub"});
+        assert!(matches_expected(&device, &expected));
+        for key in ["host", "user", "folder", "port"] {
+            let mut changed = device.clone();
+            changed[key] = if key == "port" {
+                json!(2222)
+            } else {
+                json!("changed")
+            };
+            assert!(!matches_expected(&changed, &expected));
+        }
+    }
 
     #[test]
     fn compatible_destination() {
@@ -509,6 +806,8 @@ mod tests {
             index,
             device: json!({"host":"host","name":"test","cert":"secret","send":true,"menu":true}),
             paths: vec!["a".into()],
+            journal: None,
+            recovery_id: None,
             menu: true,
             stop: Arc::new(AtomicBool::new(false)),
             pausing: false,
@@ -525,6 +824,9 @@ mod tests {
         let mut jobs = Jobs::default();
         fake_task(&mut jobs);
         fake_task(&mut jobs);
+        let queued = fake_task(&mut jobs);
+        jobs.rows[2].state = "排队中";
+        jobs.waiting.push_back(queued);
         for job in &mut jobs.rows {
             job.device["id"] = json!("sample");
         }
@@ -537,9 +839,164 @@ mod tests {
         jobs.enforce_permissions(&cfg);
         assert!(jobs.rows[0].stop.load(Ordering::Relaxed));
         assert!(!jobs.rows[1].stop.load(Ordering::Relaxed));
+        assert!(jobs.waiting.is_empty());
+        assert_eq!(jobs.rows[2].state, "已取消");
+        cfg["devices"][0]["menu"] = json!(true);
+        jobs.enforce_permissions(&cfg);
+        assert_eq!(jobs.poll().len(), 1);
+        assert_eq!(jobs.active(), 2);
         cfg["devices"][0]["send"] = json!(false);
         jobs.enforce_permissions(&cfg);
         assert!(jobs.rows[1].stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn rotates_oldest_history_under_size_and_count_limits() -> Result<()> {
+        let rows = (0..120)
+            .map(|i| json!({"id":i, "path":"中文"}))
+            .collect::<Vec<_>>();
+        let newest = serde_json::to_vec(&rows[..3])?;
+        assert_eq!(encode_history(&rows, newest.len() as u64)?, newest);
+        assert_eq!(
+            encode_history(&rows, MAX_BYTES)?,
+            serde_json::to_vec(&rows[..MAX_RECORDS])?
+        );
+        assert!(encode_history(&rows, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn paused_batch_only_requeues_unpublished_items_and_can_cancel_in_queue() -> Result<()> {
+        let mut jobs = Jobs::default();
+        let id = fake_task(&mut jobs);
+        jobs.rows[0].paths = vec!["a".into(), "b".into(), "c".into()];
+        assert_eq!(jobs.snapshot()[0]["canPause"], true);
+        jobs.request(&json!({"op":"pause", "index":id}))?;
+        let partial = Delivery {
+            paths: vec!["/a (1)".into()],
+            incomplete: true,
+            warning: "部分送达 1/3 项".into(),
+        };
+        jobs.tx.send(Event::Done(id, Ok((partial, true)))).unwrap();
+        assert!(jobs.poll()[0].contains("部分送达 1/3"));
+        assert_eq!(jobs.rows[0].paths, ["b", "c"]);
+        assert_eq!(jobs.snapshot()[0]["state"], "已暂停");
+        for _ in 0..MAX_RUNNING {
+            fake_task(&mut jobs);
+        }
+        let device = jobs.rows[0].device.clone();
+        let paths = jobs.rows[0].paths.clone();
+        jobs.start(device.clone(), paths, true, Some(0), None)?;
+        assert_eq!(jobs.rows[0].paths, ["b", "c"]);
+        assert_eq!(jobs.rows[0].state, "排队中");
+        assert_eq!(jobs.active(), MAX_RUNNING + 1);
+        assert_eq!(jobs.waiting.front(), Some(&id));
+        jobs.start(device.clone(), vec!["other".into()], true, None, None)?;
+        assert!(
+            jobs.snapshot()[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("第 2 位")
+        );
+        for revoked in ["send", "menu", "folder", "id", "user", "host", "port"] {
+            let mut stale = device.clone();
+            stale[revoked] = json!(false);
+            assert!(jobs.rows[0].validate_destination(&stale).is_err());
+        }
+        jobs.request(&json!({"op":"cancel", "index":id}))?;
+        assert_eq!(jobs.waiting.len(), 1);
+        assert_eq!(jobs.rows[0].state, "已取消");
+        assert!(
+            jobs.snapshot()[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("第 1 位")
+        );
+        assert_eq!(jobs.poll().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_history_does_not_hide_failure_or_cancellation() -> Result<()> {
+        for cancelled in [false, true] {
+            let mut jobs = Jobs::default();
+            let id = fake_task(&mut jobs);
+            jobs.rows[0].paths.push("b".into());
+            if cancelled {
+                jobs.request(&json!({"op":"cancel","index":id}))?;
+            }
+            let partial = Delivery {
+                paths: vec!["/a".into()],
+                incomplete: true,
+                warning: "仅重发未完成的 1 项".into(),
+            };
+            jobs.tx.send(Event::Done(id, Ok((partial, true)))).unwrap();
+            assert!(jobs.poll()[0].contains("仅重发未完成"));
+            assert_eq!(
+                jobs.snapshot()[0]["state"],
+                if cancelled { "已取消" } else { "失败" }
+            );
+            assert!(jobs.rows[0].paths.is_empty());
+            if !cancelled {
+                assert!(jobs.rows[0].detail.contains("「b」"));
+            }
+            assert_eq!(jobs.active(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn long_lived_pause_never_accumulates_finished_selections() {
+        let mut jobs = Jobs::default();
+        let paused = fake_task(&mut jobs);
+        jobs.rows[0].state = "已暂停";
+        for _ in 0..130 {
+            fake_task(&mut jobs);
+            jobs.rows.last_mut().unwrap().state = "失败";
+        }
+        jobs.poll();
+        assert_eq!(jobs.rows.len(), MAX_FINISHED + 1);
+        assert_eq!(jobs.rows[0].index, paused);
+        assert_eq!(jobs.rows[0].paths, ["a"]);
+        assert!(jobs.rows[1..].iter().all(|r| r.paths.is_empty()));
+    }
+
+    #[test]
+    fn cancelled_ambiguous_rename_prioritizes_manual_review() -> Result<()> {
+        use crate::transfer::Checkpoint;
+        let mut jobs = Jobs::default();
+        let id = fake_task(&mut jobs);
+        let root = std::env::temp_dir().join(format!("lanhub-publish-{}", config::random_id()?));
+        fs::create_dir(&root)?;
+        let row = &mut jobs.rows[0];
+        row.device["id"] = json!(config::random_id()?);
+        row.paths = vec![
+            root.join("first").to_str().unwrap().into(),
+            root.join("next").to_str().unwrap().into(),
+        ];
+        let j = Journal::create(&root, &row.device, &row.paths, true)?;
+        j.begin()?;
+        j.publishing("/inbox/next")?;
+        row.journal = Some(j);
+        jobs.request(&json!({"op":"cancel","index":id}))?;
+        let partial = Delivery {
+            incomplete: true,
+            paths: vec!["/inbox/first".into()],
+            warning: "x".repeat(800),
+        };
+        jobs.tx.send(Event::Done(id, Ok((partial, true)))).unwrap();
+        assert!(jobs.poll()[0].contains("改名结果未知"));
+        let summary = jobs.snapshot();
+        assert_eq!(summary[0]["state"], "需核对");
+        assert!(!summary[0]["detail"].as_str().unwrap().contains("重新选择"));
+        assert!(
+            summary[0]["warning"]
+                .as_str()
+                .unwrap()
+                .starts_with("改名结果未知")
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -557,13 +1014,18 @@ mod tests {
             .send(Event::Progress(first, 62, "progress".into()))
             .unwrap();
         jobs.tx
-            .send(Event::Done(first, Err(anyhow::anyhow!("stop")), false))
+            .send(Event::Done(first, Err(anyhow::anyhow!("stop"))))
             .unwrap();
         jobs.tx
             .send(Event::Done(
                 second,
-                Ok((vec!["/result".into()], String::new())),
-                true,
+                Ok((
+                    Delivery {
+                        paths: vec!["/result".into()],
+                        ..Delivery::default()
+                    },
+                    true,
+                )),
             ))
             .unwrap();
         assert_eq!(jobs.poll().len(), 2);
@@ -578,7 +1040,10 @@ mod tests {
         for field in ["host", "user", "folder", "port", "send", "menu"] {
             let mut device = jobs.rows[0].device.clone();
             device[field] = json!(false);
-            assert!(jobs.start(device, vec!["a".into()], true, Some(0)).is_err());
+            assert!(
+                jobs.start(device, vec!["a".into()], true, Some(0), None)
+                    .is_err()
+            );
             assert!(jobs.paused());
         }
         jobs.request(&json!({"op":"cancel","index":first}))?;

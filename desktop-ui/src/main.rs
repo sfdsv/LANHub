@@ -3,18 +3,12 @@ mod analyzer;
 mod bridge;
 mod cleanup;
 mod connections;
+mod disks;
 mod display_link;
+mod editor;
 mod file_io;
 mod files;
 mod ftp;
-mod remote_space;
-mod sites;
-mod terminal;
-mod usage;
-mod usage_cache;
-// Use the same framing, host validation and pipelining as tray transfers.
-mod disks;
-mod editor;
 mod icons;
 mod input;
 #[cfg(target_os = "macos")]
@@ -23,11 +17,18 @@ mod input_permissions;
 mod input_share;
 #[cfg(any(windows, all(test, target_os = "macos")))]
 mod input_windows;
+mod inspection;
+mod navigation;
 mod pairing;
+mod publish;
+mod remote_space;
 mod setup;
-#[path = "../../src/tray/sftp.rs"]
-#[allow(dead_code, unused_imports)]
-mod sftp;
+mod sites;
+mod task_view;
+mod terminal;
+mod usage;
+mod usage_cache;
+use lanhub_sftp as sftp;
 mod ssh;
 mod style;
 use gpui::{Entity, SharedString};
@@ -51,6 +52,19 @@ const TEAL: u32 = 0x00786c;
 const MINT: u32 = 0x67e4c7;
 const BORDER: u32 = 0xdde6e9;
 const WHITE: u32 = 0xffffff;
+
+fn build_version() -> &'static str {
+    let package = env!("CARGO_PKG_VERSION");
+    option_env!("GITHUB_REF_NAME")
+        .and_then(|s| s.strip_prefix('v'))
+        .filter(|s| {
+            s.starts_with(package)
+                && s.len() <= 40
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        })
+        .unwrap_or(package)
+}
 const NAV: [(&str, &str); 8] = [
     ("devices", "我的设备"),
     ("tasks", "传输任务"),
@@ -78,7 +92,9 @@ struct Hub {
     pending: HashMap<u64, (Instant, bool, Reply)>,
     refreshing: bool,
     page: usize,
-    filter: usize,
+    page_history: navigation::Trail<usize>,
+    page_scroll: [gpui::ScrollHandle; NAV.len()],
+    tasks: task_view::TaskView,
     picking: bool,
     modal: &'static str,
     epoch: u64,
@@ -98,6 +114,7 @@ struct Hub {
     #[cfg(target_os = "macos")]
     permissions: input_permissions::Guide,
     selected: Value,
+    inspection: Option<Result<Value, String>>,
     folder: bool,
 }
 
@@ -132,7 +149,9 @@ impl Hub {
             pending: HashMap::new(),
             refreshing: false,
             page: 0,
-            filter: 0,
+            page_history: Default::default(),
+            page_scroll: Default::default(),
+            tasks: Default::default(),
             picking: false,
             modal: "",
             epoch: 0,
@@ -152,6 +171,7 @@ impl Hub {
             #[cfg(target_os = "macos")]
             permissions: Default::default(),
             selected: Value::Null,
+            inspection: None,
             folder: false,
         };
         state.open(&std::env::var("LANHUB_PAGE").unwrap_or_default(), cx);
@@ -161,7 +181,19 @@ impl Hub {
             while let Ok(mut msg) = events.recv().await {
                 if this
                     .update_in(cx, |hub, window, cx| match msg["event"].as_str() {
-                        Some("disconnected") => window.remove_window(),
+                        Some("disconnected" | "request-close") => {
+                            if msg["event"] == "disconnected" {
+                                hub.client.disconnect();
+                            }
+                            if hub.allow_file_close(cx) {
+                                window.remove_window();
+                            } else {
+                                window.activate_window();
+                                if msg["event"] == "request-close" {
+                                    hub.client.submit("quit-refused", 0, Value::Null);
+                                }
+                            }
+                        }
                         Some("open") => {
                             window.activate_window();
                             hub.open(&s(&msg["page"]), cx);
@@ -248,7 +280,7 @@ impl Hub {
             .insert(self.serial, (deadline, op != "snapshot", Box::new(cb)));
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.refreshing {
+        if self.refreshing || !self.client.connected() {
             return;
         }
         self.refreshing = true;
@@ -305,9 +337,11 @@ impl Hub {
             .when_some(self.fields.get(key), |v, f| v.child(f.clone()))
     }
     fn begin(&mut self, name: &'static str, cx: &mut Context<Self>) {
-        self.fields.retain(|&key, _| key == "search-ssh");
+        self.fields
+            .retain(|&key, _| matches!(key, "search-ssh" | "search-tasks"));
         self.epoch += 1;
         self.modal = name;
+        self.inspection = None;
         self.confirm_box = None;
         self.note.clear();
         cx.notify();
@@ -336,12 +370,18 @@ impl Hub {
         cx.notify();
     }
     fn navigate(&mut self, page: usize, cx: &mut Context<Self>) {
-        self.filter = 0;
+        if page == 5 && self.page == 5 {
+            self.remote_sites(cx);
+            return;
+        }
+        if page == 1 {
+            self.enter_tasks(cx);
+        }
         if page == NAV.len() - 1 {
             self.inbox(cx);
             return;
         }
-        self.page = page;
+        self.visit_page(page);
         if page == 2 {
             self.enter_ssh(cx);
         }
@@ -370,7 +410,7 @@ impl Hub {
             "tasks" => self.navigate(1, cx),
             "pick-files" | "pick-folder" => self.choose_device(action == "pick-folder", cx),
             "inbox" => self.inbox(cx),
-            _ => self.page = 0,
+            _ => self.visit_page(0),
         }
     }
     fn dialog(&self, cx: &mut Context<Self>) -> Div {
@@ -409,6 +449,7 @@ impl Hub {
                 "pairing" => self.pairing_dialog(cx),
                 "ssh" => self.ssh_dialog(cx),
                 "disk" => self.disk_dialog(cx),
+                "inspect" => self.inspection_panel(cx),
                 "site" => self.site_dialog(cx),
                 _ => self.choices(cx),
             };
@@ -420,6 +461,7 @@ impl Hub {
             .inset_0()
             .bg(gpui::rgba(0x09213068))
             .occlude()
+            .on_any_mouse_down(cx.listener(Self::mouse_navigation))
             .justify_center()
             .child(
                 column()
@@ -430,18 +472,23 @@ impl Hub {
                     .rounded(px(16.))
                     .bg(rgb(WHITE))
                     .shadow_lg()
-                    .child(
-                        row().justify_between().child(strong(title, 20.)).child(
-                            action("close", cx, |h, _, cx| {
-                                if h.confirm_box.take().is_none() {
-                                    h.close(cx)
-                                }
-                            })
-                            .w(px(32.))
-                            .h(px(32.))
-                            .child(text("×", 22., QUIET)),
-                        ),
-                    )
+                    .child(row().justify_between().child(strong(title, 20.)).when(
+                        self.confirm_box.is_none(),
+                        |header| {
+                            header.child(
+                                action("close", cx, |h, _, cx| {
+                                    if h.modal.starts_with("editor-") {
+                                        h.dismiss_editor(cx);
+                                    } else {
+                                        h.browse(gpui::NavigationDirection::Back, cx)
+                                    }
+                                })
+                                .w(px(32.))
+                                .h(px(32.))
+                                .child(text("×", 22., QUIET)),
+                            )
+                        },
+                    ))
                     .child(
                         column()
                             .id(SharedString::from(key))
@@ -500,14 +547,20 @@ impl Render for Hub {
             } else {
                 "Noto Sans CJK SC"
             })
+            .on_any_mouse_down(cx.listener(Self::mouse_navigation))
             .on_key_down(cx.listener(|h, event: &gpui::KeyDownEvent, window, cx| {
+                if !event.is_held
+                    && !event.prefer_character_input
+                    && let Some(direction) =
+                        navigation::key_direction(&event.keystroke.key, event.keystroke.modifiers)
+                {
+                    h.browse(direction, cx);
+                }
                 match event.keystroke.key.as_str() {
-                    "escape" => {
-                        if h.confirm_box.take().is_none() {
-                            h.close(cx)
-                        } else {
-                            cx.notify()
-                        }
+                    "escape"
+                        if !event.is_held && (h.confirm_box.is_some() || !h.modal.is_empty()) =>
+                    {
+                        h.browse(gpui::NavigationDirection::Back, cx)
                     }
                     "tab" => {
                         if event.keystroke.modifiers.shift {
@@ -531,6 +584,11 @@ impl Render for Hub {
                     .child(
                         column()
                             .id(("scroll", self.page))
+                            .track_scroll(match self.page {
+                                4 => &self.analyzer.scroll,
+                                5 => &self.browser.scroll,
+                                _ => &self.page_scroll[self.page],
+                            })
                             .min_h_0()
                             .flex_1()
                             .overflow_y_scroll()
