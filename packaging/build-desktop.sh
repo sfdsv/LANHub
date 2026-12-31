@@ -15,12 +15,48 @@ mkdir -p "$out"
 out=$(realpath "$out")
 files=()
 
+target=x86_64-pc-windows-gnu
+ui_target=${LANHUB_WINDOWS_TARGET:-"$PWD/desktop-ui/target/windows"}
+win_target=${LANHUB_WINDOWS_BIN_TARGET:-"$PWD/target/windows"}
+if [[ $mode != linux ]]; then
+    : "${GPUI_SHADERS_DIR:?Set GPUI_SHADERS_DIR to the matching GPUI D3D11 shader directory}"
+fi
+
+pids=()
+workers=1
+if [[ $mode == all ]]; then workers=2; fi
+if [[ -z $ui_only ]]; then workers=$((workers * 2)); fi
+if [[ -z ${CARGO_BUILD_JOBS:-} ]]; then
+    slots=$(( $(nproc) / workers ))
+    export CARGO_BUILD_JOBS=$((slots > 0 ? slots : 1))
+fi
+build_linux_backend() {
+    cargo "${args[@]}" --target-dir target --bins
+    cargo "${args[@]}" --target-dir nautilus/target --manifest-path nautilus/Cargo.toml
+}
 if [[ $mode != windows ]]; then
+    cargo "${args[@]}" --target-dir desktop-ui/target --manifest-path desktop-ui/Cargo.toml &
+    pids+=("$!")
     if [[ -z $ui_only ]]; then
-        cargo "${args[@]}" --target-dir target --bins
-        cargo "${args[@]}" --target-dir nautilus/target --manifest-path nautilus/Cargo.toml
+        build_linux_backend &
+        pids+=("$!")
     fi
-    cargo "${args[@]}" --target-dir desktop-ui/target --manifest-path desktop-ui/Cargo.toml
+fi
+if [[ $mode != linux ]]; then
+    cargo "${args[@]}" --manifest-path desktop-ui/Cargo.toml --target "$target" --target-dir "$ui_target" &
+    pids+=("$!")
+    if [[ -z $ui_only ]]; then
+        cargo "${args[@]}" --target "$target" --target-dir "$win_target" --bins &
+        pids+=("$!")
+    fi
+fi
+failed=0
+for pid in "${pids[@]}"; do
+    wait "$pid" || failed=1
+done
+if (( failed )); then exit 1; fi
+
+if [[ $mode != windows ]]; then
     install -Dm755 desktop-ui/target/release/lanhub-ui "$out/linux/ui/lanhub"
     files+=(linux/ui/lanhub)
     if [[ -z $ui_only ]]; then
@@ -31,18 +67,11 @@ if [[ $mode != windows ]]; then
 fi
 
 if [[ $mode != linux ]]; then
-    target=x86_64-pc-windows-gnu
-    ui_target=${LANHUB_WINDOWS_TARGET:-"$PWD/desktop-ui/target"}
-    : "${GPUI_SHADERS_DIR:?Set GPUI_SHADERS_DIR to the matching GPUI D3D11 shader directory}"
-    if [[ -z $ui_only ]]; then
-        cargo "${args[@]}" --target "$target" --target-dir target --bins
-    fi
-    cargo "${args[@]}" --manifest-path desktop-ui/Cargo.toml --target "$target" --target-dir "$ui_target"
     install -Dm644 "$ui_target/$target/release/lanhub-ui.exe" "$out/windows/ui/lanhub.exe"
     files+=(windows/ui/lanhub.exe)
     if [[ -z $ui_only ]]; then
-        install -m644 "target/$target/release/lanhub.exe" "$out/windows/lanhub-agent.exe"
-        install -m644 "target/$target/release/"lanhub-{tray,worker,ntfs,kvm}.exe "$out/windows/"
+        install -m644 "$win_target/$target/release/lanhub.exe" "$out/windows/lanhub-agent.exe"
+        install -m644 "$win_target/$target/release/"lanhub-{tray,worker,ntfs,kvm}.exe "$out/windows/"
         files+=(windows/lanhub-{agent,tray,worker,ntfs,kvm}.exe)
     fi
 fi

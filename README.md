@@ -399,6 +399,7 @@ GPUI 0.3.0 的许可与版权声明见 [GPUI-LICENSE.txt](desktop-ui/GPUI-LICENS
 ### 在 Linux 上构建两端测试程序
 
 在 Linux x64 构建机上运行 `bash packaging/build-desktop.sh all`，可在 `dist/desktop` 下取得 Linux 和 Windows 的程序及本次构建的 `SHA256SUMS`。只改界面时用 `bash packaging/build-desktop.sh all ui`。也可把 `all` 换成 `linux` 或 `windows`。可用 `LANHUB_OUTPUT` 指定成品目录，用 `LANHUB_WINDOWS_TARGET` 指定 Windows 界面编译缓存目录。
+默认并行构建两端的界面和后台。每个 Cargo 进程遵循 `CARGO_BUILD_JOBS`，未设置时按并行任务数均分可见 CPU，至少一个。Windows 后台缓存另存于 `target/windows`，可通过 `LANHUB_WINDOWS_BIN_TARGET` 修改。全部任务成功后才复制成品并生成校验文件。
 
 Linux 依赖见下文。交叉构建 Windows 还需要 Rust 的 `x86_64-pc-windows-gnu` 目标、对应的 MinGW 链接器、C 编译器和 windres。将 `GPUI_SHADERS_DIR` 指向相同版本 GPUI 的 D3D11 着色器目录，更新着色器源码时须重新生成。请在目标系统上验证窗口、托盘、剪贴板及文件管理器集成。这里生成的是供现有安装替换的程序，完整安装包仍走下方发布流程。
 
