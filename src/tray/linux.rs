@@ -52,6 +52,10 @@ unsafe extern "C" {
     fn dbusmenu_menuitem_property_set(item: Ptr, key: Text, value: Text) -> i32;
     fn dbusmenu_menuitem_property_set_int(item: Ptr, key: Text, value: i32) -> i32;
     fn dbusmenu_menuitem_property_set_bool(item: Ptr, key: Text, value: i32) -> i32;
+    #[cfg(test)]
+    fn dbusmenu_menuitem_property_get_bool(item: Ptr, key: Text) -> i32;
+    #[cfg(test)]
+    fn dbusmenu_menuitem_property_get_int(item: Ptr, key: Text) -> i32;
 }
 
 #[link(name = "libgobject-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
@@ -367,6 +371,36 @@ fn item(parent: &Object, label: &CStr, key: Option<&'static CStr>) -> Object {
     }
 }
 
+fn update_clipboard_menu(toggle: &Object, reconnect: &Object, enabled: bool) {
+    // SAFETY: The tray retains both menu items for the duration of this call.
+    unsafe {
+        dbusmenu_menuitem_property_set_int(toggle.0, c"toggle-state".as_ptr(), enabled.into());
+        dbusmenu_menuitem_property_set_bool(reconnect.0, c"enabled".as_ptr(), enabled.into());
+    }
+}
+
+#[test]
+fn reconnect_follows_clipboard_toggle() {
+    // SAFETY: The isolated menu owns its items and never registers a bus service.
+    let root = Object(unsafe { dbusmenu_menuitem_new() });
+    let toggle = item(&root, c"Clipboard", Some(c"toggle"));
+    let reconnect = item(&root, c"Reconnect", Some(c"reconnect"));
+    for enabled in [false, true, false] {
+        update_clipboard_menu(&toggle, &reconnect, enabled);
+        // SAFETY: The menu objects and static property names remain live.
+        unsafe {
+            assert_eq!(
+                dbusmenu_menuitem_property_get_int(toggle.0, c"toggle-state".as_ptr()),
+                i32::from(enabled)
+            );
+            assert_eq!(
+                dbusmenu_menuitem_property_get_bool(reconnect.0, c"enabled".as_ptr()) != 0,
+                enabled
+            );
+        }
+    }
+}
+
 /// Show a short desktop notification without blocking the menu or invoking a shell.
 fn notify(body: String) {
     let _ = std::thread::Builder::new().spawn(move || {
@@ -427,7 +461,7 @@ pub fn run() -> Result<()> {
     let server = Object(unsafe { dbusmenu_server_new(MENU.as_ptr()) });
     let title = item(&root, c"LANHub", None);
     let enabled = item(&root, c"启用剪贴板同步", Some(c"toggle"));
-    item(&root, c"重新连接", Some(c"reconnect"));
+    let reconnect = item(&root, c"重新连接剪贴板", Some(c"reconnect"));
     item(&root, c"", None);
     item(&root, c"发送文件…", Some(c"pick-files"));
     item(&root, c"发送文件夹…", Some(c"pick-folder"));
@@ -463,15 +497,11 @@ pub fn run() -> Result<()> {
             notify(message);
         }
         let label = CString::new(snap.title).unwrap_or_else(|_| c"LANHub".to_owned());
+        update_clipboard_menu(&enabled, &reconnect, snap.enabled);
         // SAFETY: These owned items outlive all iterations. libdbusmenu only
         // publishes changed properties, so toggles cannot feed back into clicks.
         unsafe {
             dbusmenu_menuitem_property_set(title.0, c"label".as_ptr(), label.as_ptr());
-            dbusmenu_menuitem_property_set_int(
-                enabled.0,
-                c"toggle-state".as_ptr(),
-                snap.enabled.into(),
-            );
             if let Some(auto) = &auto {
                 dbusmenu_menuitem_property_set_int(
                     auto.0,

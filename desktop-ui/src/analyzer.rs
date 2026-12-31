@@ -1,6 +1,11 @@
 //! Local disk workspace. The render path only reads in-memory snapshots.
 //! File enumeration, volume queries and cleanup run on dedicated workers.
 use super::*;
+mod maintenance;
+mod menu;
+use menu::DiskMenu;
+#[cfg(any(windows, test))]
+use menu::MenuTarget;
 #[cfg(any(windows, test))]
 mod volumes;
 use crate::usage::{CacheKind, Entry, Progress, Summary, Volume};
@@ -17,7 +22,8 @@ use std::{
     thread,
 };
 
-const PAGE: usize = 20;
+use crate::pagination::Page;
+const USAGE_ROW: f32 = 60.;
 const HISTORY: usize = 6;
 const REUSE_FOR: Duration = Duration::from_secs(300);
 const NAVIGATION_DELAY: Duration = Duration::from_millis(160);
@@ -27,7 +33,7 @@ const TABS: [&str; 3] = ["目录占用", "大文件", "缓存与构建"];
 #[derive(Default)]
 struct ResultView {
     tab: usize,
-    page: usize,
+    anchor: usize,
     reverse: bool,
     tabs: navigation::Trail<(usize, usize, bool)>,
 }
@@ -35,19 +41,19 @@ struct ResultView {
 impl ResultView {
     fn select_tab(&mut self, tab: usize) {
         if tab != self.tab {
-            self.tabs.visit((self.tab, self.page, self.reverse));
-            (self.tab, self.page, self.reverse) = (tab, 0, false);
+            self.tabs.visit((self.tab, self.anchor, self.reverse));
+            (self.tab, self.anchor, self.reverse) = (tab, 0, false);
         }
     }
 
     fn navigate_tab(&mut self, direction: gpui::NavigationDirection) -> bool {
         let Some(next) = self
             .tabs
-            .step((self.tab, self.page, self.reverse), direction)
+            .step((self.tab, self.anchor, self.reverse), direction)
         else {
             return false;
         };
-        (self.tab, self.page, self.reverse) = next;
+        (self.tab, self.anchor, self.reverse) = next;
         true
     }
 }
@@ -95,8 +101,11 @@ enum Update {
 #[derive(Default)]
 pub(super) struct Analyzer {
     pub(super) scroll: gpui::ScrollHandle,
+    maintenance: maintenance::State,
     #[cfg(any(windows, test))]
     drives: Vec<lanhub_ntfs::Drive>,
+    #[cfg(any(windows, test))]
+    drive_anchor: usize,
     #[cfg(any(windows, test))]
     fast: Option<volumes::FastScan>,
     location: PathBuf,
@@ -111,9 +120,11 @@ pub(super) struct Analyzer {
     forward: VecDeque<PathBuf>,
     recent: VecDeque<Snapshot>,
     selected: Vec<Entry>,
+    menu: Option<DiskMenu>,
     message: String,
     search: Option<Entity<input::TextInput>>,
     name_filter: String,
+    list_overhead: Option<f32>,
 }
 
 fn cache_label(kind: CacheKind) -> &'static str {
@@ -324,15 +335,9 @@ impl Snapshot {
             .iter_mut()
             .find(|e| e.path == summary.root)
         {
-            let p = summary.progress;
             self.estimates.remove(&e.path);
             self.finished.insert(e.path.clone());
-            e.bytes = p.bytes;
-            e.apparent = p.apparent;
-            e.files = p.files;
-            e.dirs = p.dirs.saturating_add(1);
-            e.errors = p.errors;
-            e.approximate = p.untracked > 0;
+            e.measure(summary);
         }
         for (existing, more) in [
             (&mut self.data.largest, &summary.largest),
@@ -355,17 +360,32 @@ impl Snapshot {
             _ => &self.data.children,
         }
     }
-    fn page_count(&self) -> usize {
-        self.rows().len().div_ceil(PAGE).max(1)
-    }
 }
 
 impl Analyzer {
+    fn history_is_parent(&self, path: &Path) -> bool {
+        self.history
+            .back()
+            .is_some_and(|s| path.parent() == Some(&s.data.root))
+    }
+
     pub(super) fn cleaning(&self) -> bool {
+        if self.maintenance.cleaning() {
+            return true;
+        }
         self.job
             .as_ref()
             .is_some_and(|job| job.mode == Mode::Cleanup)
     }
+    fn discard_measurements(&mut self) {
+        self.snapshot = None;
+        self.history.clear();
+        self.forward.clear();
+        self.recent.clear();
+        self.selected.clear();
+        self.capacity = None;
+    }
+
     fn keep_recent(&mut self, result: Snapshot) {
         self.recent.retain(|v| v.data.root != result.data.root);
         if result.dirty {
@@ -396,6 +416,7 @@ impl Analyzer {
         }
         self.location = next.data.root.clone();
         self.capacity = Some(next.data.volume);
+        self.menu = None;
         self.selected.clear();
         self.snapshot = Some(next);
     }
@@ -434,13 +455,14 @@ impl Analyzer {
                 }
             } else if next.complete {
                 next.view = current.view;
-                next.view.page = next.view.page.min(next.page_count() - 1);
+                next.view.anchor = next.view.anchor.min(next.rows().len().saturating_sub(1));
             }
         }
         self.display(next);
     }
 
     fn cancel_scan(&mut self) {
+        self.menu = None;
         self.query += 1;
         self.job = None;
         self.checking = false;
@@ -494,6 +516,7 @@ impl Analyzer {
     }
 
     fn change_view(&mut self, apply: impl FnOnce(&mut ResultView)) {
+        self.menu = None;
         if let Some(result) = self.snapshot.as_mut() {
             apply(&mut result.view);
         }
@@ -518,7 +541,12 @@ impl Analyzer {
 
 impl Hub {
     fn reset_disk_filter(&mut self, cx: &mut Context<Self>) {
-        let field = cx.new(|cx| input::TextInput::new(String::new(), cx));
+        self.set_disk_filter(String::new(), cx);
+    }
+
+    fn set_disk_filter(&mut self, initial: String, cx: &mut Context<Self>) {
+        let field =
+            cx.new(|cx| input::TextInput::new(initial.clone(), cx).with_placeholder("筛选本层"));
         cx.observe(&field, |h, field, cx| {
             let state = &mut h.analyzer;
             if state.search.as_ref() != Some(&field) {
@@ -527,14 +555,15 @@ impl Hub {
             let query = field.read(cx).value();
             if query != state.name_filter {
                 state.name_filter = query;
-                state.change_view(|view| view.page = 0);
+                state.change_view(|view| view.anchor = 0);
                 state.selected.clear();
                 cx.notify();
             }
         })
         .detach();
         self.analyzer.search = Some(field);
-        self.analyzer.name_filter.clear();
+        self.analyzer.name_filter = initial;
+        self.analyzer.menu = None;
     }
 
     fn analyzer_back(&mut self, cx: &mut Context<Self>) {
@@ -570,6 +599,12 @@ impl Hub {
         use gpui::NavigationDirection::{Back, Forward};
         let state = &mut self.analyzer;
         if state.picking || state.cleaning() {
+            return true;
+        }
+        if state.maintenance.visible {
+            if direction == Back {
+                self.close_maintenance(cx);
+            }
             return true;
         }
         #[cfg(any(windows, test))]
@@ -616,6 +651,9 @@ impl Hub {
 
     pub(super) fn enter_analyzer(&mut self, cx: &mut Context<Self>) {
         let state = &mut self.analyzer;
+        if state.maintenance.visible {
+            return;
+        }
         if state.job.is_some() || state.checking {
             return;
         }
@@ -764,6 +802,7 @@ impl Hub {
         if mode == Mode::Single && owner.is_none() {
             return;
         }
+        state.menu = None;
         let token = Arc::new(AtomicBool::new(false));
         let cancel = token.clone();
         let target = path.clone();
@@ -905,12 +944,7 @@ impl Hub {
                             };
                         }
                         Ok(Update::Cleaned(message)) => {
-                            state.snapshot = None;
-                            state.history.clear();
-                            state.forward.clear();
-                            state.recent.clear();
-                            state.selected.clear();
-                            state.capacity = None;
+                            state.discard_measurements();
                             cleaned = Some((state.location.clone(), message));
                         }
                         Err(_) => state.message = "后台任务意外结束，请重新扫描。".into(),
@@ -932,10 +966,11 @@ impl Hub {
         .detach();
     }
 
-    fn confirm_cleanup(&mut self, permanent: bool, cx: &mut Context<Self>) {
-        let selected = &self.analyzer.selected;
+    fn confirm_cleanup(&mut self, selected: Vec<Entry>, permanent: bool, cx: &mut Context<Self>) {
+        let home = home();
         if selected.is_empty()
             || self.analyzer.job.is_some()
+            || !selected.iter().all(|e| cleanup::selectable(&home, e))
             || !self
                 .analyzer
                 .snapshot
@@ -946,17 +981,22 @@ impl Hub {
             return;
         }
         let title = if permanent {
-            "永久清理缓存"
+            "永久删除？"
         } else {
-            "移入系统回收站"
+            "移入回收站？"
         };
         let impact = if permanent {
-            "将永久移除下列缓存和构建产物，无法从回收站恢复。再次使用时可能需要重新下载或构建。"
+            "删除后无法从回收站恢复。"
         } else {
-            "移入回收站后文件可恢复。手动清空回收站前不会释放磁盘空间。"
+            "清空回收站后才会释放空间。"
+        };
+        let scope = if selected.iter().any(|e| e.is_dir) {
+            "包含所选目录中的全部内容。"
+        } else {
+            ""
         };
         let mut message = format!(
-            "{impact}\n\n共 {} 项，统计占用 {}。\n",
+            "{scope}{impact}\n\n共 {} 项 · {}\n",
             selected.len(),
             amount(
                 selected
@@ -964,7 +1004,7 @@ impl Hub {
                     .fold(0u64, |sum, item| sum.saturating_add(item.bytes))
             )
         );
-        for item in selected {
+        for item in &selected {
             message.push_str(&format!(
                 "\n{}    {}\n",
                 amount(item.bytes),
@@ -972,10 +1012,16 @@ impl Hub {
             ));
         }
         let path = self.analyzer.location.clone();
-        let selected = selected.clone();
-        self.confirm(title, message, cx, move |h, cx| {
-            h.start_analysis(path, Mode::Cleanup, Some((selected, permanent)), cx)
+        self.confirm_box = Some(Confirm {
+            title: title.into(),
+            message,
+            destructive: permanent,
+            accept: Box::new(move |h, cx| {
+                h.analyzer.selected.clone_from(&selected);
+                h.start_analysis(path, Mode::Cleanup, Some((selected, permanent)), cx)
+            }),
         });
+        cx.notify();
     }
 }
 
@@ -1055,6 +1101,8 @@ impl Hub {
         let user = home();
         let cache = if cfg!(windows) {
             user.join("AppData/Local")
+        } else if cfg!(target_os = "macos") {
+            user.join("Library/Caches")
         } else {
             user.join(".cache")
         };
@@ -1148,27 +1196,16 @@ impl Hub {
         let path = result.data.root.clone();
         let refresh = path.clone();
         let state = &self.analyzer;
-        let parent = path.parent().map(Path::to_owned);
-        let back_is_parent = state
-            .history
-            .back()
-            .is_some_and(|s| parent.as_ref() == Some(&s.data.root));
         let header = row()
             .gap(px(7.))
-            .when(!state.history.is_empty() && !back_is_parent, |r| {
-                r.child(button("result-back", "‹  返回", cx, |h, _, cx| {
-                    h.analyzer_back(cx)
-                }))
-            })
-            .when_some(parent, |r, parent| {
-                r.child(button("result-parent", "上一级", cx, move |h, _, cx| {
-                    if back_is_parent {
-                        h.analyzer_back(cx);
-                    } else {
-                        h.scan_path(parent.clone(), cx);
-                    }
-                }))
-            })
+            .when(
+                !state.history.is_empty() && !state.history_is_parent(&path),
+                |r| {
+                    r.child(button("result-back", "‹  返回", cx, |h, _, cx| {
+                        h.analyzer_back(cx)
+                    }))
+                },
+            )
             .child(icon("inbox", 18., TEAL))
             .child(
                 text(compact(&path, 50), 14., INK)
@@ -1302,7 +1339,7 @@ impl Hub {
     fn selection_bar(&self, cx: &mut Context<Self>) -> Div {
         let entries = &self.analyzer.selected;
         let bytes = entries.iter().fold(0u64, |b, e| b.saturating_add(e.bytes));
-        let only_caches = entries.iter().all(cleanup::can_purge);
+        let can_delete = entries.iter().all(cleanup::can_purge);
         row()
             .flex_wrap()
             .gap(px(6.))
@@ -1322,16 +1359,18 @@ impl Hub {
                     .child(text("取消选择", 13., TEAL)),
             )
             .child(button("trash", "移入回收站", cx, |h, _, cx| {
-                h.confirm_cleanup(false, cx)
+                h.confirm_cleanup(h.analyzer.selected.clone(), false, cx)
             }))
-            .when(only_caches, |v| {
+            .when(can_delete, |v| {
                 v.child(
-                    action("purge", cx, |h, _, cx| h.confirm_cleanup(true, cx))
-                        .px(px(10.))
-                        .h(px(34.))
-                        .bg(rgb(0xffede3))
-                        .hover(|s| s.bg(rgb(0xffdecb)))
-                        .child(text("永久清理缓存", 14., WARNING)),
+                    action("purge", cx, |h, _, cx| {
+                        h.confirm_cleanup(h.analyzer.selected.clone(), true, cx)
+                    })
+                    .px(px(10.))
+                    .h(px(34.))
+                    .bg(rgb(0xffede3))
+                    .hover(|s| s.bg(rgb(0xffdecb)))
+                    .child(text("永久删除", 14., WARNING)),
                 )
             })
     }
@@ -1343,7 +1382,7 @@ impl Hub {
         result: &Snapshot,
         home: &Path,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let selected = self.analyzer.selected.iter().any(|e| e.path == entry.path);
         let computed = result.ready(entry);
         let hint = result.estimates.get(&entry.path).filter(|_| !computed);
@@ -1352,39 +1391,43 @@ impl Hub {
             .job
             .as_ref()
             .is_some_and(|job| job.path == entry.path);
-        let selectable = computed
-            && result.may_clean()
-            && !entry.approximate
-            && entry.errors == 0
-            && self.analyzer.job.is_none()
-            && entry.path.starts_with(home)
-            && entry.path != home
-            && (!entry.is_dir || entry.kind != CacheKind::None);
-        let check = row()
-            .size(px(25.))
-            .justify_center()
-            .flex_shrink_0()
-            .when(selectable, |v| {
-                let item = entry.clone();
-                v.child(
-                    action(("select-disk", idx), cx, move |h, _, _| {
-                        if let Err(e) = h.analyzer.select(item.clone()) {
-                            h.note = e.into();
-                        }
-                    })
-                    .size(px(25.))
-                    .child(
-                        row()
-                            .size(px(17.))
-                            .rounded(px(4.))
-                            .justify_center()
-                            .border_1()
-                            .border_color(rgb(if selected { TEAL } else { 0x9babb2 }))
-                            .bg(rgb(if selected { TEAL } else { WHITE }))
-                            .when(selected, |v| v.child(text("✓", 13., WHITE))),
-                    ),
-                )
-            });
+        let blocked = if self.analyzer.job.is_some() {
+            Some("请等待统计完成")
+        } else if entry.skipped > 0 {
+            Some("含跳过项，无法整目录清理")
+        } else if !computed || !result.may_clean() || entry.approximate || entry.errors != 0 {
+            Some("请先完整统计此项")
+        } else if !cleanup::selectable(home, entry) {
+            Some("受保护或不在主目录内")
+        } else {
+            None
+        };
+        let check =
+            row()
+                .size(px(25.))
+                .justify_center()
+                .flex_shrink_0()
+                .when(blocked.is_none(), |v| {
+                    let item = entry.clone();
+                    v.child(
+                        action(("select-disk", idx), cx, move |h, _, _| {
+                            if let Err(e) = h.analyzer.select(item.clone()) {
+                                h.note = e.into();
+                            }
+                        })
+                        .size(px(25.))
+                        .child(
+                            row()
+                                .size(px(17.))
+                                .rounded(px(4.))
+                                .justify_center()
+                                .border_1()
+                                .border_color(rgb(if selected { TEAL } else { 0x9babb2 }))
+                                .bg(rgb(if selected { TEAL } else { WHITE }))
+                                .when(selected, |v| v.child(text("✓", 13., WHITE))),
+                        ),
+                    )
+                });
         let name = entry
             .path
             .file_name()
@@ -1397,6 +1440,8 @@ impl Hub {
                 .unwrap_or_else(|| "待统计".to_owned())
         } else if entry.errors > 0 {
             format!("部分统计   ·   {} 项读取失败", entry.errors)
+        } else if entry.skipped > 0 {
+            format!("{} 个文件   ·   跳过 {} 项", entry.files, entry.skipped)
         } else if entry.kind != CacheKind::None {
             format!(
                 "{}   ·   {}",
@@ -1446,9 +1491,22 @@ impl Hub {
             "—".to_owned()
         };
         let scan_target = entry.path.clone();
+        let item = entry.clone();
         row()
+            .id(("usage-row", idx))
+            .on_aux_click(cx.listener(move |h, event: &gpui::ClickEvent, window, cx| {
+                if event.is_secondary() {
+                    cx.stop_propagation();
+                    window.focus(&h.root_focus, cx);
+                    h.analyzer.menu = Some(DiskMenu {
+                        at: event.position(),
+                        target: h.analyzer.menu_target(&item, blocked),
+                    });
+                    cx.notify();
+                }
+            }))
             .gap(px(6.))
-            .h(px(60.))
+            .h(px(USAGE_ROW))
             .flex_shrink_0()
             .border_b_1()
             .border_color(rgb(BORDER))
@@ -1537,18 +1595,97 @@ impl Hub {
 }
 
 impl Hub {
-    fn breakdown(&self, result: &Snapshot, cx: &mut Context<Self>) -> Div {
+    fn disk_page(&self, total: usize, anchor: usize, stride: f32) -> Page {
+        // Only the first paint needs an estimate. Subsequent renders reuse
+        // the measured space above and below the rows, even during resize.
+        let available = self.body_height - self.analyzer.list_overhead.unwrap_or(310.);
+        Page::fit(total, anchor, available, stride)
+    }
+
+    fn measure_disk_list(&self, view: Div, page: Page, stride: f32, cx: &Context<Self>) -> Div {
+        if page.end == page.start {
+            return view;
+        }
+        let rows_height = (page.end - page.start) as f32 * stride;
+        let last = self.analyzer.list_overhead;
+        let weak = cx.weak_entity();
+        // Measure the whole list, not its scrolled position. Selection actions,
+        // warning text and wrapped controls can all change its non-row height.
+        column()
+            .w_full()
+            .child(view)
+            .on_children_prepainted(move |bounds, window, _| {
+                let Some(view) = bounds.first() else { return };
+                let overhead = (f32::from(view.size.height) - rows_height).ceil();
+                if last == Some(overhead) || overhead < 0. {
+                    return;
+                }
+                let weak = weak.clone();
+                window.on_next_frame(move |_, cx| {
+                    let _ = weak.update(cx, |hub, cx| {
+                        if hub.page == 4 && hub.analyzer.list_overhead != Some(overhead) {
+                            hub.analyzer.list_overhead = Some(overhead);
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+    }
+
+    pub(super) fn disk_pager(
+        &self,
+        page: Page,
+        count: usize,
+        cx: &mut Context<Self>,
+        go: impl Fn(&mut Self, usize) + Copy + 'static,
+    ) -> Option<Div> {
+        if page.pages == 1 {
+            return None;
+        }
+        let mut controls = row().gap(px(9.)).flex_shrink_0();
+        if self.body_width >= 940. {
+            controls = controls.child(
+                text(
+                    format!("{}–{} / {} 项", page.start + 1, page.end, count),
+                    13.,
+                    QUIET,
+                )
+                .mr(px(5.)),
+            );
+        }
+        for (id, label, target) in [
+            ("analysis-prev", "上一页", page.previous()),
+            ("analysis-next", "下一页", page.next()),
+        ] {
+            if id == "analysis-next" {
+                controls = controls.child(
+                    text(format!("{} / {}", page.index + 1, page.pages), 13., INK)
+                        .text_center()
+                        .min_w(px(55.)),
+                );
+            }
+            controls = if target == page.start {
+                controls.child(text(label, 14., QUIET).px(px(13.)).opacity(0.65))
+            } else {
+                controls.child(button(id, label, cx, move |h, _, _| go(h, target)))
+            };
+        }
+        Some(controls)
+    }
+
+    fn breakdown(&self, result: &Snapshot, cx: &mut Context<Self>) -> (Div, Page) {
         let rows = result.rows();
         let query = self.analyzer.name_filter.trim();
         let filtered =
             (result.view.tab == 0 && !query.is_empty()).then(|| matching_indices(rows, query));
         let count = filtered.as_ref().map_or(rows.len(), Vec::len);
-        let pages = count.div_ceil(PAGE).max(1);
-        let page = result.view.page.min(pages - 1);
-        let start = page * PAGE;
-        let limit = (start + PAGE).min(count);
+        let page = self.disk_page(count, result.view.anchor, USAGE_ROW);
+        let pager = self.disk_pager(page, count, cx, |h, offset| {
+            h.analyzer.change_view(|v| v.anchor = offset);
+            h.analyzer.scroll.set_offset(Default::default());
+        });
         let reverse = result.view.reverse;
-        let mut tabs = row().gap(px(5.)).flex_wrap();
+        let mut tabs = row().gap(px(5.)).flex_shrink_0();
         for (index, title) in TABS.into_iter().enumerate() {
             let selected = result.view.tab == index;
             tabs = tabs.child(
@@ -1565,39 +1702,50 @@ impl Hub {
                 .child(text(title, 14., if selected { WHITE } else { INK })),
             );
         }
+        // Wrap the entire right-hand group below the tabs on small windows.
+        let mut tools = row().gap(px(8.)).flex_grow_1().justify_end().child(
+            action("analysis-sort", cx, |h, _, _| {
+                h.analyzer.change_view(|view| {
+                    view.reverse = !view.reverse;
+                    view.anchor = 0;
+                });
+            })
+            .px(px(9.))
+            .h(px(31.))
+            .flex_shrink_0()
+            .child(text(if reverse { "占用 ↑" } else { "占用 ↓" }, 13., TEAL)),
+        );
         if result.view.tab == 0
             && let Some(field) = &self.analyzer.search
         {
-            tabs = tabs
-                .child(spacer())
-                .child(text("筛选本层", 13., QUIET))
-                .child(div().w(px(155.)).min_w_0().child(field.clone()))
+            // Let the field absorb width changes when filtering hides the pager.
+            tools = tools
+                .flex_1()
+                .min_w(px(460.))
+                .max_w(px(624.))
+                .child(div().flex_1().min_w(px(100.)).child(field.clone()))
                 .when(filtered.is_some(), |v| {
                     v.child(
                         action("disk-filter-clear", cx, |h, _, cx| {
                             h.reset_disk_filter(cx);
-                            h.analyzer.change_view(|v| v.page = 0);
+                            h.analyzer.change_view(|v| v.anchor = 0);
                             h.analyzer.selected.clear();
                         })
                         .p(px(5.))
                         .child(text("清空", 13., TEAL)),
                     )
                 });
-        } else {
-            tabs = tabs.child(spacer());
         }
-        tabs = tabs.child(
-            action("analysis-sort", cx, |h, _, _| {
-                h.analyzer.change_view(|view| {
-                    view.reverse = !view.reverse;
-                    view.page = 0;
-                });
-            })
-            .px(px(9.))
-            .h(px(31.))
-            .child(text(if reverse { "占用 ↑" } else { "占用 ↓" }, 13., TEAL)),
-        );
-        let mut card = surface().gap(px(6.)).child(tabs);
+        let toolbar = row()
+            .gap(px(6.))
+            .flex_wrap()
+            .justify_between()
+            .child(tabs)
+            .child(tools.children(pager));
+        let mut card = surface()
+            .gap(px(6.))
+            .when(self.body_height < 450., |v| v.py(px(9.)))
+            .child(toolbar);
         if result.view.tab == 0 && result.data.omitted > 0 {
             card = card.child(text(
                 format!(
@@ -1614,6 +1762,23 @@ impl Hub {
         if !self.analyzer.selected.is_empty() {
             card = card.child(self.selection_bar(cx));
         }
+        if let Some(parent) = result.data.root.parent() {
+            let parent = parent.to_owned();
+            let back_is_parent = self.analyzer.history_is_parent(&result.data.root);
+            card = card.child(
+                parent_row("result-parent", cx, move |h, _, cx| {
+                    if back_is_parent {
+                        h.analyzer_back(cx);
+                    } else {
+                        h.scan_path(parent.clone(), cx);
+                    }
+                })
+                // Align with the folder after the checkbox, gap and label inset.
+                .pl(px(25. + 6. + 4.))
+                .border_b_1()
+                .border_color(rgb(BORDER)),
+            );
+        }
         if count == 0 {
             let label = match result.view.tab {
                 1 | 2 if !result.complete => "当前层尚未完整统计。",
@@ -1622,48 +1787,23 @@ impl Hub {
                 1 => "没有可列出的文件。",
                 _ => "此位置没有识别到可清理的缓存。",
             };
-            return card.child(text(label, 14., QUIET).py(px(20.)));
+            return (card.child(text(label, 14., QUIET).py(px(20.))), page);
         }
         let home = home();
         let mut items = column();
-        for pos in start..limit {
+        for pos in page.start..page.end {
             let pos = if reverse { count - 1 - pos } else { pos };
             let idx = filtered.as_ref().map_or(pos, |indices| indices[pos]);
             items = items.child(self.usage_row(&rows[idx], idx, result, &home, cx));
         }
-        card = card.child(items.flex_shrink_0());
-        if pages == 1 {
-            return card;
-        }
-        card.child(
-            row()
-                .mt(px(5.))
-                .gap(px(7.))
-                .child(text(
-                    format!("第 {}–{} 项，共 {} 项", start + 1, limit, count),
-                    13.,
-                    QUIET,
-                ))
-                .child(spacer())
-                .when(page > 0, |v| {
-                    v.child(button("analysis-prev", "上一页", cx, |h, _, _| {
-                        h.analyzer
-                            .change_view(|view| view.page = view.page.saturating_sub(1))
-                    }))
-                })
-                .when(pages > 1, |v| {
-                    v.child(text(format!("{} / {}", page + 1, pages), 13., QUIET))
-                })
-                .when(page + 1 < pages, |v| {
-                    v.child(button("analysis-next", "下一页", cx, |h, _, _| {
-                        h.analyzer.change_view(|view| view.page += 1)
-                    }))
-                }),
-        )
+        (card.child(items.flex_shrink_0()), page)
     }
 
     pub(super) fn analyzer_page(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.analyzer;
+        if state.maintenance.visible {
+            return self.maintenance_page(cx);
+        }
         #[cfg(any(windows, test))]
         if let Some(scan) = &state.fast {
             return self.fast_page(scan, cx);
@@ -1702,8 +1842,9 @@ impl Hub {
         {
             view.child(self.analysis_job(job, cx))
         } else if let Some(result) = &state.snapshot {
-            view.child(self.overview(result, cx))
-                .child(self.breakdown(result, cx))
+            let (table, page) = self.breakdown(result, cx);
+            let view = view.child(self.overview(result, cx)).child(table);
+            self.measure_disk_list(view, page, USAGE_ROW, cx)
         } else {
             view.child(self.location_choices(cx))
         }
@@ -1744,6 +1885,41 @@ mod tests {
         )
     }
 
+    #[test]
+    fn context_menu_targets_only_the_clicked_row_or_its_selected_group() {
+        with_layers(|root, child, _| {
+            std::fs::write(root.join("one"), b"one").unwrap();
+            std::fs::write(root.join("two"), b"two").unwrap();
+            let data = usage::scan(root, &AtomicBool::new(false), |_| {}).unwrap();
+            let at = |path: &Path| data.children.iter().find(|e| e.path == path).unwrap();
+            let dir = at(child);
+            let file = at(&root.join("one"));
+            let other = at(&root.join("two"));
+            let mut state = Analyzer::default();
+            for entry in [dir, file] {
+                assert!(cleanup::selectable(root, entry));
+                state.select(entry.clone()).unwrap();
+            }
+            let nested = data
+                .largest
+                .iter()
+                .find(|e| e.path.starts_with(child))
+                .unwrap();
+            assert!(state.select(nested.clone()).is_err());
+            for entry in [dir, file] {
+                assert!(matches!(state.menu_target(entry, None),
+                    MenuTarget::Items(items) if items == state.selected));
+            }
+            assert!(matches!(state.menu_target(other, None),
+                MenuTarget::Items(items) if items == [other.clone()]));
+            assert!(matches!(
+                state.menu_target(dir, Some("blocked")),
+                MenuTarget::Blocked(..)
+            ));
+            assert_eq!(state.selected.len(), 2);
+        });
+    }
+
     fn active_scan(state: &mut Analyzer) -> Arc<AtomicBool> {
         let cancel = Arc::new(AtomicBool::new(false));
         state.job = Some(Job {
@@ -1760,17 +1936,17 @@ mod tests {
     fn result_tab_navigation_restores_sort_and_page_without_duplicate_visits() {
         use gpui::NavigationDirection::{Back, Forward};
         let mut view = ResultView {
-            page: 3,
+            anchor: 3,
             reverse: true,
             ..Default::default()
         };
         view.select_tab(1);
         view.select_tab(1);
         assert!(view.navigate_tab(Back));
-        assert_eq!((view.tab, view.page, view.reverse), (0, 3, true));
+        assert_eq!((view.tab, view.anchor, view.reverse), (0, 3, true));
         assert!(!view.navigate_tab(Back));
         assert!(view.navigate_tab(Forward));
-        assert_eq!((view.tab, view.page, view.reverse), (1, 0, false));
+        assert_eq!((view.tab, view.anchor, view.reverse), (1, 0, false));
     }
 
     #[test]

@@ -24,12 +24,48 @@ fn filesystem(path: &Path) -> io::Result<libc::statfs> {
         Ok(data.assume_init())
     }
 }
-pub(super) fn volume(path: &Path) -> io::Result<Volume> {
-    let f = filesystem(path)?;
-    Ok(Volume {
+fn capacity(f: &libc::statfs) -> Volume {
+    Volume {
         total: f.f_blocks.saturating_mul(f.f_bsize.into()),
         available: f.f_bavail.saturating_mul(f.f_bsize.into()),
-    })
+    }
+}
+pub(super) fn volume(path: &Path) -> io::Result<Volume> {
+    Ok(capacity(&filesystem(path)?))
+}
+
+fn mount_matches(path: &Path, mount: &[u8], kind: &[u8], source: &[u8]) -> bool {
+    // The inventory and fstatfs both supply the kernel's f_mntonname spelling.
+    // Compare path components without lossy UTF-8 conversion or following links.
+    path == Path::new(OsStr::from_bytes(mount))
+        && (kind == b"smbfs" || source.starts_with(b"lanhub-sshfs-"))
+}
+
+pub(super) fn mounted_volume(path: &Path) -> io::Result<Volume> {
+    // Run only in the timed capacity helper. After unmount, the empty local
+    // directory can still exist. Check identity and size on the same handle.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY)
+        .open(path)?;
+    let mut data = std::mem::MaybeUninit::uninit();
+    // SAFETY: the descriptor stays valid during fstatfs. On success the three
+    // names in the initialized record are NUL-terminated by the kernel.
+    unsafe {
+        if libc::fstatfs(file.as_raw_fd(), data.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let f = data.assume_init();
+        if !mount_matches(
+            path,
+            CStr::from_ptr(f.f_mntonname.as_ptr()).to_bytes(),
+            CStr::from_ptr(f.f_fstypename.as_ptr()).to_bytes(),
+            CStr::from_ptr(f.f_mntfromname.as_ptr()).to_bytes(),
+        ) {
+            return Err(invalid("挂载点已变化"));
+        }
+        Ok(capacity(&f))
+    }
 }
 pub(super) fn check(path: &Path) -> io::Result<()> {
     for p in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
@@ -105,6 +141,7 @@ impl Tree {
             Ok(Cursor {
                 dir,
                 device: self.device,
+                exhausted: false,
             })
         }
     }
@@ -112,6 +149,7 @@ impl Tree {
 pub(super) struct Cursor {
     dir: *mut libc::DIR,
     device: u64,
+    exhausted: bool,
 }
 // SAFETY: Cursor exclusively owns DIR, and next requires exclusive access.
 unsafe impl Send for Cursor {}
@@ -123,19 +161,25 @@ impl Drop for Cursor {
     }
 }
 impl Cursor {
+    // Unlike a failed fstatat, a readdir error need not advance the stream.
+    // Report it once and let the walker continue with the parent directory.
+    fn finish(&mut self, errno: i32) -> Next {
+        self.exhausted = true;
+        if errno == 0 { Next::End } else { Next::Error }
+    }
+
     pub(super) fn next(&mut self) -> Next {
+        if self.exhausted {
+            return Next::End;
+        }
         // SAFETY: each dirent is consumed before the next readdir, and fstatat
         // fills the stat buffer only on success. No symlink is followed.
         unsafe {
-            *libc::__error() = 0;
             let name = loop {
+                *libc::__error() = 0;
                 let entry = libc::readdir(self.dir);
                 if entry.is_null() {
-                    return if *libc::__error() == 0 {
-                        Next::End
-                    } else {
-                        Next::Error
-                    };
+                    return self.finish(*libc::__error());
                 }
                 let name = CStr::from_ptr((*entry).d_name.as_ptr());
                 if !matches!(name.to_bytes(), b"." | b"..") {
@@ -172,5 +216,31 @@ impl Cursor {
                 key: (kind == libc::S_IFREG && m.st_nlink > 1).then_some(m.st_ino),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_directory_read_ends_the_stream() {
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let mut cursor = Tree::new(&root).unwrap().open(&root).unwrap();
+        assert!(matches!(cursor.finish(libc::EIO), Next::Error));
+        assert!(matches!(cursor.next(), Next::End));
+    }
+
+    #[test]
+    fn capacity_requires_an_existing_network_mount_root() {
+        let path = Path::new("/Volumes/研发 文档/");
+        let mount = "/Volumes/研发 文档".as_bytes();
+        assert!(mount_matches(path, mount, b"smbfs", b"//nas/docs"));
+        assert!(mount_matches(path, mount, b"macfuse", b"lanhub-sshfs-test"));
+        assert!(!mount_matches(path, b"/", b"apfs", b"/dev/disk1"));
+        assert!(!mount_matches(path, mount, b"apfs", b"/dev/disk1"));
+        assert!(!mount_matches(path, b"/Volumes", b"smbfs", b"//nas/other"));
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        assert!(mounted_volume(&root).is_err());
     }
 }

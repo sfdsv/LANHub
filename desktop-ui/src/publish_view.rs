@@ -3,7 +3,6 @@
 use super::*;
 use crate::publish::{self, Kind, Outcome, Plan, Progress, Row};
 
-const PAGE: usize = 12;
 const FILTERS: [(Kind, &str, u32); 6] = [
     (Kind::New, "新增", TEAL),
     (Kind::Conflict, "冲突", 0xb85a13),
@@ -17,6 +16,7 @@ const FILTERS: [(Kind, &str, u32); 6] = [
 struct Selection {
     history: crate::navigation::Trail<(usize, usize, Option<usize>)>,
     groups: [Vec<usize>; FILTERS.len()],
+    common_detail: [bool; FILTERS.len()],
     tab: usize,
     page: usize,
     checked: Vec<bool>,
@@ -48,10 +48,14 @@ impl Selection {
     fn index(rows: &[Row]) -> Self {
         let mut state = Self {
             checked: vec![false; rows.len()],
+            common_detail: [true; FILTERS.len()],
             ..Self::default()
         };
         for (i, row) in rows.iter().enumerate() {
             if let Some(k) = FILTERS.iter().position(|f| f.0 == row.kind) {
+                if let Some(&first) = state.groups[k].first() {
+                    state.common_detail[k] &= rows[first].detail == row.detail;
+                }
                 state.groups[k].push(i);
             }
         }
@@ -59,10 +63,24 @@ impl Selection {
         state
     }
 
-    fn visible(&self) -> &[usize] {
-        let ids = &self.groups[self.tab];
-        let start = (self.page * PAGE).min(ids.len());
-        &ids[start..(start + PAGE).min(ids.len())]
+    fn page_for(&self, height: f32) -> Page {
+        // Compute the shared detail once per group, not per visible page:
+        // otherwise paging between mixed and uniform rows would skip files.
+        let (reserved, row) = if self.common_detail[self.tab] {
+            (24., 39.)
+        } else {
+            (0., 58.)
+        };
+        Page::fit(
+            self.groups[self.tab].len(),
+            self.page,
+            height - reserved,
+            row,
+        )
+    }
+
+    fn visible(&self, page: Page) -> &[usize] {
+        &self.groups[self.tab][page.start..page.end]
     }
 
     fn toggle(&mut self, rows: &[Row], i: usize) {
@@ -87,8 +105,8 @@ impl Selection {
             .collect()
     }
 
-    fn select_page(&mut self, rows: &[Row]) {
-        for i in self.visible().to_vec() {
+    fn select_page(&mut self, rows: &[Row], page: Page) {
+        for i in self.visible(page).to_vec() {
             if !self.checked[i] && !rows[i].path.split('/').any(|part| part.starts_with('.')) {
                 self.toggle(rows, i);
             }
@@ -357,10 +375,15 @@ impl Publication {
         site: &Site,
         folder: &str,
         job: Option<&Running>,
+        height: f32,
+        width: f32,
         cx: &mut Context<Hub>,
     ) -> Div {
+        let local = format!("本地    {}", self.local.display());
+        let remote = format!("目标    {} · {}    {}", site.name, account(site), folder);
         let mut header = surface()
-            .gap(px(9.))
+            .py(px(10.))
+            .gap(px(7.))
             .child(
                 row()
                     .gap(px(6.))
@@ -388,12 +411,8 @@ impl Publication {
                         ))
                     }),
             )
-            .child(text(format!("本地    {}", self.local.display()), 14., INK))
-            .child(text(
-                format!("目标    {} · {}    {}", site.name, account(site), folder),
-                14.,
-                TEAL,
-            ));
+            .child(text(local.clone(), 14., INK))
+            .child(text(remote.clone(), 14., TEAL));
         if let Some(job) = job {
             let p = &self.progress;
             let stop = job.stop.clone();
@@ -467,8 +486,24 @@ impl Publication {
                 )),
             );
         }
-        let mut body = list().child(header).child(tabs);
-        let pages = sel.groups[sel.tab].len().div_ceil(PAGE);
+        let mut body = list().pb(px(8.)).child(header).child(tabs);
+        // Allow long source and destination names to wrap without hiding the
+        // target. The navigation controls may span two lines on narrow windows.
+        let extra_lines = |s: &str| {
+            let pixels: f32 = s.chars().map(|c| if c.is_ascii() { 8. } else { 14. }).sum();
+            ((pixels / (width - 38.).max(1.)).ceil() - 1.).max(0.)
+        };
+        let wrapping = extra_lines(&local) + extra_lines(&remote) + extra_lines(&plan.notice);
+        let controls = if plan.writable && width < 740. {
+            43.
+        } else {
+            0.
+        };
+        // Header, tabs, pager, list gaps, card insets and bottom margin.
+        let reserved = 136. + 34. + 35. + 3. * LIST_GAP + 22. + 8.;
+        let page = sel.page_for(height - reserved - wrapping * 20. - controls);
+        let visible = sel.visible(page);
+        let pages = page.pages;
         let mut nav = row().gap(px(8.)).flex_wrap();
         if plan.writable {
             nav = nav
@@ -477,14 +512,16 @@ impl Publication {
                     14.,
                     INK,
                 ))
-                .when(sel.tab == 0 && !sel.visible().is_empty(), |r| {
-                    r.child(button("publish-page", "选本页", cx, |h, _, _| {
+                .when(sel.tab == 0 && !visible.is_empty(), |r| {
+                    r.child(button("publish-page", "选本页", cx, move |h, _, _| {
                         if let Some(v) = &mut h.browser.publication
                             && let Some(plan) = &v.plan
+                            && v.selection.tab == 0
+                            && page.end <= v.selection.groups[0].len()
                         {
-                            v.selection.select_page(&plan.rows);
+                            v.selection.select_page(&plan.rows, page);
                             if v.selection
-                                .visible()
+                                .visible(page)
                                 .iter()
                                 .any(|&i| !v.selection.checked[i])
                             {
@@ -509,32 +546,37 @@ impl Publication {
                 });
         }
         if pages > 1 {
-            nav = nav.child(spacer());
+            let mut pager = row()
+                .gap(px(8.))
+                .flex_grow_1()
+                .flex_shrink_0()
+                .justify_end();
             for (next, label) in [(false, "上一页"), (true, "下一页")] {
                 if next {
-                    nav = nav.child(text(format!("{} / {pages}", sel.page + 1), 13., QUIET));
+                    pager = pager.child(text(format!("{} / {pages}", page.index + 1), 13., QUIET));
                 }
-                if (!next && sel.page > 0) || (next && sel.page + 1 < pages) {
-                    let page = if next { sel.page + 1 } else { sel.page - 1 };
-                    nav = nav.child(button(label, label, cx, move |h, _, _| {
+                if (!next && page.index > 0) || (next && page.index + 1 < pages) {
+                    let anchor = if next { page.next() } else { page.previous() };
+                    pager = pager.child(button(label, label, cx, move |h, _, _| {
                         if let Some(v) = &mut h.browser.publication {
-                            v.selection.show(v.selection.tab, page, None);
+                            v.selection.show(v.selection.tab, anchor, None);
+                            h.browser.scroll.set_offset(Default::default());
                             h.branch_navigation();
                         }
                     }));
                 }
             }
+            nav = nav.child(pager);
         }
         if plan.writable || pages > 1 {
             body = body.child(nav);
         }
-        if sel.visible().is_empty() {
+        if visible.is_empty() {
             return body.child(surface().child(text("暂无文件", 14., QUIET)));
         }
-        let mut card = surface().gap(px(5.));
-        let visible = sel.visible();
+        let mut card = surface().py(px(10.)).gap(px(5.));
         let detail = &plan.rows[visible[0]].detail;
-        let shared = visible.len() > 1 && visible.iter().all(|&i| &plan.rows[i].detail == detail);
+        let shared = sel.common_detail[sel.tab];
         if shared {
             card = card.child(text(detail.clone(), 13., FILTERS[sel.tab].2));
         }
@@ -631,10 +673,11 @@ mod tests {
             })
             .collect();
         let mut state = Selection::index(&rows);
-        state.select_page(&rows);
+        let page = state.page_for(400.);
+        state.select_page(&rows, page);
         assert_eq!(state.selected(), vec![0]);
         state.toggle(&rows, 1);
-        state.select_page(&rows);
+        state.select_page(&rows, page);
         assert_eq!(state.selected(), vec![0, 1]);
         assert_eq!(state.bytes, 2);
     }
@@ -655,8 +698,9 @@ mod tests {
             .collect();
         let mut state = Selection::index(&rows);
         assert_eq!(state.count, 0);
-        state.page = 1;
-        assert_eq!(state.visible(), &[24, 26, 28]);
+        state.page = 12;
+        let page = state.page_for(492.);
+        assert_eq!(state.visible(page), &[24, 26, 28]);
         state.toggle(&rows, 26);
         state.tab = 1;
         state.toggle(&rows, 25);
@@ -664,5 +708,31 @@ mod tests {
         assert_eq!(state.bytes, 26);
         state.toggle(&rows, 26);
         assert_eq!((state.count, state.bytes), (0, 0));
+    }
+
+    #[test]
+    fn resize_and_select_page_only_affect_visible_original_rows() {
+        let rows = (0..60)
+            .map(|i| Row {
+                path: format!("{i}.txt"),
+                bytes: 1,
+                kind: if i % 2 == 0 {
+                    Kind::New
+                } else {
+                    Kind::Conflict
+                },
+                detail: format!("{}", i % 3),
+            })
+            .collect::<Vec<_>>();
+        let mut state = Selection::index(&rows);
+        let initial = state.page_for(370.);
+        state.page = initial.next();
+        let resized = state.page_for(240.);
+        assert!(resized.size < initial.size);
+        assert!((resized.start..resized.end).contains(&state.page));
+        let displayed = state.visible(resized).to_vec();
+        state.select_page(&rows, resized);
+        assert_eq!(state.selected(), displayed);
+        assert!(state.selected().iter().all(|i| i % 2 == 0));
     }
 }

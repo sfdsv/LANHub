@@ -4,7 +4,7 @@ use super::*;
 mod navigation;
 #[path = "publish_view.rs"]
 mod publish_view;
-use crate::sites::Site;
+use crate::{pagination::Page, sites::Site};
 use gpui::{ClipboardItem, PathPromptOptions};
 use std::{
     path::{Path, PathBuf},
@@ -14,7 +14,9 @@ use std::{
     },
 };
 
-const PER_PAGE: usize = 20;
+const FILE_ROW: f32 = 46.;
+const SITE_ROW: f32 = 114.;
+const LIST_GAP: f32 = 12.;
 type Rows = Vec<(String, bool, u64)>;
 enum Work {
     List(String),
@@ -52,6 +54,7 @@ pub(super) struct Browser {
     query: String,
     matches: Option<Vec<usize>>,
     filtering: Option<gpui::Task<()>>,
+    // Store entry offsets so resizing and history target the same entries.
     page: usize,
     sites_page: usize,
     busy: Option<Running>,
@@ -66,14 +69,31 @@ impl Browser {
     }
 
     fn clamp_page(&mut self) {
-        self.page = self.page.min(self.count().saturating_sub(1) / PER_PAGE);
+        self.page = self.page.min(self.count().saturating_sub(1));
+    }
+
+    fn file_page(&self, height: f32) -> Page {
+        // Site header, search bar, table padding and list gaps. Keep the parent
+        // entry outside the page range, even when no names match.
+        let mut reserved = 158. + 39. + 14. + 2. * LIST_GAP + 8.;
+        if self.folder != "/" {
+            reserved += FILE_ROW;
+        }
+        Page::fit(self.count(), self.page, height - reserved, FILE_ROW)
+    }
+
+    fn site_page(&self, total: usize, height: f32) -> Page {
+        Page::fit(
+            total,
+            self.sites_page,
+            height - 34. - 8.,
+            SITE_ROW + LIST_GAP,
+        )
     }
 
     /// Keep the original directory indices for every action on a filtered page.
-    fn page_indices(&self) -> impl Iterator<Item = usize> + '_ {
-        (self.page * PER_PAGE..self.count())
-            .take(PER_PAGE)
-            .map(|i| self.matches.as_ref().map_or(i, |indices| indices[i]))
+    fn page_indices(&self, page: Page) -> impl Iterator<Item = usize> + '_ {
+        (page.start..page.end).map(|i| self.matches.as_ref().map_or(i, |indices| indices[i]))
     }
 }
 
@@ -139,6 +159,15 @@ fn account(site: &Site) -> String {
     )
 }
 
+fn site_details(site: &Site) -> Div {
+    column()
+        .flex_1()
+        .min_w_0()
+        .gap(px(3.))
+        .child(strong(site.name.clone(), 15.).truncate())
+        .child(text(account(site), 13., QUIET).truncate())
+}
+
 fn work(site: &Site, password: &str, op: Work, stop: &AtomicBool) -> anyhow::Result<Done> {
     match op {
         Work::List(folder) => {
@@ -196,7 +225,8 @@ impl Hub {
     }
 
     fn restore_remote_search(&mut self, view: navigation::Visit, cx: &mut Context<Self>) {
-        let field = cx.new(|cx| input::TextInput::new(view.query.clone(), cx));
+        let field =
+            cx.new(|cx| input::TextInput::new(view.query.clone(), cx).with_placeholder("筛选名称"));
         cx.observe(&field, |hub, field, cx| {
             let b = &mut hub.browser;
             if b.search.as_ref() != Some(&field) {
@@ -257,6 +287,16 @@ impl Hub {
     }
 
     pub(super) fn allow_file_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.remote_moving() {
+            self.note = "请等待远程回收操作完成。".into();
+            cx.notify();
+            return false;
+        }
+        if self.nas_busy() {
+            self.note = "NAS 传输中，请等待完成或在「网络磁盘」取消。".into();
+            cx.notify();
+            return false;
+        }
         if self.analyzer.cleaning() {
             self.note = "正在清理，完成后即可关闭窗口。".into();
             cx.notify();
@@ -289,6 +329,7 @@ impl Hub {
         }
         let source_page = (self.page != 5).then_some(self.page);
         self.visit_page(5);
+        self.check_file_tools(cx);
         self.branch_navigation();
         let folder = site.folder.clone();
         self.browser = Browser {
@@ -494,71 +535,119 @@ impl Hub {
         .detach();
     }
 
-    fn file_pager(&self, sites: bool, total: usize, cx: &mut Context<Self>) -> Div {
-        let page = if sites {
-            self.browser.sites_page
+    pub(super) fn remote_protocol(&self) -> Option<&str> {
+        self.browser
+            .site
+            .as_ref()
+            .map(|site| site.protocol.as_str())
+    }
+
+    pub(super) fn remote_status_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let b = &self.browser;
+        if b.publication.is_some() {
+            // The publish review has its own progress, cancellation and selection controls.
+            return None;
+        }
+        let protocol = self.remote_protocol();
+        let plain = protocol.map_or_else(
+            || self.sites.items.iter().any(|s| s.protocol == "ftp"),
+            |p| p == "ftp",
+        );
+        let mut bar = status_bar().child(self.setup.indicators(protocol));
+        let (message, color) = if let Some(job) = &b.busy {
+            (job.label.as_str(), TEAL)
+        } else if protocol.is_none() && self.sites.busy {
+            ("正在读取站点…", TEAL)
+        } else if let Some(feedback) = self.remote_feedback() {
+            feedback
+        } else if plain {
+            ("FTP 明文传输，建议使用 SFTP 或 FTPS", 0xb85a13)
         } else {
-            self.browser.page
+            ("", QUIET)
         };
-        let pages = total.div_ceil(PER_PAGE).max(1);
-        let page = page.min(pages - 1);
-        row()
-            .gap(px(10.))
-            .child(text(
-                if pages == 1 {
-                    format!("{total} 项")
+        bar = bar.child(
+            text(message.to_owned(), 13., color)
+                .flex_1()
+                .min_w_0()
+                .truncate(),
+        );
+        if let Some(job) = &b.busy {
+            return Some(bar.child(button(
+                "cancel-remote",
+                if job.stop.load(Relaxed) {
+                    "正在取消…"
                 } else {
-                    format!("{total} 项   ·   {} / {pages}", page + 1)
+                    "取消"
                 },
-                13.,
-                QUIET,
-            ))
-            .child(spacer())
-            .when(page > 0, |v| {
-                v.child(button("prev-files", "上一页", cx, move |h, _, _| {
-                    if sites {
-                        h.browser.sites_page = page - 1
-                    } else {
-                        h.browser.page = page - 1
+                cx,
+                |h, _, _| {
+                    if let Some(job) = &h.browser.busy {
+                        job.stop.store(true, Relaxed);
                     }
-                }))
+                },
+            )));
+        }
+        if let Some(site) = b.site.as_ref().filter(|_| !b.error.is_empty() && !b.picker) {
+            let site = site.clone();
+            bar = bar.child(button("retry-site", "重新连接", cx, move |h, _, cx| {
+                h.connect_site(site.clone(), cx)
+            }));
+        }
+        Some(bar.child(self.file_help(protocol, cx)))
+    }
+
+    pub(super) fn remote_feedback(&self) -> Option<(&str, u32)> {
+        let error = if self.browser.site.is_some() {
+            &self.browser.error
+        } else {
+            &self.sites.error
+        };
+        if !error.is_empty() {
+            Some((error, 0xb33730))
+        } else if !self.browser.feedback.is_empty() {
+            Some((&self.browser.feedback, TEAL))
+        } else {
+            None
+        }
+    }
+
+    fn file_pager(&self, total: usize, page: Page, cx: &mut Context<Self>) -> Div {
+        row()
+            .gap(px(8.))
+            .when(page.pages == 1, |v| {
+                v.child(text(format!("{total} 项"), 13., QUIET))
             })
-            .when(page + 1 < pages, |v| {
-                v.child(button("next-files", "下一页", cx, move |h, _, _| {
-                    if sites {
-                        h.browser.sites_page = page + 1
-                    } else {
-                        h.browser.page = page + 1
-                    }
-                }))
-            })
+            .children(self.disk_pager(page, total, cx, |h, offset| {
+                h.browser.page = offset;
+                h.browser.scroll.set_offset(Default::default());
+            }))
     }
 
     fn site_list(&self, cx: &mut Context<Self>) -> Div {
-        let mut body = list().child(
-            surface()
-                .gap(px(12.))
-                .child(
-                    row()
-                        .gap(px(8.))
-                        .child(strong("站点", 16.))
-                        .child(spacer())
-                        .child(refresh_button(cx, |h, _, cx| h.load_sites(cx)))
-                        .child(primary("new-site", "＋  添加站点", cx, |h, _, cx| {
-                            h.edit_site(None, cx)
-                        })),
-                )
-                .when(self.sites.items.iter().any(|s| s.protocol == "ftp"), |v| {
-                    v.child(text("FTP 明文传输，建议用 SFTP 或 FTPS。", 13., QUIET))
-                }),
-        );
-        if !self.sites.error.is_empty() {
-            return body.child(text(self.sites.error.clone(), 14., 0xb33730));
-        }
-        if self.sites.busy {
-            return body.child(text("正在读取站点…", 14., QUIET));
-        }
         let total = self.sites.items.len();
+        let page = self.browser.site_page(total, self.body_height);
+        let pager = self.disk_pager(page, total, cx, |h, offset| {
+            h.browser.sites_page = offset;
+            h.browser.scroll.set_offset(Default::default());
+        });
+        let mut body = list().pb(px(8.)).child(
+            row()
+                .h(px(34.))
+                .gap(px(8.))
+                .child(strong("站点", 16.))
+                .when(page.pages == 1 && total > 0, |v| {
+                    v.child(text(format!("{total} 个"), 13., QUIET))
+                })
+                .child(spacer())
+                .children(pager)
+                .child(refresh_button(cx, |h, _, cx| h.load_sites(cx)))
+                .child(primary("new-site", "＋  添加站点", cx, |h, _, cx| {
+                    h.edit_site(None, cx)
+                })),
+        );
+        if !self.sites.error.is_empty() || self.sites.busy {
+            return body;
+        }
         if total == 0 {
             body = body.child(
                 surface().child(
@@ -571,25 +660,18 @@ impl Hub {
                 ),
             );
         }
-        if total > PER_PAGE {
-            body = body.child(self.file_pager(true, total, cx));
-        }
-        let page = self
-            .browser
-            .sites_page
-            .min(total.saturating_sub(1) / PER_PAGE);
         for (i, site) in self
             .sites
             .items
             .iter()
             .enumerate()
-            .skip(page * PER_PAGE)
-            .take(PER_PAGE)
+            .take(page.end)
+            .skip(page.start)
         {
             let (edit, remove) = (site.clone(), site.clone());
             let connect = site.clone();
             body = body.child(
-                surface().gap(px(8.)).child(
+                surface().h(px(SITE_ROW)).child(
                     row()
                         .gap(px(8.))
                         .child(
@@ -602,7 +684,7 @@ impl Hub {
                             .py(px(5.))
                             .child(icon("remote", 21., TEAL))
                             .child(
-                                info(site.name.clone(), account(site))
+                                site_details(site)
                                     .child(text(site.folder.clone(), 13., QUIET).truncate()),
                             )
                             .child(text("›", 20., TEAL)),
@@ -625,23 +707,25 @@ impl Hub {
             return self.site_list(cx);
         };
         if let Some(state) = &b.publication {
-            return state.render(site, &b.folder, b.busy.as_ref(), cx);
+            return state.render(
+                site,
+                &b.folder,
+                b.busy.as_ref(),
+                self.body_height,
+                self.body_width,
+                cx,
+            );
         }
         let idle = b.busy.is_none() && !b.picker;
-        let last = site.clone();
-        let mut body = list().child(
+        let mut body = list().pb(px(8.)).child(
             surface()
+                .py(px(12.))
                 .gap(px(10.))
-                .child(
-                    row()
-                        .gap(px(8.))
-                        .child(info(site.name.clone(), account(site)))
-                        .when(idle, |v| {
-                            v.child(button("disconnect", "返回站点", cx, |h, _, cx| {
-                                h.remote_sites(cx)
-                            }))
-                        }),
-                )
+                .child(row().gap(px(8.)).child(site_details(site)).when(idle, |v| {
+                    v.child(button("disconnect", "返回站点", cx, |h, _, cx| {
+                        h.remote_sites(cx)
+                    }))
+                }))
                 .child(
                     row()
                         .gap(px(8.))
@@ -679,11 +763,6 @@ impl Hub {
                         row()
                             .gap(px(8.))
                             .flex_wrap()
-                            .when(b.folder != "/", |v| {
-                                v.child(button("up-dir", "上一级", cx, |h, _, cx| {
-                                    h.change_dir(parent(&h.browser.folder), cx)
-                                }))
-                            })
                             .when(
                                 b.start_folder.as_ref().is_some_and(|start| {
                                     start != &b.folder && start != &parent(&b.folder)
@@ -714,61 +793,17 @@ impl Hub {
                                 h.choose_upload(cx)
                             })),
                     )
-                })
-                .when_some(b.busy.as_ref(), |v, job| {
-                    v.child(
-                        row()
-                            .gap(px(8.))
-                            .child(
-                                text(job.label.clone(), 14., TEAL)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate(),
-                            )
-                            .child(button(
-                                "cancel-remote",
-                                if job.stop.load(Relaxed) {
-                                    "正在取消…"
-                                } else {
-                                    "取消"
-                                },
-                                cx,
-                                |h, _, _| {
-                                    if let Some(job) = &h.browser.busy {
-                                        job.stop.store(true, Relaxed)
-                                    }
-                                },
-                            )),
-                    )
                 }),
         );
-        if !b.feedback.is_empty() {
-            body = body.child(text(b.feedback.clone(), 14., TEAL));
-        }
-        if !b.error.is_empty() {
-            body = body.child(
-                surface()
-                    .gap(px(10.))
-                    .child(text(b.error.clone(), 14., 0xb33730))
-                    .when(idle, |v| {
-                        v.child(row().child(button(
-                            "retry-site",
-                            "重新连接",
-                            cx,
-                            move |h, _, cx| h.connect_site(last.clone(), cx),
-                        )))
-                    }),
-            );
-        }
         if b.folder.is_empty() {
             return body;
         }
         let total = b.count();
+        let page = b.file_page(self.body_height);
         body = body.child(
             row()
                 .gap(px(8.))
                 .flex_wrap()
-                .child(text("筛选名称", 13., QUIET))
                 .when_some(b.search.as_ref(), |v, search| {
                     v.child(div().flex_1().min_w(px(116.)).child(search.clone()))
                 })
@@ -778,25 +813,29 @@ impl Hub {
                     }))
                 })
                 .when(b.filtering.is_none(), |v| {
-                    v.child(self.file_pager(false, total, cx))
+                    v.child(self.file_pager(total, page, cx))
                 }),
         );
-        if b.filtering.is_some() {
-            return body.child(text("正在筛选…", 14., QUIET));
+        let mut table = surface().py(px(6.)).when(idle && b.folder != "/", |v| {
+            v.child(
+                parent_row("up-dir", cx, |h, _, cx| {
+                    h.change_dir(parent(&h.browser.folder), cx)
+                })
+                .px(px(6.))
+                .h(px(FILE_ROW)),
+            )
+        });
+        if b.filtering.is_some() || total == 0 {
+            let message = if b.filtering.is_some() {
+                "正在筛选…"
+            } else if b.entries.is_empty() {
+                "目录为空。"
+            } else {
+                "没有匹配项"
+            };
+            return body.child(table.child(text(message, 14., QUIET).p(px(6.))));
         }
-        if total == 0 {
-            return body.child(text(
-                if b.entries.is_empty() {
-                    "目录为空。"
-                } else {
-                    "没有匹配项"
-                },
-                14.,
-                QUIET,
-            ));
-        }
-        let mut table = surface().py(px(6.));
-        for i in b.page_indices() {
+        for i in b.page_indices(page) {
             let (name, dir, size) = &b.entries[i];
             let item = name.clone();
             let full_path = join(&b.folder, name);
@@ -842,7 +881,7 @@ impl Hub {
             };
             table = table.child(
                 row()
-                    .h(px(46.))
+                    .h(px(FILE_ROW))
                     .gap(px(10.))
                     .border_b_1()
                     .border_color(rgb(BORDER))
@@ -912,25 +951,72 @@ mod tests {
         let mut browser = Browser {
             matches: Some(matching_names(&entries, "版本-")),
             entries: Arc::new(entries),
-            page: 1,
+            page: 20,
+            folder: "/".into(),
             ..Default::default()
         };
         assert_eq!(browser.count(), 23);
-        assert_eq!(browser.page_indices().collect::<Vec<_>>(), [40, 42, 44]);
+        let page = browser.file_page(1180.);
+        assert_eq!(browser.page_indices(page).collect::<Vec<_>>(), [40, 42, 44]);
         assert_eq!(matching_names(&browser.entries, "40.zIP"), [40]);
         browser.matches = Some(matching_names(&browser.entries, "2.ZIP"));
         browser.clamp_page();
-        assert_eq!(browser.page, 0);
+        let page = browser.file_page(590.);
+        assert_eq!(page.start, 0);
         assert_eq!(
-            browser.page_indices().collect::<Vec<_>>(),
+            browser.page_indices(page).collect::<Vec<_>>(),
             [2, 12, 22, 32, 42]
         );
         browser.matches = Some(matching_names(&browser.entries, "不存在"));
         assert_eq!(browser.count(), 0);
-        assert!(browser.page_indices().next().is_none());
+        assert!(
+            browser
+                .page_indices(browser.file_page(590.))
+                .next()
+                .is_none()
+        );
         browser.matches = None;
         assert_eq!(browser.count(), 45);
-        assert_eq!(browser.page_indices().count(), PER_PAGE);
+        assert_eq!(browser.page_indices(browser.file_page(590.)).count(), 7);
+    }
+
+    #[test]
+    fn resizing_keeps_the_anchor_and_excludes_parent_from_the_page() {
+        let mut browser = Browser {
+            entries: Arc::new(vec![("x".into(), false, 0); 100]),
+            folder: "/".into(),
+            page: 27,
+            ..Default::default()
+        };
+        let root = browser.file_page(590.);
+        browser.folder = "/reports".into();
+        let nested = browser.file_page(590.);
+        assert_eq!(root.size, nested.size + 1);
+        let tall = browser.file_page(950.);
+        assert!(tall.size > nested.size);
+        for page in [browser.file_page(342.), nested, tall] {
+            assert!(browser.page_indices(page).any(|index| index == 27));
+        }
+        assert!(browser.site_page(30, 950.).size > browser.site_page(30, 590.).size);
+        assert_eq!(browser.site_page(0, 342.).end, 0);
+    }
+
+    #[test]
+    fn operation_feedback_does_not_change_page_or_hide_entries() {
+        let mut browser = Browser {
+            entries: Arc::new(vec![("x".into(), false, 0); 100]),
+            folder: "/sub".into(),
+            page: 31,
+            ..Default::default()
+        };
+        let page = browser.file_page(568.);
+        browser.feedback = "完成".repeat(200);
+        browser.error = "失败".repeat(200);
+        assert_eq!(browser.file_page(568.), page);
+        for height in [300., 480., 680., 940.] {
+            let sites = browser.site_page(47, height);
+            assert!(sites.size as f32 * (SITE_ROW + LIST_GAP) + 42. <= height);
+        }
     }
 
     #[test]

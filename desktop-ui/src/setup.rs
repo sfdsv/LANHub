@@ -1,34 +1,69 @@
 //! User-initiated setup checks. Never launch a program to discover it, log in,
 //! scan directories, install software, or grant access by opening this panel.
 use super::*;
-use std::path::Path;
-
 #[derive(Default)]
 pub(super) struct Checks {
     ssh: Option<bool>,
     curl: Option<bool>,
+    generation: u64,
+    #[cfg(target_os = "linux")]
+    apt: bool,
 }
 
-fn detect(page: usize) -> Checks {
-    let executable = sftp::executable();
-    let ssh = if executable.is_absolute() {
-        executable.is_file()
-    } else {
-        // The worker can also find ssh via PATH. Don't enumerate potentially
-        // remote PATH entries, or treat an unknown location as a failed login.
-        !cfg!(windows) && Path::new("/usr/bin/ssh").is_file()
-    };
-    Checks {
-        ssh: Some(ssh),
-        curl: (page == 5).then(|| ftp::curl_path().is_ok()),
+impl Checks {
+    fn detect(generation: u64) -> Self {
+        let executable = sftp::executable();
+        // Do not scan user PATH entries, which may be network mounts.
+        let ssh = if executable.is_absolute() {
+            executable.is_file()
+        } else {
+            !cfg!(windows) && std::path::Path::new("/usr/bin/ssh").is_file()
+        };
+        let curl = ftp::curl_path().is_ok();
+        Self {
+            ssh: Some(ssh),
+            curl: Some(curl),
+            generation,
+            #[cfg(target_os = "linux")]
+            apt: !curl && std::path::Path::new("/usr/bin/apt-get").is_file(),
+        }
+    }
+
+    fn missing(&self, protocol: Option<&str>) -> bool {
+        match protocol {
+            Some("sftp") => self.ssh == Some(false),
+            Some("ftp" | "ftps") => self.curl == Some(false),
+            _ => self.ssh == Some(false) || self.curl == Some(false),
+        }
+    }
+
+    pub(super) fn indicators(&self, protocol: Option<&str>) -> Div {
+        let mut line = row().gap(px(12.)).flex_shrink_0();
+        for (name, ready, relevant) in [
+            (
+                "SSH",
+                self.ssh,
+                protocol.is_none() || protocol == Some("sftp"),
+            ),
+            ("curl", self.curl, protocol != Some("sftp")),
+        ] {
+            if !relevant {
+                continue;
+            }
+            let (label, color) = match ready {
+                Some(true) => ("已安装", TEAL),
+                Some(false) => ("未检测到", 0xb84233),
+                None => ("检测中", QUIET),
+            };
+            line = line.child(status_indicator(format!("{name} {label}"), color));
+        }
+        line
     }
 }
 
 fn title(page: usize) -> &'static str {
     match page {
         1 => "setup-文件传输权限",
-        2 => "setup-SSH 权限与安装",
-        3 => "setup-网络磁盘权限与安装",
         4 => "setup-磁盘分析权限",
         _ => "setup-远程文件权限与依赖",
     }
@@ -98,34 +133,11 @@ fn ssh_client(checks: &Checks, cx: &mut Context<Hub>) -> Div {
         let _ = cx;
         client.when(checks.ssh == Some(false), |v| {
             v.child(text(
-                "请检查系统 ssh 命令，或请管理员安装 OpenSSH 客户端。",
+                "请在「SSH 管理」底栏查看安装说明，完成后重新检测。",
                 13.,
                 QUIET,
             ))
         })
-    }
-}
-
-fn mount_instructions(cx: &mut Context<Hub>) -> Div {
-    #[cfg(windows)]
-    {
-        section("SSHFS 组件", "先安装 WinFsp，再安装 SSHFS-Win。请核对安装包来源并由管理员批准安装。重新检测后，选择空闲盘符，使用当前用户会话挂载。")
-            .child(row().gap(px(8.))
-                .child(link("winfsp","WinFsp 发布页","https://github.com/winfsp/winfsp/releases",cx))
-                .child(link("sshfs-win","SSHFS-Win 发布页","https://github.com/winfsp/sshfs-win/releases",cx)))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        section("SSHFS 组件", "先安装 macFUSE，再安装 SSHFS。系统要求管理员批准时请核对发布者。LANHub 在 /opt/homebrew/bin 和 /usr/local/bin 查找 sshfs，检测到命令仍需实际挂载验证。请选择主目录内自己拥有的空目录。")
-            .child(row().child(link("macfuse","macFUSE 与 SSHFS 下载页","https://macfuse.github.io/",cx)))
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = cx;
-        section(
-            "SSHFS 组件",
-            "通过系统软件包管理器安装 SSHFS、FUSE 3 和 OpenSSH 客户端。请确认当前用户有权访问 /dev/fuse。",
-        )
     }
 }
 
@@ -136,33 +148,97 @@ fn navigate(label: &'static str, page: usize, cx: &mut Context<Hub>) -> Stateful
     })
 }
 
+fn curl_client(checks: &Checks, cx: &mut Context<Hub>) -> Div {
+    let card = section(
+        command_label("FTP / FTPS 使用的 curl", checks.curl),
+        "FTP 明文传输账号、密码和文件，建议使用 SFTP 或 FTPS。",
+    );
+    if checks.curl != Some(false) {
+        return card;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if checks.apt {
+            const INSTALL: &str = "sudo apt install curl";
+            return card
+                .child(text(INSTALL, 14., INK))
+                .child(
+                    row().child(button("copy-curl", "复制安装命令", cx, |h, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(INSTALL.into()));
+                        h.note = "已复制安装命令".into();
+                    })),
+                );
+        }
+        card.child(text(
+            "请用系统软件包管理器安装 curl，然后重新检测。",
+            13.,
+            QUIET,
+        ))
+    }
+    #[cfg(windows)]
+    {
+        card.child(text("请检查系统目录 System32 中的 curl.exe。若缺失，请更新 Windows 或由管理员修复系统组件。",13.,QUIET))
+            .child(row().child(link("win-update","Windows 更新","ms-settings:windowsupdate",cx)))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cx;
+        card.child(text(
+            "请在终端检查 /usr/bin/curl --version，若缺失请联系管理员修复系统组件。",
+            13.,
+            QUIET,
+        ))
+    }
+}
+
 impl Hub {
+    pub(super) fn check_file_tools(&mut self, cx: &mut Context<Self>) {
+        let generation = self.setup.generation.wrapping_add(1);
+        self.setup = Checks {
+            generation,
+            ..Default::default()
+        };
+        let result = cx.background_spawn(async move { Checks::detect(generation) });
+        cx.spawn(async move |this, cx| {
+            let checks = result.await;
+            let _ = this.update(cx, |h, cx| {
+                if h.setup.generation == generation {
+                    h.setup = checks;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn file_help(
+        &self,
+        protocol: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let label = if self.setup.missing(protocol) {
+            "安装说明 ›"
+        } else {
+            "详情 ›"
+        };
+        action("file-help", cx, |h, _, cx| h.open_setup(cx))
+            .h(px(30.))
+            .px(px(6.))
+            .flex_shrink_0()
+            .child(text(label, 13., TEAL))
+    }
+
     pub(super) fn open_setup(&mut self, cx: &mut Context<Self>) {
-        let page = self.page;
-        self.begin(title(page), cx);
-        self.setup = Checks::default();
-        if matches!(page, 1 | 2 | 5) {
-            let epoch = self.epoch;
-            let result = cx.background_spawn(async move { detect(page) });
-            cx.spawn(async move |this, cx| {
-                let checks = result.await;
-                let _ = this.update(cx, |h, cx| {
-                    if h.epoch == epoch && h.page == page && h.modal == title(page) {
-                        h.setup = checks;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+        self.begin(title(self.page), cx);
+        if matches!(self.page, 1 | 5) {
+            self.check_file_tools(cx);
         }
     }
 
     pub(super) fn setup_dialog(&self, cx: &mut Context<Self>) -> Div {
         let mut content = column().w_full().gap(px(12.));
         let mut footer = row().gap(px(8.)).flex_wrap();
-        if matches!(self.page, 1 | 2 | 5) {
-            content = content.child(ssh_client(&self.setup, cx));
-        }
+
         match self.page {
             1 => {
                 let count = self.data["devices"]
@@ -171,35 +247,13 @@ impl Hub {
                     .flatten()
                     .filter(|d| d["send"] == true)
                     .count();
-                content=content
+                content=content.child(ssh_client(&self.setup,cx))
                     .child(section(format!("允许发送的设备  ·  {count} 台"),"在「我的设备」点击设备名称，选择「编辑设备」并开启「允许发送文件」，核对接收目录并点「测试连接和写入」。请确认目标账号可写入该目录。"))
                     .child(files_permission(cx));
                 footer =
                     footer
                         .child(navigate("我的设备", 0, cx))
                         .child(navigate("SSH 管理", 2, cx));
-            }
-            2 => {
-                content = content.child(self.server_card(cx));
-                #[cfg(target_os = "macos")]
-                {
-                    content=content.child(section("允许访问这台 Mac", "仅在需要接收 SSH 或 SFTP 连接时，打开「系统设置 → 通用 → 共享 → 远程登录」。按系统提示确认，只允许所需账号登录。")
-                        .child(row().child(link("mac-sharing","打开共享设置","x-apple.systempreferences:com.apple.Sharing-Settings.extension",cx))));
-                }
-                content = content.child(text(
-                    "首次连接务必与对方核对 SHA256 指纹。指纹变化时停止连接，向对方核实后再操作。",
-                    13.,
-                    QUIET,
-                ));
-            }
-            3 => {
-                content=content.child(self.disk_status())
-                    .child(mount_instructions(cx))
-                    .child(section("连接方式", "SSHFS 需要已配置免密登录的 SSH 别名。只需传文件时可直接使用 SFTP。SMB 使用系统认证，请确认账号具有共享目录访问权。"));
-                footer =
-                    footer
-                        .child(navigate("SSH 管理", 2, cx))
-                        .child(navigate("远程文件", 5, cx));
             }
             4 => {
                 content=content.child(section("读取与清理", "分析需要读取目录。受保护或不可读的项目会影响统计结果。可改选自己的目录重新扫描。清理需要写入权限，确认删除前请核对选中内容。"))
@@ -210,11 +264,18 @@ impl Hub {
                 }
             }
             5 => {
-                let curl=section(command_label("FTP / FTPS 使用的 curl",self.setup.curl),
-                    "请确认目标账号有列出目录、读取或写入文件的相应权限。FTP 会明文传输密码，建议使用 SFTP 或显式 FTPS。")
-                    .when(self.setup.curl == Some(false), |v| v.child(text("请联系管理员安装或修复系统 curl 后重新检测。",13.,QUIET)));
-                content = content.child(curl).child(files_permission(cx));
-                footer = footer.child(navigate("SSH 管理", 2, cx));
+                if let Some((message, color)) = self.remote_feedback() {
+                    content = content.child(text(message.to_owned(), 14., color));
+                }
+                let protocol = self.remote_protocol();
+                if !matches!(protocol, Some("ftp" | "ftps")) {
+                    content = content.child(ssh_client(&self.setup, cx));
+                    footer = footer.child(navigate("SSH 管理", 2, cx));
+                }
+                if protocol != Some("sftp") {
+                    content = content.child(curl_client(&self.setup, cx));
+                }
+                content = content.child(files_permission(cx));
             }
             _ => {}
         }
@@ -223,11 +284,8 @@ impl Hub {
             .child(button("setup-back", "返回", cx, |h, _, cx| h.close(cx)));
         if self.page != 4 {
             footer = footer.child(primary("setup-check", "重新检测", cx, |h, _, cx| {
-                match h.page {
-                    1 => h.refresh(cx),
-                    2 => h.enter_ssh(cx),
-                    3 => h.enter_disks(cx),
-                    _ => {}
+                if h.page == 1 {
+                    h.refresh(cx);
                 }
                 h.open_setup(cx);
             }));
@@ -239,6 +297,21 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_missing_tools_for_the_active_protocol_offer_installation() {
+        let mut checks = Checks::default();
+        assert!(!checks.missing(None));
+        checks.ssh = Some(true);
+        checks.curl = Some(false);
+        assert!(checks.missing(None));
+        assert!(checks.missing(Some("ftp")) && checks.missing(Some("ftps")));
+        assert!(!checks.missing(Some("sftp")));
+        checks.curl = Some(true);
+        checks.ssh = Some(false);
+        assert!(checks.missing(Some("sftp")));
+        assert!(!checks.missing(Some("ftp")));
+    }
 
     #[test]
     fn local_check_distinguishes_pending_missing_and_found() {

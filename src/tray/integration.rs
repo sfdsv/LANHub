@@ -214,7 +214,15 @@ fn sync(root: &Path, directory: &Path, cfg: &Value) -> Result<()> {
 }
 
 pub fn menus(cfg: &Value) -> Result<()> {
-    sync(&env::current_dir()?, &platform::menu_dir()?, cfg)
+    let root = env::current_dir()?;
+    let directory = platform::menu_dir()?;
+    #[cfg(target_os = "linux")]
+    if root == location("XDG_CONFIG_HOME", ".config")?.join("lanhub")
+        && platform::native_menu_installed()
+    {
+        return platform::retire_scripts(&root, &directory);
+    }
+    sync(&root, &directory, cfg)
 }
 
 pub fn auto() -> bool {
@@ -238,6 +246,64 @@ mod platform {
     pub(super) fn menu_dir() -> Result<PathBuf> {
         Ok(location("XDG_DATA_HOME", ".local/share")?.join("nautilus/scripts/LANHub 发送到"))
     }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn native_menu_installed() -> bool {
+        let arch = env::consts::ARCH;
+        let module = "nautilus/extensions-4/liblanhub-nautilus.so";
+        [
+            format!("/usr/lib/{arch}-linux-gnu"),
+            "/usr/lib".into(),
+            "/usr/lib64".into(),
+        ]
+        .iter()
+        .map(|base| Path::new(base).join(module))
+        .any(|path| plain_file(&path) && path.metadata().is_ok_and(|m| m.len() > 0))
+    }
+
+    // The extension reads devices.json directly. Only retire unmodified
+    // shortcuts from our manifest, never scripts supplied by the user.
+    #[cfg(target_os = "linux")]
+    pub(super) fn retire_scripts(root: &Path, directory: &Path) -> Result<()> {
+        if !directory
+            .ancestors()
+            .take(3)
+            .all(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        {
+            return Ok(());
+        }
+        let path = root.join(MANIFEST);
+        let Ok(mut manifest) = records::document(&path, 8 * 1024 * 1024) else {
+            return Ok(());
+        };
+        let mut changed = false;
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if manifest["nautilus_hash"][&name].is_string()
+                && owned(&entry.path(), &manifest, &name)
+            {
+                fs::remove_file(entry.path())?;
+                for section in [SECTION, "nautilus_hash"] {
+                    if let Some(map) = manifest[section].as_object_mut() {
+                        map.remove(&name);
+                    }
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            config::put(path, serde_json::to_vec_pretty(&manifest)?)?;
+            match fs::remove_dir(directory) {
+                Err(e) if e.kind() != std::io::ErrorKind::DirectoryNotEmpty => return Err(e.into()),
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn startup() -> Result<PathBuf> {
         Ok(location("XDG_CONFIG_HOME", ".config")?.join("autostart/lanhub.desktop"))
     }
@@ -612,6 +678,37 @@ mod tests {
         sync(root, &menu, &json!({"devices":[]}))?;
         assert_eq!(fs::read_dir(&menu)?.count(), 1);
         assert_eq!(fs::read_to_string(script)?, "unrelated application");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_menu_retires_only_unchanged_scripts_and_fallback_can_return() -> Result<()> {
+        let fixture = Sandbox::new()?;
+        let root = &fixture.0;
+        let menu = root.join("nautilus/scripts/LANHub 发送到");
+        let cfg = json!({"devices":[
+            {"id":"1".repeat(32),"name":"one","send":true,"menu":true},
+            {"id":"2".repeat(32),"name":"two","send":true,"menu":true}
+        ]});
+        platform::retire_scripts(root, &menu)?;
+        assert!(!menu.exists());
+        sync(root, &menu, &cfg)?;
+        platform::retire_scripts(root, &menu)?;
+        assert!(!menu.exists() && menu.parent().unwrap().is_dir());
+        sync(root, &menu, &cfg)?;
+        assert!(menu.join("one").is_file());
+        fs::write(menu.join("two"), "user edit")?;
+        fs::write(menu.join("extra"), "other script")?;
+        let link = root.join("alias");
+        std::os::unix::fs::symlink(&menu, &link)?;
+        platform::retire_scripts(root, &link)?;
+        assert!(menu.join("one").is_file());
+        platform::retire_scripts(root, &menu)?;
+        platform::retire_scripts(root, &menu)?;
+        assert!(!menu.join("one").exists());
+        assert_eq!(fs::read_to_string(menu.join("two"))?, "user edit");
+        assert_eq!(fs::read_to_string(menu.join("extra"))?, "other script");
         Ok(())
     }
 

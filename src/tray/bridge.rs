@@ -148,7 +148,7 @@ impl Drop for Bridge {
 }
 
 fn notify(body: &str) {
-    let _ = fs::write("tray.message", body);
+    let _ = crate::records::put("tray.message", body);
 }
 
 fn refuse_quit(message: &str) -> Result<()> {

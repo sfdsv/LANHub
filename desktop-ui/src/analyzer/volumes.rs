@@ -1,12 +1,27 @@
 //! Only the explicit fast-scan action invokes UAC. The resulting read-only
-//! index never supplies a path to shell actions, cleanup or the usage cache.
+//! index supplies only hints for navigation. The normal user must resolve
+//! each name independently before opening a fresh ordinary scan.
 use super::*;
 use gpui::NavigationDirection::{self, Back, Forward};
 use lanhub_ntfs::Index;
 
+// Reserve space for the title, three location shortcuts and card gaps.
+fn drive_page(total: usize, anchor: usize, height: f32) -> Page {
+    Page::fit(total, anchor, height - 347., 67.)
+}
+
+const INDEX_ROW: f32 = 45.;
+const INDEX_GAP: f32 = 5.;
+
 pub(super) struct FastScan {
     letter: char,
     phase: Phase,
+}
+
+impl FastScan {
+    pub(super) fn pending(&self) -> bool {
+        matches!(self.phase, Phase::Pending(_))
+    }
 }
 
 enum Phase {
@@ -35,7 +50,7 @@ enum Event {
 #[derive(Clone, Copy)]
 struct Position {
     node: u32,
-    page: usize,
+    anchor: usize,
 }
 
 struct Cursor {
@@ -49,7 +64,7 @@ impl Cursor {
         Self {
             here: Position {
                 node: root,
-                page: 0,
+                anchor: 0,
             },
             parents: vec![],
             future: vec![],
@@ -59,7 +74,7 @@ impl Cursor {
     fn enter(&mut self, node: u32) {
         self.future.clear();
         self.parents.push(self.here);
-        self.here = Position { node, page: 0 };
+        self.here = Position { node, anchor: 0 };
     }
 
     fn up(&mut self) {
@@ -84,6 +99,72 @@ impl Cursor {
         }
         compact(Path::new(&path), 64)
     }
+
+    // Use the original labels, never the shortened breadcrumb or the root label.
+    fn hint(&self, letter: char, index: &Index, child: u32) -> Option<PathBuf> {
+        let mut path = root_path(letter);
+        for id in self
+            .parents
+            .iter()
+            .chain([&self.here])
+            .skip(1)
+            .map(|p| p.node)
+            .chain([child])
+        {
+            let name = index.name(id);
+            if !valid_label(name) || path.as_os_str().len() + name.len() > 32767 {
+                return None;
+            }
+            path.push(name);
+        }
+        Some(path)
+    }
+}
+
+// The helper replaces invalid UTF-16 and hidden controls with '�' and '?'.
+// Also reject names that Windows normalizes or treats as device aliases.
+fn valid_label(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    crate::file_io::valid_part(name)
+        && !name.contains(['�', '?', ':', '*', '"', '<', '>', '|'])
+        && !name.ends_with([' ', '.'])
+        && !matches!(
+            base.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !matches!(
+            base.strip_prefix("COM")
+                .or_else(|| base.strip_prefix("LPT")),
+            Some("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        )
+}
+
+// Resolve exact directory entries below the trusted user profile. No hint is
+// ever passed to a filesystem API, even when a name happens to be an 8.3 alias.
+fn resolve_item(profile: &Path, hint: &Path) -> Option<PathBuf> {
+    let relative = hint.strip_prefix(profile).ok()?;
+    if relative.as_os_str().is_empty() || profile.parent().is_none() {
+        return None;
+    }
+    let mut path = profile.to_owned();
+    usage::check_local(&path).ok()?;
+    for name in relative {
+        if !valid_label(name.to_str()?) {
+            return None;
+        }
+        path = std::fs::read_dir(&path)
+            .ok()?
+            .filter_map(Result::ok)
+            .find(|entry| entry.file_name().as_os_str() == name)?
+            .path();
+        usage::check_local(&path).ok()?;
+    }
+    Some(path)
 }
 
 fn error_label(error: io::Error) -> String {
@@ -99,6 +180,43 @@ fn root_path(letter: char) -> PathBuf {
 }
 
 impl Hub {
+    pub(super) fn inspect_fast_item(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let state = &mut self.analyzer;
+        if !matches!(
+            &state.fast,
+            Some(FastScan {
+                phase: Phase::Ready(..),
+                ..
+            })
+        ) || state.picking
+            || state.job.is_some()
+        {
+            return;
+        }
+        state.query += 1;
+        let query = state.query;
+        let lookup = cx.background_spawn(async move { resolve_item(&home(), &path) });
+        cx.spawn(async move |this, cx| {
+            let item = lookup.await;
+            let _ = this.update(cx, |h, cx| {
+                if h.page != 4 || h.analyzer.query != query || h.analyzer.fast.is_none() {
+                    return;
+                }
+                if let Some(path) = item
+                    && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+                {
+                    h.branch_navigation();
+                    h.preview(parent.to_owned(), false, cx);
+                    h.set_disk_filter(name.to_string_lossy().into_owned(), cx);
+                } else {
+                    h.note = "项目已变化或无法访问，请重新扫描。".into();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn refresh_drives(&mut self, cx: &mut Context<Self>) {
         let state = &mut self.analyzer;
         if state.picking || state.job.is_some() || state.snapshot.is_some() {
@@ -131,7 +249,10 @@ impl Hub {
                 }
                 state.checking = false;
                 match answer {
-                    Ok(Ok(drives)) => state.drives = drives,
+                    Ok(Ok(drives)) => {
+                        state.drive_anchor = state.drive_anchor.min(drives.len().saturating_sub(1));
+                        state.drives = drives;
+                    }
                     _ => {
                         state.drives.clear();
                         state.message = "查询本机磁盘失败，请刷新列表。".into();
@@ -248,6 +369,8 @@ impl Hub {
         }) = &mut self.analyzer.fast
         {
             apply(index, cursor);
+            self.analyzer.query += 1;
+            self.analyzer.menu = None;
             self.analyzer.scroll.set_offset(Default::default());
         }
     }
@@ -278,12 +401,22 @@ impl Hub {
 
     pub(super) fn space_card(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.analyzer;
+        let count = if state.checking {
+            0
+        } else {
+            state.drives.len()
+        };
+        let page = drive_page(count, state.drive_anchor, self.body_height);
         let mut card = surface().gap(px(7.)).child(
             row()
                 .gap(px(9.))
                 .child(icon("disk", 20., TEAL))
                 .child(strong("本机磁盘", 17.))
                 .child(spacer())
+                .children(self.disk_pager(page, count, cx, |h, offset| {
+                    h.analyzer.drive_anchor = offset;
+                    h.analyzer.scroll.set_offset(Default::default());
+                }))
                 .when(!state.checking, |v| {
                     v.child(refresh_button(cx, |h, _, cx| h.refresh_drives(cx)))
                 }),
@@ -298,7 +431,13 @@ impl Hub {
                 QUIET,
             ));
         }
-        for (i, drive) in state.drives.iter().enumerate() {
+        for (i, drive) in state
+            .drives
+            .iter()
+            .enumerate()
+            .take(page.end)
+            .skip(page.start)
+        {
             let letter = drive.letter;
             let used = drive.total.saturating_sub(drive.available);
             let tint = if drive.available < drive.total / 10 {
@@ -342,8 +481,8 @@ impl Hub {
                         })
                         .flex_1()
                         .min_w_0()
-                        .p(px(12.))
-                        .gap(px(18.))
+                        .p(px(10.))
+                        .gap(px(14.))
                         .when(i == 0, |v| v.bg(rgb(0xeff8f6)))
                         .child(details)
                         .child(text("普通扫描  ›", 14., TEAL).flex_shrink_0()),
@@ -366,7 +505,7 @@ impl Hub {
 
     pub(super) fn fast_page(&self, scan: &FastScan, cx: &mut Context<Self>) -> Div {
         let letter = scan.letter;
-        let pending = matches!(scan.phase, Phase::Pending(_));
+        let pending = scan.pending();
         let mut card = surface().gap(px(10.)).child(
             row()
                 .gap(px(9.))
@@ -420,11 +559,6 @@ impl Hub {
                 let current = cursor.here.node;
                 let usage = row()
                     .gap(px(8.))
-                    .when(!cursor.parents.is_empty(), |v| {
-                        v.child(button("mft-up", "上一级", cx, |h, _, cx| {
-                            h.navigate_fast(Back, cx);
-                        }))
-                    })
                     .when(cursor.parents.len() > 1, |v| {
                         v.child(button("mft-root", "根目录", cx, |h, _, _| {
                             h.move_fast(|idx, view| *view = Cursor::new(idx.root()))
@@ -453,53 +587,99 @@ impl Hub {
                                 WARNING,
                             ))
                         });
-                return list().child(card).child(self.index_rows(index, cursor, cx));
+                let count = index.children(current).len();
+                let stride = INDEX_ROW + INDEX_GAP;
+                let page = self.disk_page(count, cursor.here.anchor, stride);
+                let view = list()
+                    .child(card)
+                    .child(self.index_rows(index, cursor, page, cx));
+                return self.measure_disk_list(view, page, stride, cx);
             }
         }
         list().child(card)
     }
 
-    fn index_rows(&self, index: &Index, cursor: &Cursor, cx: &mut Context<Self>) -> Div {
-        let Position { node, page } = cursor.here;
+    fn index_rows(
+        &self,
+        index: &Index,
+        cursor: &Cursor,
+        page: Page,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Position { node, anchor } = cursor.here;
         let children = index.children(node);
         let count = children.len();
-        if count == 0 {
-            return surface().child(text("当前目录没有可显示的项目。", 14., QUIET));
-        }
         let total = index.size(node);
-        let pages = count.div_ceil(PAGE);
-        let start = page * PAGE;
-        let mut rows = surface().gap(px(5.)).child(
-            row()
-                .gap(px(7.))
-                .child(text(format!("{count} 项"), 13., QUIET))
-                .child(spacer())
-                .when(page > 0, |v| {
-                    v.child(button("mft-prev", "上一页", cx, |h, _, _| {
-                        h.move_fast(|_, c| c.here.page = c.here.page.saturating_sub(1))
-                    }))
-                })
-                .when(pages > 1, |v| {
-                    v.child(text(format!("{} / {pages}", page + 1), 13., QUIET))
-                })
-                .when(page + 1 < pages, |v| {
-                    v.child(button("mft-next", "下一页", cx, |h, _, _| {
-                        h.move_fast(|idx, c| {
-                            if (c.here.page + 1) * PAGE < idx.children(c.here.node).len() {
-                                c.here.page += 1;
-                            }
-                        })
-                    }))
-                }),
-        );
-        for (offset, &child) in children.iter().skip(start).take(PAGE).enumerate() {
+        let start = page.start;
+        let mut rows = surface().gap(px(INDEX_GAP));
+        let pager = self.disk_pager(page, count, cx, |h, offset| {
+            h.move_fast(|_, c| c.here.anchor = offset);
+        });
+        if !cursor.parents.is_empty() || pager.is_some() {
+            let mut toolbar = row().justify_end().gap(px(8.));
+            if !cursor.parents.is_empty() {
+                toolbar = toolbar.border_b_1().border_color(rgb(BORDER)).child(
+                    parent_row("mft-up", cx, |h, _, cx| {
+                        h.navigate_fast(Back, cx);
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(7.))
+                    .h(px(INDEX_ROW)),
+                );
+            }
+            rows = rows.child(toolbar.children(pager));
+        }
+        if count == 0 {
+            return rows.child(text("当前目录没有可显示的项目。", 14., QUIET));
+        }
+        for (offset, &child) in children[start..page.end].iter().enumerate() {
             let size = index.size(child);
             let name = text(index.name(child).to_owned(), 14., INK)
                 .min_w_0()
                 .flex_1()
                 .truncate();
             let line = row()
-                .h(px(45.))
+                .id(("mft-row", child as usize))
+                .on_aux_click(cx.listener(move |h, event: &gpui::ClickEvent, window, cx| {
+                    if !event.is_secondary() {
+                        return;
+                    }
+                    let Some(FastScan {
+                        letter,
+                        phase: Phase::Ready(index, cursor, _),
+                    }) = &h.analyzer.fast
+                    else {
+                        return;
+                    };
+                    if cursor.here.node != node
+                        || cursor.here.anchor != anchor
+                        || index.children(node).get(start + offset) != Some(&child)
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    window.focus(&h.root_focus, cx);
+                    h.analyzer.query += 1;
+                    h.analyzer.menu = None;
+                    let profile = home();
+                    if let Some(path) = cursor.hint(*letter, index, child)
+                        && profile.is_absolute()
+                        && profile.parent().is_some()
+                        && path != profile
+                        && path.starts_with(&profile)
+                    {
+                        h.note.clear();
+                        h.analyzer.menu = Some(DiskMenu {
+                            at: event.position(),
+                            target: MenuTarget::Inspect(path),
+                        });
+                    } else {
+                        h.note = "仅支持查看当前用户目录下名称可核对的项目。".into();
+                    }
+                    cx.notify();
+                }))
+                .h(px(INDEX_ROW))
                 .gap(px(10.))
                 .border_b_1()
                 .border_color(rgb(BORDER));
@@ -562,6 +742,18 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn volume_pages_keep_selected_drive_and_allow_short_windows() {
+        for height in [280., 460., 598., 980., 1400.] {
+            let page = super::drive_page(23, 15, height);
+            assert!((page.start..page.end).contains(&15));
+            if height >= 414. {
+                assert!(page.size as f32 * 67. + 347. <= height);
+            }
+        }
+        assert_eq!(super::drive_page(0, 7, 400.).end, 0);
+    }
+
     use super::*;
 
     #[test]
@@ -571,22 +763,61 @@ mod tests {
     }
 
     #[test]
+    fn labels_must_represent_a_single_unambiguous_windows_name() {
+        for name in [
+            "", ".", "..", "a/b", r"a\b", "C:", "x:ads", "x.", "x ", "a?", "�", "nul.txt",
+            "con .log", "lpt²",
+        ] {
+            assert!(!valid_label(name), "{name:?}");
+        }
+        assert!(valid_label("文档 2026.12"));
+        assert!(valid_label("COM10"));
+    }
+
+    #[test]
+    fn inspection_requires_real_descendants_and_exact_names() {
+        use std::fs;
+        let profile = env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("lanhub-inspect-{}", std::process::id()));
+        let folder = profile.join("Docs");
+        let file = folder.join("报告.txt");
+        fs::create_dir(&profile).unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(&file, b"").unwrap();
+        assert_eq!(resolve_item(&profile, &folder).as_ref(), Some(&folder));
+        assert_eq!(resolve_item(&profile, &file).as_ref(), Some(&file));
+        assert!(resolve_item(&profile, &profile).is_none());
+        assert!(resolve_item(&profile, &profile.join("docs")).is_none());
+        assert!(resolve_item(&profile, &folder.join("..")).is_none());
+        assert!(resolve_item(&folder, &profile).is_none());
+        #[cfg(unix)]
+        {
+            let link = profile.join("link");
+            std::os::unix::fs::symlink(&folder, &link).unwrap();
+            assert!(resolve_item(&profile, &link.join("报告.txt")).is_none());
+        }
+        fs::remove_dir_all(&profile).unwrap();
+    }
+
+    #[test]
     fn nested_browsing_restores_each_parent_page() {
         let mut cursor = Cursor::new(42);
-        cursor.here.page = 8;
+        cursor.here.anchor = 8;
         cursor.enter(101);
-        assert_eq!(cursor.here.page, 0);
-        cursor.here.page = 1;
+        assert_eq!(cursor.here.anchor, 0);
+        cursor.here.anchor = 1;
         cursor.enter(900);
         cursor.up();
-        assert_eq!((cursor.here.node, cursor.here.page), (101, 1));
+        assert_eq!((cursor.here.node, cursor.here.anchor), (101, 1));
         cursor.up();
         cursor.up();
-        assert_eq!((cursor.here.node, cursor.here.page), (42, 8));
+        assert_eq!((cursor.here.node, cursor.here.anchor), (42, 8));
         cursor.forward();
-        assert_eq!((cursor.here.node, cursor.here.page), (101, 1));
+        assert_eq!((cursor.here.node, cursor.here.anchor), (101, 1));
         cursor.forward();
-        assert_eq!((cursor.here.node, cursor.here.page), (900, 0));
+        assert_eq!((cursor.here.node, cursor.here.anchor), (900, 0));
         cursor.up();
         cursor.enter(901);
         cursor.forward();

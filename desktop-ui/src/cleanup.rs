@@ -1,20 +1,25 @@
 //! Execute an explicitly confirmed selection in a worker. Recycling and
-//! permanent cache removal are separate paths. Neither falls back to the other.
+//! permanent deletion are separate paths. Neither falls back to the other.
 use crate::usage::{self, CacheKind, Entry};
 use std::{
     env,
+    ffi::OsStr,
     fs::{self, File},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 type Check<T> = Result<T, &'static str>;
 const CHANGED: &str = "内容或位置已变化，请重新扫描";
 const UNSAFE: &str = "位置受保护或不在清理范围";
 const BUSY: &str = "文件正在使用或无法独占访问";
-const UNSUPPORTED: &str = "仅允许清理已识别且可重建的缓存";
+const DENIED: &str = "没有足够权限，未修改文件权限";
+const UNSUPPORTED: &str = "统计不完整或项目不支持此操作";
 const FAILED: &str = "系统拒绝回收，未改为永久删除";
-const PARTIAL: &str = "清理未完成，部分缓存可能已移除，请重新扫描";
+const PARTIAL: &str = "删除未完成，部分内容可能已移除，请重新扫描";
 const CANCELLED: &str = "已取消";
 
 fn home_dir() -> Option<PathBuf> {
@@ -22,7 +27,7 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn same_mount(home: &Path, path: &Path) -> bool {
+pub(crate) fn same_mount(home: &Path, path: &Path) -> bool {
     use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
     // st_dev alone cannot distinguish two bind mounts of the same volume.
     fn mount_id(path: &Path) -> Option<u64> {
@@ -40,67 +45,71 @@ fn same_mount(home: &Path, path: &Path) -> bool {
     mount_id(home).is_some_and(|id| mount_id(path) == Some(id))
 }
 
+fn protected_name(component: &OsStr) -> bool {
+    // Compare protected names case-insensitively on both platforms. Reject
+    // alternate streams, trailing Windows aliases and shell namespace paths.
+    let Some(name) = component.to_str() else {
+        return true;
+    };
+    if name.is_empty()
+        || name.chars().any(char::is_control)
+        || cfg!(windows) && (name.ends_with([' ', '.']) || name.contains([':', '*', '?']))
+    {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        ".ssh"
+            | ".gnupg"
+            | ".pki"
+            | ".git"
+            | ".hg"
+            | ".svn"
+            | ".password-store"
+            | ".receipts"
+            | ".venv"
+            | "venv"
+            | "site-packages"
+            | "conda-meta"
+            | "cargo.toml"
+            | "pyvenv.cfg"
+            | "pyproject.toml"
+            | "package.json"
+            | "portable.flag"
+            | ".kube"
+            | ".aws"
+            | ".azure"
+            | ".docker"
+            | "device.key"
+            | "device.der"
+            | "peer.der"
+            | "devices.json"
+            | "authorized_keys"
+            | "ntuser.dat"
+            | "lanhub-tray.exe"
+            | "lanhub-worker.exe"
+            | "lanhub-agent.exe"
+            | "lanhub-tray"
+            | "lanhub-worker"
+    )
+}
+
 fn protected(home: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(home) else {
         return true;
     };
     if relative.as_os_str().is_empty()
-        || !relative
+        || relative
             .components()
-            .all(|c| matches!(c, Component::Normal(_)))
+            .any(|c| !matches!(c, Component::Normal(name) if !protected_name(name)))
     {
         return true;
-    }
-    // Compare protected names case-insensitively on both platforms. Reject
-    // alternate streams, trailing Windows aliases and shell namespace paths.
-    for component in relative.iter() {
-        let Some(name) = component.to_str() else {
-            return true;
-        };
-        if name.is_empty()
-            || name.chars().any(char::is_control)
-            || cfg!(windows) && (name.ends_with([' ', '.']) || name.contains([':', '*', '?']))
-        {
-            return true;
-        }
-        if matches!(
-            name.to_ascii_lowercase().as_str(),
-            ".ssh"
-                | ".gnupg"
-                | ".pki"
-                | ".git"
-                | ".hg"
-                | ".svn"
-                | ".password-store"
-                | ".receipts"
-                | ".venv"
-                | "venv"
-                | "site-packages"
-                | "conda-meta"
-                | ".kube"
-                | ".aws"
-                | ".azure"
-                | ".docker"
-                | "device.key"
-                | "device.der"
-                | "peer.der"
-                | "devices.json"
-                | "authorized_keys"
-                | "ntuser.dat"
-                | "lanhub-tray.exe"
-                | "lanhub-worker.exe"
-                | "lanhub-agent.exe"
-                | "lanhub-tray"
-                | "lanhub-worker"
-        ) {
-            return true;
-        }
     }
     let normalized = relative
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
-    if [
+    [
         "library/application support",
         "library/keychains",
         "library/containers",
@@ -130,9 +139,10 @@ fn protected(home: &Path, path: &Path) -> bool {
             || normalized
                 .strip_prefix(prefix)
                 .is_some_and(|tail| tail.starts_with('/'))
-    }) {
-        return true;
-    }
+    })
+}
+
+fn protects_runtime(path: &Path) -> bool {
     if let Ok(executable) = env::current_exe() {
         if executable.starts_with(path) {
             return true;
@@ -150,25 +160,39 @@ fn protected(home: &Path, path: &Path) -> bool {
         .is_some_and(|app| app.is_absolute() && (path.starts_with(&app) || app.starts_with(path)))
 }
 
-/// A build tree may contain deliverables anywhere under release/, debug/, etc.
-/// Name matching and aggregate sizes cannot prove these are expendable.
-pub fn can_purge(entry: &Entry) -> bool {
-    entry.is_dir
-        && entry.errors == 0
+/// Cheap menu availability check. Filesystem checks run on the worker.
+pub fn selectable(home: &Path, entry: &Entry) -> bool {
+    home.is_absolute()
+        && home.parent().is_some()
+        && complete(entry)
+        && !entry.path.ends_with(".cargo-lock")
+        && !protected(home, &entry.path)
+}
+
+fn complete(entry: &Entry) -> bool {
+    entry.errors == 0
+        && entry.skipped == 0
         && !entry.approximate
-        && matches!(
-            entry.kind,
-            CacheKind::Bytecode
-                | CacheKind::Thumbnails
-                | CacheKind::Shaders
-                | CacheKind::Pip
-                | CacheKind::CargoRegistry
-        )
+        && if entry.is_dir {
+            entry.dirs > 0
+        } else {
+            entry.files == 1 && entry.dirs == 0 && entry.kind == CacheKind::None
+        }
+}
+
+/// Cargo's target tree may include deliverables. Keep it recycle-only.
+pub fn can_purge(entry: &Entry) -> bool {
+    complete(entry)
+        && entry.kind != CacheKind::CargoBuild
         && !entry.path.iter().any(|s| s.eq_ignore_ascii_case("target"))
 }
 
 fn eligible(entry: &Entry, permanent: bool) -> bool {
-    !entry.approximate && entry.errors == 0 && (!permanent || can_purge(entry))
+    if permanent {
+        can_purge(entry)
+    } else {
+        complete(entry)
+    }
 }
 
 fn allowed_cache(home: &Path, entry: &Entry) -> bool {
@@ -226,190 +250,189 @@ fn hex(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-// Reject unexpected content and hold Cargo's build locks for the duration
-// of cleanup. Never modify permissions or stop another application's work.
-fn inspect_cache(entry: &Entry, cancel: &AtomicBool) -> Check<Vec<File>> {
-    #[cfg(target_os = "macos")]
-    use std::os::unix::fs::MetadataExt;
-    #[cfg(target_os = "macos")]
-    let volume = entry.path.symlink_metadata().map_err(|_| CHANGED)?.dev();
-    let mut locks = Vec::new();
-    let mut dirs = vec![fs::read_dir(&entry.path).map_err(|_| CHANGED)?];
-    let mut directories = 1u64;
-    let mut files = 0u64;
-    let mut apparent = 0u64;
-    let mut inode_set = std::collections::HashSet::new();
+// Unix unlink permission belongs to the containing directory. Check all
+// directories before deleting any files, including siblings of a locked tree.
+#[cfg(target_os = "linux")]
+fn writable_directory(path: &Path) -> Check<()> {
+    use rustix::fs::{Access, access};
+    access(path, Access::WRITE_OK | Access::EXEC_OK).map_err(|_| DENIED)
+}
+
+#[cfg(target_os = "macos")]
+fn writable_directory(path: &Path) -> Check<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| UNSAFE)?;
+    // SAFETY: name is a valid NUL-terminated path for the duration of access.
+    if unsafe { libc::access(name.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
+        return Err(DENIED);
+    }
+    Ok(())
+}
+
+fn check_access(path: &Path, dir: bool) -> Check<()> {
+    #[cfg(unix)]
+    if dir {
+        writable_directory(path)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let meta = path.symlink_metadata().map_err(|_| CHANGED)?;
+        if meta.is_dir() != dir || meta.file_attributes() & (0x400 | 0x1000 | 0x1) != 0 {
+            return Err(DENIED);
+        }
+    }
+    Ok(())
+}
+
+fn check_layout(entry: &Entry, parent: &Path, name: &str, dir: bool) -> Check<()> {
+    let depth = parent
+        .strip_prefix(&entry.path)
+        .map_err(|_| UNSAFE)?
+        .components()
+        .count()
+        + 1;
+    let ext = Path::new(name).extension().and_then(|s| s.to_str());
+    // Limit removal to known layouts. A PNG in an arbitrary subfolder
+    // of thumbnails, for example, may be a user's original image.
+    let expected = match entry.kind {
+        CacheKind::Bytecode => !dir && ext == Some("pyc"),
+        CacheKind::Thumbnails => match (depth, dir) {
+            (1, true) => matches!(name, "normal" | "large" | "x-large" | "xx-large" | "fail"),
+            (2, true) => parent.ends_with("fail"),
+            (2 | 3, false) => name.strip_suffix(".png").is_some_and(|s| hex(s, 32)),
+            _ => false,
+        },
+        CacheKind::CargoRegistry => match (depth, dir) {
+            (1, true) => name
+                .rsplit_once('-')
+                .is_some_and(|(host, id)| !host.is_empty() && hex(id, 16)),
+            (2, false) => ext == Some("crate"),
+            _ => false,
+        },
+        CacheKind::Pip if entry.path.ends_with("wheels") => match (depth, dir) {
+            (1..=3, true) => hex(name, 2),
+            (4, true) => hex(name, 50) || hex(name, 58),
+            (5, false) => ext == Some("whl") || name == "origin.json",
+            _ => false,
+        },
+        CacheKind::Pip => match (depth, dir) {
+            (1..=5, true) => hex(name, 1),
+            (6, false) => hex(name.strip_suffix(".body").unwrap_or(name), 56),
+            _ => false,
+        },
+        CacheKind::Shaders => match (depth, dir) {
+            (1, true) => {
+                hex(name, 2)
+                    || name
+                        .strip_prefix("part")
+                        .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+            }
+            (1 | 2, false) => {
+                hex(name, 38) || matches!(name, "index" | "mesa_cache.db" | "mesa_cache.idx")
+            }
+            _ => false,
+        },
+        CacheKind::CargoBuild if depth == 1 => {
+            if dir {
+                matches!(
+                    name,
+                    "debug"
+                        | "release"
+                        | "tmp"
+                        | "doc"
+                        | "package"
+                        | "x86_64-pc-windows-msvc"
+                        | "x86_64-pc-windows-gnu"
+                        | "x86_64-unknown-linux-gnu"
+                )
+            } else {
+                matches!(name, ".rustc_info.json" | "CACHEDIR.TAG" | ".cargo-lock")
+            }
+        }
+        CacheKind::CargoBuild | CacheKind::None => true,
+    };
+    if !expected {
+        return Err(UNSUPPORTED);
+    }
+    Ok(())
+}
+
+fn build_lock(path: &Path) -> Check<File> {
+    let mut options = File::options();
+    options.read(true).write(true);
     #[cfg(unix)]
     {
-        apparent += entry.path.symlink_metadata().map_err(|_| CHANGED)?.len();
-    }
-    while !dirs.is_empty() {
-        check_cancel(cancel)?;
-        let Some(item) = dirs.last_mut().unwrap().next() else {
-            dirs.pop();
-            continue;
-        };
-        let item = item.map_err(|_| CHANGED)?;
-        let meta = item.metadata().map_err(|_| CHANGED)?;
+        use std::os::unix::fs::OpenOptionsExt;
         #[cfg(target_os = "macos")]
+        options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
+        #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::MetadataExt;
-            if meta.dev() != volume {
-                return Err(UNSAFE);
-            }
+            const O_NOFOLLOW: i32 = 0o400000;
+            const O_NONBLOCK: i32 = 0o4000;
+            options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
         }
-        if !meta.is_dir() && !meta.is_file() {
+    }
+    let file = options.open(path).map_err(|_| BUSY)?;
+    file.try_lock().map_err(|_| BUSY)?;
+    Ok(file)
+}
+
+// Reuse the scanner's traversal boundaries, cancellation and metadata digest.
+// Keep any Cargo locks alive through the actual filesystem operation.
+fn inspect_tree(
+    home: &Path,
+    entry: &Entry,
+    permanent: bool,
+    cancel: &AtomicBool,
+) -> Check<Vec<File>> {
+    if entry.kind != CacheKind::None && !allowed_cache(home, entry) {
+        return Err(UNSUPPORTED);
+    }
+    let locks = Mutex::new(Vec::new());
+    let reason = OnceLock::<&'static str>::new();
+    let inspect = |parent: &Path, name: &OsStr, dir: bool| -> Check<()> {
+        if let Some(&error) = reason.get() {
+            return Err(error);
+        }
+        if protected_name(name) || permanent && name.eq_ignore_ascii_case("target") {
             return Err(UNSAFE);
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if meta.file_attributes() & (0x400 | 0x1000 | 0x1) != 0 {
-                return Err(UNSAFE);
-            }
-        }
-        let name = item.file_name();
         let name = name.to_str().ok_or(UNSAFE)?;
-        if matches!(
-            name,
-            "Cargo.toml"
-                | ".git"
-                | ".hg"
-                | ".venv"
-                | "venv"
-                | "site-packages"
-                | "pyvenv.cfg"
-                | "conda-meta"
-                | ".ssh"
-                | ".gnupg"
-                | "package.json"
-                | "pyproject.toml"
-                | "device.key"
-                | "portable.flag"
-        ) {
-            return Err(UNSUPPORTED);
-        }
-        let dir = meta.is_dir();
-        let depth = dirs.len();
-        let ext = Path::new(name).extension().and_then(|s| s.to_str());
-        // Limit removal to known layouts. A PNG in an arbitrary subfolder
-        // of thumbnails, for example, may be a user's original image.
-        let expected = match entry.kind {
-            CacheKind::Bytecode => !dir && ext == Some("pyc"),
-            CacheKind::Thumbnails => match (depth, dir) {
-                (1, true) => matches!(name, "normal" | "large" | "x-large" | "xx-large" | "fail"),
-                (2, true) => item.path().parent().is_some_and(|p| p.ends_with("fail")),
-                (2 | 3, false) => name.strip_suffix(".png").is_some_and(|s| hex(s, 32)),
-                _ => false,
-            },
-            CacheKind::CargoRegistry => match (depth, dir) {
-                (1, true) => name
-                    .rsplit_once('-')
-                    .is_some_and(|(host, id)| !host.is_empty() && hex(id, 16)),
-                (2, false) => ext == Some("crate"),
-                _ => false,
-            },
-            CacheKind::Pip if entry.path.ends_with("wheels") => match (depth, dir) {
-                (1..=3, true) => hex(name, 2),
-                (4, true) => hex(name, 50) || hex(name, 58),
-                (5, false) => ext == Some("whl") || name == "origin.json",
-                _ => false,
-            },
-            CacheKind::Pip => match (depth, dir) {
-                (1..=5, true) => hex(name, 1),
-                (6, false) => hex(name.strip_suffix(".body").unwrap_or(name), 56),
-                _ => false,
-            },
-            CacheKind::Shaders => match (depth, dir) {
-                (1, true) => {
-                    hex(name, 2)
-                        || name
-                            .strip_prefix("part")
-                            .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
-                }
-                (1 | 2, false) => {
-                    hex(name, 38) || matches!(name, "index" | "mesa_cache.db" | "mesa_cache.idx")
-                }
-                _ => false,
-            },
-            CacheKind::CargoBuild if dirs.len() == 1 => {
-                if dir {
-                    matches!(
-                        name,
-                        "debug"
-                            | "release"
-                            | "tmp"
-                            | "doc"
-                            | "package"
-                            | "x86_64-pc-windows-msvc"
-                            | "x86_64-pc-windows-gnu"
-                            | "x86_64-unknown-linux-gnu"
-                    )
-                } else {
-                    matches!(name, ".rustc_info.json" | "CACHEDIR.TAG" | ".cargo-lock")
-                }
-            }
-            CacheKind::CargoBuild => true,
-            _ => false,
-        };
-        if !expected {
-            return Err(UNSUPPORTED);
-        }
-        if dir {
-            if dirs.len() >= 192 {
+        if dir || cfg!(windows) {
+            let path = parent.join(name);
+            if dir && protected(home, &path) {
                 return Err(UNSAFE);
             }
-            directories += 1;
-            #[cfg(unix)]
-            {
-                apparent = apparent.saturating_add(meta.len());
-            }
-            dirs.push(fs::read_dir(item.path()).map_err(|_| CHANGED)?);
-        } else {
-            #[cfg(unix)]
-            let file_id = {
-                use std::os::unix::fs::MetadataExt;
-                (meta.nlink() > 1).then(|| meta.ino())
-            };
-            #[cfg(windows)]
-            let file_id = Some(usage::cleanup_file_id(&item.path()).map_err(|_| CHANGED)?);
-            let duplicate = if let Some(id) = file_id {
-                if id == 0 || (inode_set.len() >= usage::MAX_IDS && !inode_set.contains(&id)) {
-                    return Err(UNSUPPORTED);
-                }
-                !inode_set.insert(id)
-            } else {
-                false
-            };
-            if !duplicate {
-                files += 1;
-                apparent = apparent.saturating_add(meta.len());
-            }
-            if name == ".cargo-lock" {
-                let mut options = File::options();
-                options.read(true).write(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    #[cfg(target_os = "macos")]
-                    options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
-                    #[cfg(target_os = "linux")]
-                    {
-                        const O_NOFOLLOW: i32 = 0o400000;
-                        const O_NONBLOCK: i32 = 0o4000;
-                        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
-                    }
-                }
-                let file = options.open(item.path()).map_err(|_| BUSY)?;
-                file.try_lock().map_err(|_| BUSY)?;
-                locks.push(file);
-            }
+            check_access(&path, dir)?;
         }
+        if entry.kind != CacheKind::None {
+            check_layout(entry, parent, name, dir)?;
+        }
+        if !dir && name == ".cargo-lock" {
+            let lock = build_lock(&parent.join(name))?;
+            locks.lock().map_err(|_| BUSY)?.push(lock);
+        }
+        Ok(())
+    };
+    let result = usage::scan_checked(&entry.path, cancel, &|parent, name, dir, _| {
+        inspect(parent, name, dir).map_err(|error| {
+            let _ = reason.set(error);
+            std::io::Error::other(error)
+        })
+    });
+    check_cancel(cancel)?;
+    if let Some(error) = reason.into_inner() {
+        return Err(error);
     }
-    if directories != entry.dirs || files != entry.files || apparent != entry.apparent {
+    let summary = result.map_err(|_| CHANGED)?;
+    if summary.progress.skipped != 0 {
+        return Err("目录含链接、挂载点或其他跳过的项目，未清理");
+    }
+    if !entry.matches_tree(&summary) {
         return Err(CHANGED);
     }
-    Ok(locks)
+    locks.into_inner().map_err(|_| BUSY)
 }
 
 #[cfg(target_os = "linux")]
@@ -437,11 +460,21 @@ fn recycle(path: &Path) -> Check<()> {
 }
 
 fn process(home: &Path, entry: &Entry, permanent: bool, cancel: &AtomicBool) -> Check<()> {
+    process_with(home, entry, permanent, cancel, recycle)
+}
+
+fn process_with(
+    home: &Path,
+    entry: &Entry,
+    permanent: bool,
+    cancel: &AtomicBool,
+    recycle_item: impl FnOnce(&Path) -> Check<()>,
+) -> Check<()> {
     check_cancel(cancel)?;
     if !eligible(entry, permanent) {
         return Err(UNSUPPORTED);
     }
-    if protected(home, &entry.path) {
+    if !selectable(home, entry) || protects_runtime(&entry.path) {
         return Err(UNSAFE);
     }
     #[cfg(target_os = "macos")]
@@ -460,28 +493,27 @@ fn process(home: &Path, entry: &Entry, permanent: bool, cancel: &AtomicBool) -> 
     if !same_mount(home, &entry.path) {
         return Err(UNSAFE);
     }
+    #[cfg(unix)]
+    writable_directory(entry.path.parent().ok_or(UNSAFE)?)?;
+    check_access(&entry.path, entry.is_dir)?;
     let _locks = if entry.is_dir {
-        if !allowed_cache(home, entry) {
-            return Err(UNSUPPORTED);
-        }
-        let locks = inspect_cache(entry, cancel)?;
+        let locks = inspect_tree(home, entry, permanent, cancel)?;
         if !entry.unchanged() {
             return Err(CHANGED);
         }
         locks
     } else {
-        if permanent || entry.kind != CacheKind::None {
-            return Err(UNSUPPORTED);
-        }
         Vec::new()
     };
     check_cancel(cancel)?;
     if permanent {
-        // remove_dir_all refuses to follow directory symlinks. Never retry
-        // forcibly or alter permissions if another process is using the cache.
-        fs::remove_dir_all(&entry.path).map_err(|_| PARTIAL)?;
+        if entry.is_dir {
+            fs::remove_dir_all(&entry.path).map_err(|_| PARTIAL)?;
+        } else {
+            fs::remove_file(&entry.path).map_err(|_| "文件删除失败，请检查权限或占用")?;
+        }
     } else {
-        recycle(&entry.path)?;
+        recycle_item(&entry.path)?;
         if !matches!(entry.path.symlink_metadata(), Err(ref e) if e.kind()==std::io::ErrorKind::NotFound)
         {
             return Err("系统未确认回收成功，请重新扫描");
@@ -494,7 +526,10 @@ pub fn run(home: &Path, entries: &[Entry], permanent: bool, cancel: &AtomicBool)
     if entries.is_empty() {
         return "未选择清理项目".into();
     }
-    if entries.iter().any(|e| !eligible(e, permanent)) {
+    if entries
+        .iter()
+        .any(|e| !eligible(e, permanent) || !selectable(home, e) || protects_runtime(&e.path))
+    {
         return "包含不可清理或仅可回收的项目，未执行清理".into();
     }
     if home.parent().is_none()
@@ -526,7 +561,7 @@ pub fn run(home: &Path, entries: &[Entry], permanent: bool, cancel: &AtomicBool)
     }
     let remaining = entries.len() - done - failed;
     let mut status = if permanent {
-        format!("已永久清理 {done} 项缓存")
+        format!("已永久删除 {done} 项")
     } else {
         format!("已移入回收站 {done} 项")
     };
@@ -773,6 +808,15 @@ mod tests {
                 .caches
                 .remove(0)
         }
+
+        fn item(&self, name: &str) -> Entry {
+            usage::scan(&self.0, &AtomicBool::new(false), |_| {})
+                .unwrap()
+                .children
+                .into_iter()
+                .find(|entry| entry.path == self.0.join(name))
+                .unwrap()
+        }
     }
     impl Drop for Temp {
         fn drop(&mut self) {
@@ -793,6 +837,175 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_files_and_complete_trees_can_be_deleted_independently() {
+        let home = Temp::new();
+        let flag = AtomicBool::new(false);
+        let tree = home.0.join("普通 目录");
+        let keep = home.0.join("keep");
+        fs::create_dir_all(tree.join("sub/empty")).unwrap();
+        fs::write(tree.join("sub/data"), b"nested").unwrap();
+        fs::write(home.0.join("file"), b"single").unwrap();
+        fs::write(&keep, b"unselected").unwrap();
+        let dir = home.item("普通 目录");
+        let file = home.item("file");
+        for entry in [&dir, &file] {
+            assert_eq!(entry.kind, CacheKind::None);
+            assert!(selectable(&home.0, entry));
+            assert!(can_purge(entry));
+            assert_eq!(
+                process(&home.0, entry, true, &AtomicBool::new(true)),
+                Err(CANCELLED)
+            );
+            assert!(entry.path.exists());
+        }
+        process(&home.0, &dir, true, &flag).unwrap();
+        assert!(!tree.exists());
+        assert!(file.path.exists());
+        process(&home.0, &file, true, &flag).unwrap();
+        assert!(!file.path.exists());
+        assert_eq!(fs::read(keep).unwrap(), b"unselected");
+    }
+
+    #[test]
+    fn recycle_is_one_operation_and_refusal_never_deletes() {
+        let home = Temp::new();
+        let flag = AtomicBool::new(false);
+        let tree = home.0.join("folder");
+        fs::create_dir_all(tree.join("child")).unwrap();
+        fs::write(tree.join("child/data"), b"nested").unwrap();
+        let entry = home.item("folder");
+        assert_eq!(
+            process_with(&home.0, &entry, false, &flag, |_| Err(FAILED)),
+            Err(FAILED)
+        );
+        assert_eq!(fs::read(tree.join("child/data")).unwrap(), b"nested");
+        let bin = home.0.join("test-bin");
+        process_with(&home.0, &entry, false, &flag, |path| {
+            assert_eq!(path, tree);
+            fs::rename(path, &bin).map_err(|_| FAILED)
+        })
+        .unwrap();
+        assert!(!tree.exists());
+        assert_eq!(fs::read(bin.join("child/data")).unwrap(), b"nested");
+    }
+
+    #[test]
+    fn nested_guards_apply_to_both_actions() {
+        let flag = AtomicBool::new(false);
+        for name in [
+            ".ssh",
+            ".GiT",
+            "venv",
+            "Cargo.toml",
+            "device.key",
+            "portable.flag",
+        ] {
+            let home = Temp::new();
+            let path = home.0.join("tree/nested").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"important").unwrap();
+            let entry = home.item("tree");
+            for permanent in [false, true] {
+                let result = process_with(&home.0, &entry, permanent, &flag, |_| {
+                    panic!("unverified recycle")
+                });
+                assert_eq!(result, Err(UNSAFE), "{name}");
+                assert!(path.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_or_renamed_nested_content_blocks_cleanup() {
+        let home = Temp::new();
+        let flag = AtomicBool::new(false);
+        let nested = home.0.join("tree/child");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("old"), b"data").unwrap();
+        let entry = home.item("tree");
+        let mut incomplete = entry.clone();
+        incomplete.errors = 1;
+        assert!(!selectable(&home.0, &incomplete));
+        assert_eq!(process(&home.0, &incomplete, true, &flag), Err(UNSUPPORTED));
+        fs::rename(nested.join("old"), nested.join("new")).unwrap();
+        assert_eq!(process(&home.0, &entry, true, &flag), Err(CHANGED));
+        assert_eq!(fs::read(nested.join("new")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn measured_folder_including_empty_subdirectories_matches_full_scan() {
+        let home = Temp::new();
+        let flag = AtomicBool::new(false);
+        let path = home.0.join("folder");
+        for i in 0..16 {
+            let child = path.join(i.to_string());
+            fs::create_dir_all(child.join("nested/empty")).unwrap();
+            fs::write(child.join("data"), b"same").unwrap();
+        }
+        let mut entry = usage::shallow(&home.0).unwrap().children.remove(0);
+        assert!(inspect_tree(&home.0, &entry, true, &flag).is_err());
+        entry.measure(&usage::scan(&path, &flag, |_| {}).unwrap());
+        assert_eq!(entry, home.item("folder"));
+        process(&home.0, &entry, true, &flag).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn enclosing_directory_cannot_bypass_application_and_build_guards() {
+        let home = Temp::new();
+        let flag = AtomicBool::new(false);
+        for (name, nested) in [(".local", "share"), ("bundle", "target")] {
+            let path = home.0.join(name).join(nested);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("data"), b"keep").unwrap();
+            let entry = home.item(name);
+            assert_eq!(process(&home.0, &entry, true, &flag), Err(UNSAFE));
+            assert_eq!(fs::read(path.join("data")).unwrap(), b"keep");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn denied_subdirectory_blocks_deletion_of_siblings() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = Temp::new();
+        let tree = home.0.join("tree");
+        let locked = tree.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("data"), b"keep").unwrap();
+        fs::write(tree.join("sibling"), b"keep").unwrap();
+        let saved = locked.metadata().unwrap().permissions();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        // A privileged test runner can still have write access to mode 0555.
+        if writable_directory(&locked).is_err() {
+            let entry = home.item("tree");
+            assert_eq!(
+                process(&home.0, &entry, true, &AtomicBool::new(false)),
+                Err(DENIED)
+            );
+            assert!(tree.join("sibling").exists());
+            assert!(locked.join("data").exists());
+        }
+        fs::set_permissions(locked, saved).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descendant_symlink_makes_entire_folder_unsafe() {
+        let home = Temp::new();
+        let flag = AtomicBool::new(false);
+        let tree = home.0.join("folder");
+        fs::create_dir(&tree).unwrap();
+        fs::write(home.0.join("keep"), b"safe").unwrap();
+        std::os::unix::fs::symlink(home.0.join("keep"), tree.join("link")).unwrap();
+        let entry = home.item("folder");
+        assert!(!selectable(&home.0, &entry));
+        assert!(process(&home.0, &entry, true, &flag).is_err());
+        assert!(tree.join("link").is_symlink());
+        assert_eq!(fs::read(home.0.join("keep")).unwrap(), b"safe");
+    }
+
+    #[test]
     fn changed_files_and_wrong_roots_are_refused() {
         let home = Temp::new();
         let other = Temp::new();
@@ -810,8 +1023,8 @@ mod tests {
             .unwrap()
             .largest
             .remove(0);
-        assert_eq!(process(&home.0, &file, true, &flag), Err(UNSUPPORTED));
         fs::write(&file.path, b"changed").unwrap();
+        assert_eq!(process(&home.0, &file, true, &flag), Err(CHANGED));
         assert_eq!(process(&home.0, &file, false, &flag), Err(CHANGED));
         assert_eq!(process(&home.0, &cache, true, &flag), Err(CHANGED));
         assert!(file.path.exists());
@@ -845,8 +1058,8 @@ mod tests {
             .caches
             .remove(0);
         assert_eq!(entry.files, 1);
-        assert!(inspect_cache(&entry, &flag).is_ok());
-        assert!(can_purge(&entry));
+        assert!(!selectable(&home.0, &entry));
+        assert!(inspect_tree(&home.0, &entry, true, &flag).is_err());
         entry.approximate = true;
         assert!(!can_purge(&entry));
         for permanent in [false, true] {
@@ -872,7 +1085,7 @@ mod tests {
         assert_eq!(process(&home.0, &scan(), true, &flag), Err(UNSUPPORTED));
         assert!(pic.exists());
         fs::rename(pic, cache.join("0123456789abcdef0123456789abcdef.png")).unwrap();
-        assert!(inspect_cache(&scan(), &flag).is_ok());
+        assert!(inspect_tree(&home.0, &scan(), true, &flag).is_ok());
     }
 
     #[test]
@@ -892,7 +1105,7 @@ mod tests {
         assert_eq!(entry.kind, CacheKind::CargoBuild);
         assert!(!can_purge(&entry));
         assert!(allowed_cache(&home.0, &entry));
-        assert!(inspect_cache(&entry, &flag).is_ok());
+        assert!(inspect_tree(&home.0, &entry, false, &flag).is_ok());
         assert_eq!(process(&home.0, &entry, true, &flag), Err(UNSUPPORTED));
         assert!(report.exists());
     }

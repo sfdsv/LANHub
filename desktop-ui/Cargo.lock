@@ -2761,6 +2761,7 @@ dependencies = [
  "lanhub-sftp",
  "libc",
  "objc2-foundation 0.3.2",
+ "rustix",
  "serde",
  "serde_json",
  "unicode-segmentation",

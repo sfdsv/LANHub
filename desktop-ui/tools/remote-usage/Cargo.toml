@@ -1,0 +1,17 @@
+[package]
+name = "lanhub-remote-usage"
+version = "0.5.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "usage-v1"
+path = "../../src/remote_usage.rs"
+
+[dependencies]
+rustix = { version = "1.1.7", features = ["fs", "process"] }
+
+[profile.release]
+strip = true

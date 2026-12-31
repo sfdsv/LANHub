@@ -19,7 +19,9 @@ mod input_share;
 mod input_windows;
 mod inspection;
 mod navigation;
+mod pagination;
 mod pairing;
+mod probe;
 mod publish;
 mod remote_space;
 mod setup;
@@ -81,9 +83,12 @@ type Reply = Box<dyn FnOnce(&mut Hub, Result<Value, String>, &mut Context<Hub>)>
 struct Confirm {
     title: String,
     message: String,
+    destructive: bool,
     accept: Choice,
 }
 struct Hub {
+    body_height: f32,
+    body_width: f32,
     root_focus: gpui::FocusHandle,
     focus_epoch: u64,
     client: bridge::Client,
@@ -94,6 +99,8 @@ struct Hub {
     page: usize,
     page_history: navigation::Trail<usize>,
     page_scroll: [gpui::ScrollHandle; NAV.len()],
+    pub(crate) device_anchor: usize,
+    pub(crate) device_scroll: gpui::ScrollHandle,
     tasks: task_view::TaskView,
     picking: bool,
     modal: &'static str,
@@ -132,8 +139,14 @@ impl Hub {
             weak.update(cx, |hub, cx| hub.allow_file_close(cx))
                 .unwrap_or(true)
         });
-        #[cfg(target_os = "macos")]
         cx.observe_window_activation(window, |hub, window, cx| {
+            if window.is_window_active() {
+                hub.refresh_nas_on_focus(cx);
+            }
+            if !window.is_window_active() && hub.analyzer.dismiss_menu() {
+                cx.notify();
+            }
+            #[cfg(target_os = "macos")]
             if window.is_window_active() {
                 hub.refresh_permissions(cx);
             }
@@ -141,6 +154,8 @@ impl Hub {
         .detach();
         window.focus(&root_focus, cx);
         let mut state = Self {
+            body_height: 0.,
+            body_width: 0.,
             root_focus,
             focus_epoch: 0,
             client,
@@ -151,6 +166,8 @@ impl Hub {
             page: 0,
             page_history: Default::default(),
             page_scroll: Default::default(),
+            device_anchor: 0,
+            device_scroll: Default::default(),
             tasks: Default::default(),
             picking: false,
             modal: "",
@@ -318,7 +335,12 @@ impl Hub {
         });
     }
     fn set(&mut self, key: &'static str, value: impl Into<String>, cx: &mut Context<Self>) {
-        let entity = cx.new(|cx| input::TextInput::new(value.into(), cx));
+        let hint = match key {
+            "search-ssh" => "搜索别名或托管地址",
+            "search-tasks" => "搜索设备、文件名或路径",
+            _ => "",
+        };
+        let entity = cx.new(|cx| input::TextInput::new(value.into(), cx).with_placeholder(hint));
         cx.observe(&entity, |_, _, cx| cx.notify()).detach();
         self.fields.insert(key, entity);
     }
@@ -337,6 +359,7 @@ impl Hub {
             .when_some(self.fields.get(key), |v, f| v.child(f.clone()))
     }
     fn begin(&mut self, name: &'static str, cx: &mut Context<Self>) {
+        self.analyzer.dismiss_menu();
         self.fields
             .retain(|&key, _| matches!(key, "search-ssh" | "search-tasks"));
         self.epoch += 1;
@@ -365,6 +388,7 @@ impl Hub {
         self.confirm_box = Some(Confirm {
             title: title.into(),
             message: message.into(),
+            destructive: false,
             accept: Box::new(cb),
         });
         cx.notify();
@@ -425,11 +449,25 @@ impl Hub {
                             .gap(px(8.))
                             .justify_end()
                             .child(button("back", "取消", cx, |h, _, _| h.confirm_box = None))
-                            .child(primary("yes", "确认", cx, |h, _, cx| {
-                                if let Some(q) = h.confirm_box.take() {
-                                    (q.accept)(h, cx)
-                                }
-                            })),
+                            .child(
+                                primary(
+                                    "yes",
+                                    if question.destructive {
+                                        "永久删除"
+                                    } else {
+                                        "确认"
+                                    },
+                                    cx,
+                                    |h, _, cx| {
+                                        if let Some(q) = h.confirm_box.take() {
+                                            (q.accept)(h, cx)
+                                        }
+                                    },
+                                )
+                                .when(question.destructive, |v| {
+                                    v.bg(rgb(0xb33129)).hover(|s| s.bg(rgb(0x96221b)))
+                                }),
+                            ),
                     ),
             )
         } else {
@@ -447,6 +485,7 @@ impl Hub {
                 "connections" => self.connection_details(),
                 "editor" => self.editor_dialog(cx),
                 "pairing" => self.pairing_dialog(cx),
+                "cleanhelp" => self.maintenance_status_details(cx),
                 "ssh" => self.ssh_dialog(cx),
                 "disk" => self.disk_dialog(cx),
                 "inspect" => self.inspection_panel(cx),
@@ -506,14 +545,45 @@ impl Render for Hub {
             self.focus_epoch = self.epoch;
             window.focus(&self.root_focus, cx);
         }
-        let narrow = window.viewport_size().width < px(820.);
+        let viewport = window.viewport_size();
+        let narrow = viewport.width < px(820.);
+        let padding = if narrow { 16. } else { 30. };
+        let frame_height = if client_decorations(window) {
+            TITLE_HEIGHT
+        } else {
+            0.
+        };
+        let compact = viewport.height < px(590.);
+        let top = if compact { 12. } else { 26. };
+        let heading = 36.;
+        let gap = if compact { 10. } else { 20. };
+        self.body_height = f32::from(viewport.height) - frame_height - top - heading - gap;
+        self.body_width = f32::from(viewport.width) - sidebar_width(narrow) - 2. * padding;
+        let footer = match self.page {
+            1 if self.nas_busy() => Some(self.nas_task_bar(cx)),
+            1 => Some(self.task_status_bar(cx)),
+            5 => self.remote_status_bar(cx),
+            _ => None,
+        };
+        if footer.is_some() {
+            self.body_height -= STATUS_HEIGHT;
+        }
+        let body = match self.page {
+            0 => self.devices(cx),
+            1 => self.transfers(cx),
+            2 => self.ssh_page(cx),
+            3 => self.disks_page(cx),
+            4 => self.analyzer_page(cx),
+            5 => self.files_page(cx),
+            _ => self.settings(cx),
+        };
         let header = row()
-            .h(px(36.))
-            .mb(px(20.))
+            .h(px(heading))
+            .mb(px(gap))
             .flex_shrink_0()
             .child(strong(NAV[self.page].1, 25.))
             .child(spacer())
-            .when((1..=5).contains(&self.page), |v| {
+            .when(self.page == 4, |v| {
                 v.child(button("setup", "权限与依赖", cx, |h, _, cx| {
                     h.open_setup(cx)
                 }))
@@ -523,14 +593,10 @@ impl Render for Hub {
                     h.edit_device(json!({}), cx)
                 }))
             });
-        let body = match self.page {
-            0 => self.devices(cx),
-            1 => self.transfers(cx),
-            2 => self.ssh_page(cx),
-            3 => self.disks_page(cx),
-            4 => self.analyzer_page(cx),
-            5 => self.files_page(cx),
-            _ => self.settings(cx),
+        let header = if self.page == 4 {
+            self.maintenance_header(header, cx)
+        } else {
+            header
         };
         let content = div()
             .id("window")
@@ -548,6 +614,11 @@ impl Render for Hub {
                 "Noto Sans CJK SC"
             })
             .on_any_mouse_down(cx.listener(Self::mouse_navigation))
+            .on_scroll(cx.listener(|h, _, _, cx| {
+                if h.analyzer.dismiss_menu() {
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(|h, event: &gpui::KeyDownEvent, window, cx| {
                 if !event.is_held
                     && !event.prefer_character_input
@@ -558,7 +629,10 @@ impl Render for Hub {
                 }
                 match event.keystroke.key.as_str() {
                     "escape"
-                        if !event.is_held && (h.confirm_box.is_some() || !h.modal.is_empty()) =>
+                        if !event.is_held
+                            && (h.analyzer.menu_open()
+                                || h.confirm_box.is_some()
+                                || !h.modal.is_empty()) =>
                     {
                         h.browse(gpui::NavigationDirection::Back, cx)
                     }
@@ -572,14 +646,14 @@ impl Render for Hub {
                     _ => (),
                 }
             }))
-            .child(self.sidebar(narrow, window.viewport_size().height < px(590.), cx))
+            .child(self.sidebar(narrow, compact, cx))
             .child(
                 column()
                     .min_w_0()
                     .flex_1()
                     .h_full()
-                    .pt(px(26.))
-                    .px(px(if narrow { 16. } else { 30. }))
+                    .pt(px(top))
+                    .px(px(padding))
                     .child(header)
                     .child(
                         column()
@@ -593,7 +667,12 @@ impl Render for Hub {
                             .flex_1()
                             .overflow_y_scroll()
                             .child(body.flex_shrink_0()),
-                    ),
+                    )
+                    .children(footer),
+            )
+            .when(
+                self.page == 4 && self.modal.is_empty() && self.confirm_box.is_none(),
+                |v| v.children(self.disk_menu(cx)),
             )
             .when(!self.modal.is_empty() || self.confirm_box.is_some(), |v| {
                 v.child(self.dialog(cx))
@@ -615,11 +694,7 @@ impl Render for Hub {
                 )
             });
         #[cfg(target_os = "linux")]
-        if matches!(
-            window.window_decorations(),
-            gpui::Decorations::Client { .. }
-        ) && !window.is_fullscreen()
-        {
+        if client_decorations(window) {
             return client_frame(content, window, cx).into_any_element();
         }
         content.into_any_element()

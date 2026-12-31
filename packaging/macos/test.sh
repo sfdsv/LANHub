@@ -7,6 +7,7 @@ bin="$app/Contents/MacOS"
 codesign --verify --strict --deep "$app"
 test -x "$bin/lanhub-kvm"
 test -s "$app/Contents/Resources/LAN-MOUSE-LICENSE.txt"
+cmp desktop-ui/GPUI-LICENSE.txt "$app/Contents/Resources/GPUI-LICENSE.txt"
 # GPUI silently uses NoopTextSystem without font-kit, even in a working window.
 features=$(cargo tree --locked --manifest-path desktop-ui/Cargo.toml -p gpui_platform_macos --depth 0 -f '{f}')
 case ",$features," in

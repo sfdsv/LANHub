@@ -4,6 +4,7 @@ use std::{
     cmp::{Ordering, Reverse},
     collections::{BinaryHeap, HashSet},
     ffi::{OsStr, OsString},
+    hash::{DefaultHasher, Hash, Hasher},
     io,
     path::{Component, Path, PathBuf},
     sync::{
@@ -15,10 +16,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod share;
+
 const CHILDREN: usize = 1024;
 const TOP: usize = 100;
 const MAX_DEPTH: usize = 192;
 pub(crate) const MAX_IDS: usize = 524_288;
+// The Windows directory listing has file IDs but no link count. Account
+// for every regular file there, without increasing the cleanup budget.
+const SCAN_IDS: usize = if cfg!(windows) { MAX_IDS * 2 } else { MAX_IDS };
 const INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -34,9 +40,11 @@ pub struct Progress {
     pub files: u64,
     pub dirs: u64,
     pub skipped: u64,
+    duplicates: u64,
     pub errors: u64,
     /// Files for which the scan could not guarantee hard-link deduplication.
     pub untracked: u64,
+    mark: u64,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -47,13 +55,16 @@ pub struct Entry {
     pub files: u64,
     pub dirs: u64,
     pub is_dir: bool,
+    pub skipped: u64,
     pub errors: u64,
     pub kind: CacheKind,
     pub approximate: bool,
     stamp: Stamp,
+    own: (u64, u64),
+    mark: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Hash)]
 struct Stamp {
     device: u64,
     inode: u64,
@@ -72,11 +83,52 @@ impl Entry {
     pub fn unchanged(&self) -> bool {
         self.stamp.inode != 0 && check_local(&self.path).is_ok() && platform::same(self)
     }
+
+    // A scan rooted at this directory counts descendants only. Keep the
+    // directory's own allocation when replacing a preview or a previous scan.
+    pub fn measure(&mut self, summary: &Summary) {
+        let p = summary.progress;
+        self.bytes = p.bytes.saturating_add(self.own.0);
+        self.apparent = p.apparent.saturating_add(self.own.1);
+        self.files = p.files;
+        self.dirs = p.dirs.saturating_add(1);
+        self.errors = p.errors;
+        self.skipped = p.skipped;
+        self.approximate = p.untracked > 0;
+        self.mark = p.mark;
+        #[cfg(windows)]
+        {
+            if (self.stamp.device, self.stamp.inode)
+                == (summary.root_stamp.device, summary.root_stamp.inode)
+            {
+                self.stamp = summary.root_stamp;
+            } else {
+                self.approximate = true;
+            }
+        }
+    }
+
+    pub fn matches_tree(&self, summary: &Summary) -> bool {
+        let p = summary.progress;
+        self.is_dir
+            && self.path == summary.root
+            && self.skipped == 0
+            && p.skipped == 0
+            && p.errors == 0
+            && p.untracked == 0
+            && self.files == p.files
+            && self.dirs == p.dirs.saturating_add(1)
+            && self.bytes == p.bytes.saturating_add(self.own.0)
+            && self.apparent == p.apparent.saturating_add(self.own.1)
+            && self.mark == p.mark
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Summary {
     pub root: PathBuf,
+    #[cfg(windows)]
+    root_stamp: Stamp,
     pub volume: Volume,
     pub progress: Progress,
     pub children: Vec<Entry>,
@@ -94,10 +146,13 @@ impl Ord for Entry {
             .then_with(|| self.files.cmp(&other.files))
             .then_with(|| self.dirs.cmp(&other.dirs))
             .then_with(|| self.is_dir.cmp(&other.is_dir))
+            .then_with(|| self.skipped.cmp(&other.skipped))
             .then_with(|| self.errors.cmp(&other.errors))
             .then_with(|| self.kind.cmp(&other.kind))
             .then_with(|| self.approximate.cmp(&other.approximate))
             .then_with(|| self.stamp.cmp(&other.stamp))
+            .then_with(|| self.own.cmp(&other.own))
+            .then_with(|| self.mark.cmp(&other.mark))
     }
 }
 
@@ -167,6 +222,12 @@ pub fn check_local(path: &Path) -> io::Result<()> {
     platform::check(path)
 }
 
+#[cfg(windows)]
+pub(crate) fn directory_identity(path: &Path) -> io::Result<(u64, u64)> {
+    check_local(path)?;
+    platform::identity(path)
+}
+
 pub fn volume(path: &Path) -> io::Result<Volume> {
     check_local(path)?;
     platform::volume(path)
@@ -176,12 +237,17 @@ pub fn volume(path: &Path) -> io::Result<Volume> {
 /// Includes network mounts which may block in a filesystem driver.
 pub fn mounted_volume(path: &Path) -> io::Result<Volume> {
     absolute(path)?;
+    #[cfg(target_os = "macos")]
+    return platform::mounted_volume(path);
+    #[cfg(not(target_os = "macos"))]
     platform::volume(path)
 }
 
 struct Item {
     name: OsString,
     dir: bool,
+    #[cfg(windows)]
+    sparse: bool,
     bytes: u64,
     apparent: u64,
     key: Option<u64>,
@@ -252,6 +318,7 @@ struct Frame {
     cargo_tag: bool,
     protected: bool,
     stamp: Stamp,
+    own: (u64, u64),
 }
 
 impl Frame {
@@ -261,6 +328,7 @@ impl Frame {
         before: Progress,
         protected: bool,
         stamp: Stamp,
+        own: (u64, u64),
     ) -> Self {
         // NTFS may retain an older directory timestamp in its parent's
         // enumeration cache. Use the opened directory's own file record.
@@ -281,6 +349,7 @@ impl Frame {
             cargo_tag: false,
             protected,
             stamp,
+            own,
         }
     }
 
@@ -330,6 +399,14 @@ fn interrupted() -> io::Error {
 }
 
 impl Progress {
+    // Sum per-item metadata hashes so traversal order and reader handoffs do
+    // not matter. Directory stamps come from the opened cursor on Windows.
+    fn record(&mut self, item: &Item, stamp: Stamp) {
+        let mut hasher = DefaultHasher::new();
+        (&item.name, stamp, item.dir, item.bytes, item.apparent).hash(&mut hasher);
+        self.mark = self.mark.wrapping_add(hasher.finish());
+    }
+
     fn add(&mut self, p: Self) {
         self.bytes = self.bytes.saturating_add(p.bytes);
         self.apparent = self.apparent.saturating_add(p.apparent);
@@ -338,6 +415,7 @@ impl Progress {
         self.skipped += p.skipped;
         self.errors += p.errors;
         self.untracked += p.untracked;
+        self.mark = self.mark.wrapping_add(p.mark);
     }
 }
 
@@ -358,14 +436,16 @@ impl Tally {
     }
 }
 
-// Only the root cursor and hard-link identities are shared. Each worker
+// Readers share the root cursor and hard-link identities. Each worker
 // streams a subtree depth first and keeps its own bounded heaps and counters.
 const SHARDS: usize = 32;
 struct Walk {
     root: PathBuf,
+    #[cfg(windows)]
+    root_stamp: Stamp,
     volume: Volume,
     tree: platform::Tree,
-    cursor: Mutex<platform::Cursor>,
+    cursor: Mutex<Option<platform::Cursor>>,
     ids: [Mutex<HashSet<u64>>; SHARDS],
 }
 
@@ -374,19 +454,34 @@ enum Event {
     Directory(Entry),
 }
 
+type Inspect<'a> = dyn Fn(&Path, &OsStr, bool, u64) -> io::Result<()> + Sync + 'a;
+
 impl Walk {
     fn new(path: &Path) -> io::Result<Self> {
         let volume = volume(path)?;
         let root: PathBuf = path.components().collect();
         let tree = platform::Tree::new(&root)?;
-        let cursor = Mutex::new(tree.open(&root)?);
+        let cursor = tree.open(&root)?;
         Ok(Self {
             root,
+            #[cfg(windows)]
+            root_stamp: cursor.stamp,
             volume,
             tree,
-            cursor,
+            cursor: Mutex::new(Some(cursor)),
             ids: Default::default(),
         })
+    }
+
+    // Once readers start accepting subtrees we must never reopen the root
+    // stream, even if another process appends entries after EOF.
+    fn next_root(&self) -> Next {
+        let mut root = self.cursor.lock().unwrap();
+        let next = root.as_mut().map_or(Next::End, platform::Cursor::next);
+        if matches!(next, Next::End) {
+            *root = None;
+        }
+        next
     }
 
     fn duplicate(&self, id: u64, progress: &mut Progress) -> bool {
@@ -398,7 +493,7 @@ impl Walk {
         // filtering known IDs without allocating memory for unseen ones.
         let index = id.wrapping_mul(0x9e3779b97f4a7c15) >> (64 - SHARDS.ilog2());
         let mut ids = self.ids[index as usize].lock().unwrap();
-        if ids.len() < MAX_IDS / SHARDS {
+        if ids.len() < SCAN_IDS / SHARDS {
             !ids.insert(id)
         } else if ids.contains(&id) {
             true
@@ -411,6 +506,8 @@ impl Walk {
     fn finish(self, tally: Tally) -> Summary {
         let mut summary = Summary {
             root: self.root,
+            #[cfg(windows)]
+            root_stamp: self.root_stamp,
             volume: self.volume,
             progress: tally.progress,
             omitted: tally.children.count.saturating_sub(CHILDREN as u64),
@@ -437,13 +534,14 @@ impl Walk {
         &self,
         cancel: &AtomicBool,
         worker: Option<(usize, &SyncSender<Event>)>,
+        mut sharing: Option<share::Reader>,
+        inspect: Option<&Inspect<'_>>,
     ) -> io::Result<Tally> {
         let mut tally = Tally::default();
         let mut now = Progress::default();
         let mut dir = self.root.clone();
         let protected_root = dir.iter().any(environment);
         let mut stack = Vec::<Frame>::new();
-        let mut duplicates = 0;
         let mut next_report = Instant::now() + INTERVAL;
         loop {
             if cancel.load(Relaxed) {
@@ -455,7 +553,7 @@ impl Walk {
                 tx.send(Event::Snapshot(
                     index,
                     Progress {
-                        skipped: now.skipped + duplicates,
+                        skipped: now.skipped + now.duplicates,
                         ..now
                     },
                 ))
@@ -463,7 +561,8 @@ impl Walk {
                 next_report = Instant::now() + INTERVAL;
             }
             let next = match stack.last_mut() {
-                None => self.cursor.lock().unwrap().next(),
+                None if sharing.as_ref().is_some_and(|r| r.depth != 0) => Next::End,
+                None => self.next_root(),
                 Some(frame) => frame.cursor.next(),
             };
             let item = match next {
@@ -476,16 +575,28 @@ impl Walk {
                     continue;
                 }
                 Next::End => {
-                    let Some(frame) = stack.pop() else { break };
+                    let Some(frame) = stack.pop() else {
+                        if let Some(reader) = &mut sharing
+                            && let Some(frame) = reader.take(&mut dir, now)
+                        {
+                            stack.push(frame);
+                            continue;
+                        }
+                        break;
+                    };
                     let kind = frame.kind(&dir, now);
                     if stack.is_empty() || kind != CacheKind::None {
                         let entry = Entry {
                             path: dir.clone(),
                             is_dir: true,
                             errors: now.errors - frame.before.errors,
+                            skipped: (now.skipped - frame.before.skipped)
+                                + (now.duplicates - frame.before.duplicates),
                             kind,
                             approximate: now.untracked != frame.before.untracked,
                             stamp: frame.stamp,
+                            own: frame.own,
+                            mark: now.mark.wrapping_sub(frame.before.mark),
                             bytes: now.bytes - frame.before.bytes,
                             apparent: now.apparent - frame.before.apparent,
                             files: now.files - frame.before.files,
@@ -497,8 +608,14 @@ impl Walk {
                         if stack.is_empty()
                             && let Some((_, tx)) = worker
                         {
-                            tx.send(Event::Directory(entry))
-                                .map_err(|_| interrupted())?;
+                            let entry = match &mut sharing {
+                                Some(reader) => reader.finish(entry),
+                                None => Some(entry),
+                            };
+                            if let Some(entry) = entry {
+                                tx.send(Event::Directory(entry))
+                                    .map_err(|_| interrupted())?;
+                            }
                         }
                     }
                     dir.pop();
@@ -506,11 +623,25 @@ impl Walk {
                 }
                 Next::Item(item) => item,
             };
+            #[cfg(windows)]
+            let item = if item.sparse {
+                let mut item = item;
+                match platform::sparse_bytes(&dir.join(&item.name), item.stamp) {
+                    Ok(n) => item.bytes = n,
+                    Err(_) => now.errors += 1,
+                }
+                item
+            } else {
+                item
+            };
+            if let Some(inspect) = inspect {
+                inspect(&dir, &item.name, item.dir, item.bytes)?;
+            }
             if let Some(frame) = stack.last_mut() {
                 frame.inspect(&item);
             }
             if item.key.is_some_and(|id| self.duplicate(id, &mut now)) {
-                duplicates += 1;
+                now.duplicates += 1;
                 continue;
             }
             if item.dir && worker.is_none() {
@@ -518,11 +649,14 @@ impl Walk {
                 tally.children.insert(Entry {
                     path: dir.join(item.name),
                     stamp: item.stamp,
+                    own: (item.bytes, item.apparent),
+                    mark: 0,
                     bytes: 0,
                     apparent: 0,
                     files: 0,
                     dirs: 1,
                     is_dir: true,
+                    skipped: 0,
                     errors: 0,
                     kind: CacheKind::None,
                     approximate: false,
@@ -534,16 +668,36 @@ impl Walk {
             now.apparent = now.apparent.saturating_add(item.apparent);
             if item.dir {
                 now.dirs += 1;
-                if stack.len() + 1 >= MAX_DEPTH {
+                if sharing.as_ref().map_or(0, |s| s.depth) + stack.len() + 1 >= MAX_DEPTH {
                     now.skipped += 1;
                     continue;
                 }
                 let protected =
                     stack.last().map_or(protected_root, |f| f.protected) || environment(&item.name);
-                dir.push(item.name);
+                dir.push(&item.name);
                 match self.tree.open(&dir) {
                     Ok(cursor) => {
-                        stack.push(Frame::new(cursor, &dir, before, protected, item.stamp))
+                        let mut frame = Frame::new(
+                            cursor,
+                            &dir,
+                            before,
+                            protected,
+                            item.stamp,
+                            (item.bytes, item.apparent),
+                        );
+                        now.record(&item, frame.stamp);
+                        // The mark includes descendants only. A checked scan
+                        // rooted at this directory never visits its own name.
+                        frame.before.mark = now.mark;
+                        let frame = match &mut sharing {
+                            Some(reader) => reader.offer(&dir, &stack, frame),
+                            None => Some(frame),
+                        };
+                        if let Some(frame) = frame {
+                            stack.push(frame)
+                        } else {
+                            dir.pop();
+                        }
                     }
                     Err(_) => {
                         now.errors += 1;
@@ -551,16 +705,20 @@ impl Walk {
                     }
                 }
             } else {
+                now.record(&item, item.stamp);
                 now.files += 1;
                 if stack.is_empty() || tally.largest.accepts(item.bytes, item.apparent) {
                     let entry = Entry {
                         path: dir.join(item.name),
                         stamp: item.stamp,
+                        own: (0, 0),
+                        mark: 0,
                         bytes: item.bytes,
                         apparent: item.apparent,
                         files: 1,
                         dirs: 0,
                         is_dir: false,
+                        skipped: 0,
                         errors: 0,
                         kind: CacheKind::None,
                         approximate: false,
@@ -572,7 +730,7 @@ impl Walk {
                 }
             }
         }
-        now.skipped += duplicates;
+        now.skipped += now.duplicates;
         if let Some((index, tx)) = worker {
             let _ = tx.send(Event::Snapshot(index, now));
         }
@@ -594,7 +752,7 @@ pub fn shallow_cancel(path: &Path, cancel: &AtomicBool) -> io::Result<Summary> {
         return Err(interrupted());
     }
     let walk = Walk::new(path)?;
-    let tally = walk.read(cancel, None)?;
+    let tally = walk.read(cancel, None, None, None)?;
     Ok(walk.finish(tally))
 }
 
@@ -604,8 +762,29 @@ pub fn shallow_cancel(path: &Path, cancel: &AtomicBool) -> io::Result<Summary> {
 pub fn scan_layered(
     path: &Path,
     cancel: &AtomicBool,
+    report: impl FnMut(Progress),
+    layer: impl FnMut(Entry),
+) -> io::Result<Summary> {
+    scan_inner(path, cancel, report, layer, None)
+}
+
+/// Recheck every descendant before cleanup, including duplicate names
+/// for a hard-linked file that accounting would otherwise omit. The last
+/// argument is allocated bytes from the same metadata read as the scan.
+pub fn scan_checked(
+    path: &Path,
+    cancel: &AtomicBool,
+    inspect: &Inspect<'_>,
+) -> io::Result<Summary> {
+    scan_inner(path, cancel, |_| {}, |_| {}, Some(inspect))
+}
+
+fn scan_inner(
+    path: &Path,
+    cancel: &AtomicBool,
     mut report: impl FnMut(Progress),
     mut layer: impl FnMut(Entry),
+    inspect: Option<&Inspect<'_>>,
 ) -> io::Result<Summary> {
     if cancel.load(Relaxed) {
         return Err(interrupted());
@@ -615,13 +794,17 @@ pub fn scan_layered(
     if cancel.load(Relaxed) {
         return Err(interrupted());
     }
+    #[cfg(target_os = "linux")]
+    let limit = platform::reader_limit();
+    #[cfg(not(target_os = "linux"))]
+    let limit = if cfg!(windows) { 8 } else { 4 };
     let workers =
-        thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1).clamp(1, 4));
+        thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1).clamp(1, limit));
     let tally = thread::scope(|scope| -> io::Result<Tally> {
         let walk = &walk;
         let (tx, rx) = sync_channel(32);
         let mut readers = Vec::new();
-        for index in 0..workers {
+        for (index, sharing) in share::readers(workers).enumerate() {
             let tx = tx.clone();
             readers.push(
                 thread::Builder::new()
@@ -629,7 +812,7 @@ pub fn scan_layered(
                     .spawn_scoped(scope, move || {
                         #[cfg(windows)]
                         platform::background();
-                        walk.read(cancel, Some((index, &tx)))
+                        walk.read(cancel, Some((index, &tx)), sharing, inspect)
                     })?,
             );
         }
@@ -683,51 +866,33 @@ pub fn scan(path: &Path, cancel: &AtomicBool, report: impl FnMut(Progress)) -> i
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
+    use rustix::fs::{self as unix, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags};
     use std::{
         collections::HashMap,
-        ffi::{CString, c_char, c_long},
         fs::{self, File},
-        os::{
-            fd::{AsRawFd, FromRawFd},
-            unix::{
-                ffi::{OsStrExt, OsStringExt},
-                fs::MetadataExt,
-            },
+        os::unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::MetadataExt,
         },
     };
 
-    // Linux x86_64 and aarch64 statvfs layout (glibc). Only the leading
-    // block fields are consumed. Reserve the rest of the ABI's 112 bytes.
-    #[repr(C)]
-    #[derive(Default)]
-    struct StatFs {
-        bsize: u64,
-        frsize: u64,
-        blocks: u64,
-        bfree: u64,
-        bavail: u64,
-        rest: [u64; 9],
-    }
-    unsafe extern "C" {
-        fn statvfs(path: *const c_char, out: *mut StatFs) -> i32;
-        fn syscall(number: c_long, ...) -> c_long;
+    pub(super) fn reader_limit() -> usize {
+        use rustix::process::{Resource, getrlimit};
+        // One open directory per stack frame. Reserve descriptors for the UI.
+        let fds = getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX);
+        (fds.saturating_sub(128) / MAX_DEPTH as u64).clamp(1, 8) as usize
     }
 
     pub(super) fn volume(path: &Path) -> io::Result<Volume> {
-        let path = CString::new(path.as_os_str().as_bytes())?;
-        let mut info = StatFs::default();
-        // SAFETY: The string and aligned output object outlive statvfs.
-        if unsafe { statvfs(path.as_ptr(), &mut info) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let unit = if info.frsize == 0 {
-            info.bsize
+        let info = unix::statvfs(path)?;
+        let unit = if info.f_frsize == 0 {
+            info.f_bsize
         } else {
-            info.frsize
+            info.f_frsize
         };
         Ok(Volume {
-            total: unit.saturating_mul(info.blocks),
-            available: unit.saturating_mul(info.bavail),
+            total: unit.saturating_mul(info.f_blocks),
+            available: unit.saturating_mul(info.f_bavail),
         })
     }
 
@@ -849,33 +1014,7 @@ mod platform {
 
     // openat2 pins each cursor below the selected root. Even a replaced
     // component or a newly created bind mount cannot redirect traversal.
-    fn directory(parent: i32, name: &Path, beneath: bool) -> io::Result<File> {
-        const SYS_OPENAT2: c_long = 437;
-        const O_CLOEXEC: u64 = 0o2000000;
-        const O_DIRECTORY: u64 = 0o200000;
-        const NO_SYMLINKS: u64 = 4;
-        const NO_XDEV: u64 = 1;
-        const BENEATH: u64 = 8;
-        let name = CString::new(name.as_os_str().as_bytes())?;
-        let resolve = NO_SYMLINKS | if beneath { NO_XDEV | BENEATH } else { 0 };
-        let how = [O_CLOEXEC | O_DIRECTORY, 0, resolve];
-        // SAFETY: open_how is three native-endian u64 fields. Both pointer
-        // arguments remain valid throughout the kernel call.
-        let fd = unsafe {
-            syscall(
-                SYS_OPENAT2,
-                parent,
-                name.as_ptr(),
-                how.as_ptr(),
-                std::mem::size_of_val(&how),
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: Successful openat2 returns a new, exclusively owned fd.
-        Ok(unsafe { File::from_raw_fd(fd as i32) })
-    }
+    const DIRECTORY: OFlags = OFlags::CLOEXEC.union(OFlags::DIRECTORY);
 
     pub(super) struct Tree {
         root: PathBuf,
@@ -887,7 +1026,13 @@ mod platform {
     impl Tree {
         pub(super) fn new(path: &Path) -> io::Result<Self> {
             let boundaries = mounts(path)?;
-            let handle = directory(-100, path, false)?;
+            let handle = File::from(unix::openat2(
+                unix::CWD,
+                path,
+                DIRECTORY,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS,
+            )?);
             let device = handle.metadata()?.dev();
             Ok(Self {
                 root: path.to_owned(),
@@ -901,16 +1046,19 @@ mod platform {
             let relative = path
                 .strip_prefix(&self.root)
                 .map_err(|_| invalid("路径超出扫描根目录"))?;
-            let child;
-            let file = if relative.as_os_str().is_empty() {
-                &self.handle
+            // The root handle is only used as a base for openat2. Give the
+            // reader ownership of each new fd, without reopening via procfs.
+            let entries = if relative.as_os_str().is_empty() {
+                Dir::new(self.handle.try_clone()?)?
             } else {
-                child = directory(self.handle.as_raw_fd(), relative, true)?;
-                &child
+                Dir::new(unix::openat2(
+                    &self.handle,
+                    relative,
+                    DIRECTORY,
+                    Mode::empty(),
+                    ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV | ResolveFlags::BENEATH,
+                )?)?
             };
-            // read_dir takes its own descriptor before the temporary handle
-            // closes. DirEntry::metadata uses fstatat with AT_SYMLINK_NOFOLLOW.
-            let entries = fs::read_dir(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
             Ok(Cursor {
                 entries,
                 device: self.device,
@@ -920,38 +1068,58 @@ mod platform {
     }
 
     pub(super) struct Cursor {
-        entries: fs::ReadDir,
+        entries: Dir,
         device: u64,
         excluded: Option<HashSet<OsString>>,
     }
     impl Cursor {
         pub(super) fn next(&mut self) -> Next {
-            let entry = match self.entries.next() {
-                None => return Next::End,
-                Some(Err(_)) => return Next::Error,
-                Some(Ok(entry)) => entry,
+            let entry = loop {
+                match self.entries.next() {
+                    None => return Next::End,
+                    Some(Err(_)) => return Next::Error,
+                    Some(Ok(entry)) if matches!(entry.file_name().to_bytes(), b"." | b"..") => {
+                        continue;
+                    }
+                    Some(Ok(entry)) => break entry,
+                }
             };
-            let name = entry.file_name();
-            if self
-                .excluded
-                .as_ref()
-                .is_some_and(|set| set.contains(&name))
+            let name = OsStr::from_bytes(entry.file_name().to_bytes());
+            if !matches!(
+                entry.file_type(),
+                FileType::RegularFile | FileType::Directory | FileType::Unknown
+            ) || self.excluded.as_ref().is_some_and(|set| set.contains(name))
             {
                 return Next::Skip;
             }
-            let Ok(metadata) = entry.metadata() else {
+            let Ok(meta) = self.entries.fd().and_then(|dir| {
+                unix::statat(
+                    dir,
+                    entry.file_name(),
+                    AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT,
+                )
+            }) else {
                 return Next::Error;
             };
-            if metadata.dev() != self.device || !(metadata.is_dir() || metadata.is_file()) {
+            if meta.st_dev != self.device {
                 return Next::Skip;
             }
+            let dir = match FileType::from_raw_mode(meta.st_mode) {
+                FileType::Directory => true,
+                FileType::RegularFile => false,
+                _ => return Next::Skip,
+            };
             Next::Item(Item {
-                name,
-                stamp: stamp(&metadata),
-                dir: metadata.is_dir(),
-                bytes: metadata.blocks().saturating_mul(512),
-                apparent: metadata.len(),
-                key: (metadata.is_file() && metadata.nlink() > 1).then(|| metadata.ino()),
+                name: name.to_owned(),
+                stamp: Stamp {
+                    device: meta.st_dev,
+                    inode: meta.st_ino,
+                    modified: [meta.st_ctime as u64, meta.st_ctime_nsec],
+                },
+                dir,
+                bytes: (meta.st_blocks as u64).saturating_mul(512),
+                apparent: meta.st_size as u64,
+                key: (!dir && meta.st_nlink > 1).then_some(meta.st_ino),
             })
         }
     }
@@ -968,11 +1136,6 @@ mod platform {
         assert!(list[Path::new("/home/u")].contains(OsStr::new("attached")));
         assert!(list[Path::new("/home/u")].contains(OsStr::new("net drive")));
     }
-}
-
-#[cfg(windows)]
-pub(crate) fn cleanup_file_id(path: &Path) -> io::Result<u64> {
-    platform::file_id(path)
 }
 
 #[cfg(windows)]
@@ -1086,26 +1249,63 @@ mod platform {
             fn GetCurrentThread() -> *mut c_void;
             fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
         }
-        // SAFETY: THREAD_MODE_BACKGROUND_BEGIN affects only this thread.
-        // It terminates when this scan ends.
+        // Keep CPU priority below the UI without assigning every directory
+        // query the lowest I/O priority on a busy system drive.
+        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+        // SAFETY: This thread is owned by the current scan.
         unsafe {
-            SetThreadPriority(GetCurrentThread(), 0x00010000);
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
     }
 
-    fn attributes(path: &Path) -> io::Result<[u32; 13]> {
-        let file = OpenOptions::new()
+    pub(super) fn identity(path: &Path) -> io::Result<(u64, u64)> {
+        let fields = attributes(path)?;
+        let id = stamp(&fields);
+        if fields[0] & (REPARSE_POINT | OFFLINE) != 0 || fields[0] & 0x10 == 0 || id.inode == 0 {
+            return Err(invalid("不是本地目录"));
+        }
+        Ok((id.device, id.inode))
+    }
+
+    fn metadata_handle(path: &Path) -> io::Result<File> {
+        OpenOptions::new()
             .access_mode(0x80)
             .custom_flags(0x02000000 | 0x00200000)
-            .open(path)?;
-        info(&file)
+            .open(path)
+    }
+
+    fn attributes(path: &Path) -> io::Result<[u32; 13]> {
+        info(&metadata_handle(path)?)
+    }
+
+    // NTFS enumeration can return zero allocation for nonempty sparse
+    // files. Query only those entries, keeping ordinary reads batched.
+    pub(super) fn sparse_bytes(path: &Path, expected: Stamp) -> io::Result<u64> {
+        let file = metadata_handle(path)?;
+        let fields = info(&file)?;
+        if fields[0] & (REPARSE_POINT | OFFLINE | 0x10) != 0 || stamp(&fields) != expected {
+            return Err(invalid("文件已变化"));
+        }
+        const FILE_COMPRESSION_INFO: i32 = 8;
+        let mut data = [0u64; 2];
+        // SAFETY: file stays open and the aligned buffer covers the entire
+        // 16-byte FILE_COMPRESSION_INFO. Its first member is a LARGE_INTEGER.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FILE_COMPRESSION_INFO,
+                data.as_mut_ptr().cast(),
+                std::mem::size_of_val(&data) as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(data[0])
     }
 
     fn high_low(hi: u32, lo: u32) -> u64 {
         (hi as u64) << 32 | lo as u64
-    }
-    pub(super) fn file_id(path: &Path) -> io::Result<u64> {
-        Ok(stamp(&attributes(path)?).inode)
     }
     fn stamp(fields: &[u32; 13]) -> Stamp {
         Stamp {
@@ -1213,9 +1413,10 @@ mod platform {
                 let attrs = fields[7] as u32;
                 let len = (fields[7] >> 32) as usize;
                 let remaining = fields.len() * 8;
-                if (next != 0 && (next % 8 != 0 || next < HEADER || next > remaining - HEADER))
+                if (next != 0
+                    && (!next.is_multiple_of(8) || next < HEADER || next > remaining - HEADER))
                     || len < 2
-                    || len % 2 != 0
+                    || !len.is_multiple_of(2)
                     || len > remaining - HEADER
                     || (next != 0 && len > next - HEADER)
                 {
@@ -1240,6 +1441,7 @@ mod platform {
                 let key = fields[12];
                 return Next::Item(Item {
                     name: OsString::from_wide(chars),
+                    sparse: !dir && attrs & 0x200 != 0 && fields[5] > 0,
                     stamp: Stamp {
                         device: self.stamp.device,
                         inode: key,
@@ -1293,7 +1495,9 @@ mod tests {
         let temp = Temp::new();
         fs::write(temp.0.join("item"), vec![1; 8192]).unwrap();
         let walk = Walk::new(&temp.0).unwrap();
-        let mut tally = walk.read(&AtomicBool::new(false), None).unwrap();
+        let mut tally = walk
+            .read(&AtomicBool::new(false), None, None, None)
+            .unwrap();
         let mut progress = Progress::default();
         assert!(!walk.duplicate(0, &mut progress));
         let id = u64::MAX;
@@ -1301,7 +1505,7 @@ mod tests {
         walk.ids[index as usize]
             .lock()
             .unwrap()
-            .extend(1..=(MAX_IDS / SHARDS) as u64);
+            .extend(1..=(SCAN_IDS / SHARDS) as u64);
         assert!(!walk.duplicate(id, &mut progress));
         assert_eq!(progress.untracked, 2);
         tally.progress.add(progress);
@@ -1486,6 +1690,85 @@ mod tests {
         assert_eq!(data.children.len(), CHILDREN);
         assert_eq!(data.largest.len(), TOP);
         assert_eq!(data.children[0].path, temp.0.join("final"));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn one_large_branch_reports_one_complete_layer() {
+        #[cfg(target_os = "linux")]
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let temp = Temp::new();
+        #[cfg(target_os = "linux")]
+        let branch = temp.0.join(OsStr::from_bytes(b"tree-\xff"));
+        #[cfg(windows)]
+        let branch = temp.0.join("用户目录");
+        for index in 0..64 {
+            let dir = branch.join(index.to_string()).join("inner");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("item"), b"data").unwrap();
+        }
+        fs::hard_link(branch.join("0/inner/item"), branch.join("63/alias")).unwrap();
+        #[cfg(target_os = "linux")]
+        symlink(&branch, branch.join("1/loop")).unwrap();
+        for dir in ["2/inner/__pycache__", "3/.venv/__pycache__"] {
+            let path = branch.join(dir);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("module.pyc"), vec![1; 8192]).unwrap();
+        }
+
+        let mut layers = Vec::new();
+        let data = scan_layered(
+            &temp.0,
+            &AtomicBool::new(false),
+            |_| {},
+            |entry| layers.push(entry),
+        )
+        .unwrap();
+        let p = data.progress;
+        assert_eq!((p.files, p.dirs, p.errors), (66, 132, 0));
+        assert_eq!(p.skipped, 1 + u64::from(cfg!(target_os = "linux")));
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers, data.children);
+        let entry = &layers[0];
+        assert_eq!(entry.path, branch);
+        assert!(entry.unchanged());
+        assert_eq!(
+            (entry.files, entry.dirs, entry.bytes, entry.apparent),
+            (p.files, p.dirs, p.bytes, p.apparent)
+        );
+        assert_eq!(data.caches.len(), 1);
+        assert_eq!(data.caches[0].path, branch.join("2/inner/__pycache__"));
+    }
+
+    #[test]
+    fn checked_rescan_matches_shared_workers_and_detects_deep_replacements() {
+        let temp = Temp::new();
+        let root = temp.0.join("one");
+        for idx in 0..80 {
+            let sub = root.join(idx.to_string()).join("nested");
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("data"), b"before").unwrap();
+        }
+        let entry = temp.scan().children.remove(0);
+        let cancel = AtomicBool::new(false);
+        let rescan = || scan_checked(&root, &cancel, &|_, _, _, _| Ok(())).unwrap();
+        assert!(entry.matches_tree(&rescan()));
+        let path = root.join("17/nested/data");
+        fs::rename(&path, temp.0.join("outside")).unwrap();
+        fs::write(&path, b"after!").unwrap();
+        let changed = rescan();
+        assert_eq!(entry.files, changed.progress.files);
+        assert!(!entry.matches_tree(&changed));
+    }
+
+    #[test]
+    fn root_cursor_stays_exhausted_while_workers_finish_subtrees() {
+        let temp = Temp::new();
+        let walk = Walk::new(&temp.0).unwrap();
+        assert!(matches!(walk.next_root(), Next::End));
+        fs::write(temp.0.join("new"), b"data").unwrap();
+        assert!(walk.cursor.lock().unwrap().is_none());
+        assert!(matches!(walk.next_root(), Next::End));
     }
 
     #[cfg(unix)]

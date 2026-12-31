@@ -40,13 +40,20 @@ pub struct Sites {
 
 impl Site {
     fn fields(self) -> [(&'static str, String); 5] {
+        // The on-disk format stores the resolved name. Keep a matching
+        // default automatic when the host or account is edited later.
+        let name = if self.name == default_name(&self.protocol, &self.host, &self.user) {
+            String::new()
+        } else {
+            self.name
+        };
         let port = if self.port == 0 {
             String::new()
         } else {
             self.port.to_string()
         };
         [
-            ("site-name", self.name),
+            ("site-name", name),
             ("site-host", self.host),
             ("site-port", port),
             ("site-user", self.user),
@@ -243,6 +250,22 @@ fn persist_locked(root: &Path, expected: &[Site], body: &[u8]) -> Result<()> {
     saved.context("站点保存失败，请检查目录权限和可用空间")
 }
 
+fn normalized_host(host: &str) -> &str {
+    let host = host.trim();
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .filter(|s| s.parse::<std::net::Ipv6Addr>().is_ok())
+        .unwrap_or(host)
+}
+
+fn default_name(protocol: &str, host: &str, user: &str) -> String {
+    match (protocol, user) {
+        ("sftp", "") => host.to_owned(),
+        (_, "") => format!("{host} (anonymous)"),
+        _ => format!("{host} ({user})"),
+    }
+}
+
 fn make_site(
     name: String,
     protocol: &str,
@@ -251,12 +274,8 @@ fn make_site(
     user: String,
     folder: String,
 ) -> Result<Site> {
-    let host = host.trim();
-    let host = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .filter(|s| s.parse::<std::net::Ipv6Addr>().is_ok())
-        .unwrap_or(host);
+    let host = normalized_host(&host);
+    let user = user.trim();
     let ssh = protocol == "sftp";
     let folder = folder.trim();
     let port = if port.trim().is_empty() {
@@ -270,15 +289,14 @@ fn make_site(
     };
     let site = Site {
         name: if name.trim().is_empty() {
-            host
+            default_name(protocol, host, user)
         } else {
-            name.trim()
-        }
-        .to_owned(),
+            name.trim().to_owned()
+        },
         protocol: protocol.into(),
         host: host.to_owned(),
         port,
-        user: user.trim().to_owned(),
+        user: user.to_owned(),
         folder: if !folder.is_empty() {
             folder
         } else if ssh {
@@ -319,6 +337,7 @@ impl Hub {
         }
         self.sites.busy = true;
         self.sites.error.clear();
+        self.check_file_tools(cx);
         let load = cx.background_spawn(async { read_sites(&profile()?) });
         cx.spawn(async move |this, cx| {
             let result = load.await;
@@ -329,7 +348,6 @@ impl Hub {
                     Err(e) => {
                         h.sites.items.clear();
                         h.sites.error = e.to_string();
-                        h.note = e.to_string();
                     }
                 }
                 cx.notify();
@@ -440,6 +458,30 @@ impl Hub {
         }
     }
 
+    fn site_user(&self, cx: &App) -> String {
+        if self.sites.protocol == "sftp" || !self.sites.anonymous {
+            self.get("site-user", cx)
+        } else {
+            String::new()
+        }
+    }
+
+    fn site_name_label(&self, cx: &App) -> String {
+        if !self.get("site-name", cx).trim().is_empty() {
+            return "名称".into();
+        }
+        let host = self.get("site-host", cx);
+        let host = normalized_host(&host);
+        let user = self.site_user(cx);
+        let user = user.trim();
+        let protocol = &self.sites.protocol;
+        if host.is_empty() || (protocol != "sftp" && !self.sites.anonymous && user.is_empty()) {
+            return "名称（留空自动生成）".into();
+        }
+        let name = default_name(protocol, host, user);
+        format!("名称  ·  默认 {name}")
+    }
+
     fn submit_site(&mut self, connect: bool, cx: &mut Context<Self>) -> Result<()> {
         ensure!(!self.sites.busy, "正在保存，请稍候");
         let p = &self.sites.protocol;
@@ -462,11 +504,7 @@ impl Hub {
             self.start_browser(site, password, cx);
             return Ok(());
         }
-        let user = if ssh || registered {
-            self.get("site-user", cx)
-        } else {
-            String::new()
-        };
+        let user = self.site_user(cx);
         ensure!(!registered || !user.trim().is_empty(), "请输入登录用户名");
         let site = make_site(
             self.get("site-name", cx),
@@ -573,7 +611,12 @@ impl Hub {
             }
             form = form
                 .child(tabs)
-                .child(self.field("site-name", "名称（默认主机名）", cx))
+                .child(
+                    column()
+                        .gap(px(4.))
+                        .child(text(self.site_name_label(cx), 13., QUIET).truncate())
+                        .child(self.field("site-name", "", cx)),
+                )
                 .child(
                     row()
                         .items_end()
@@ -817,7 +860,43 @@ mod tests {
             assert!(entry("ftp", host).is_err());
         }
         assert!(entry("sftp", "-oProxyCommand=x").is_err());
-        assert!(validate_all(&[ssh, entry("ftp", "TEST-HOST")?]).is_err());
+        assert_eq!(ssh.name, "test-host");
+        assert_eq!(ftp.name, "::1 (anonymous)");
+        assert!(validate_all(&[ssh, entry("sftp", "TEST-HOST")?]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unnamed_sites_distinguish_accounts_on_the_same_host() -> Result<()> {
+        let root = Scratch::new()?;
+        let site = |protocol: &str, user: &str, name: &str| {
+            make_site(
+                name.into(),
+                protocol,
+                " 192.0.2.53 ".into(),
+                String::new(),
+                user.into(),
+                String::new(),
+            )
+        };
+        let anonymous = site("ftp", "", "")?;
+        let account = site("ftp", " demo ", " ")?;
+        assert_eq!(anonymous.name, "192.0.2.53 (anonymous)");
+        assert!(anonymous.user.is_empty());
+        assert_eq!(account.name, "192.0.2.53 (demo)");
+        assert_eq!(account.user, "demo");
+        assert_eq!(site("ftps", "", "")?.name, anonymous.name);
+        assert_eq!(site("ftps", "发布", "")?.name, "192.0.2.53 (发布)");
+        assert_eq!(site("sftp", "admin", "")?.name, "192.0.2.53 (admin)");
+        assert!(validate_all(&[account.clone(), site("ftp", "DEMO", "")?]).is_err());
+        let custom = site("ftp", "demo", " 发布目录 ")?;
+        assert_eq!(custom.name, "发布目录");
+        let saved = vec![anonymous, account, custom];
+        persist(&root.0, &[], &saved)?;
+        let loaded = read_sites(&root.0)?;
+        assert!(loaded == saved);
+        assert_eq!(loaded[1].clone().fields()[0].1, "");
+        assert_eq!(loaded[2].clone().fields()[0].1, "发布目录");
         Ok(())
     }
     #[test]

@@ -3,11 +3,37 @@ use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{
     fs::{self, Metadata, OpenOptions},
-    io::Read,
+    io::{Read, Write},
     path::Path,
 };
 
 pub(crate) const RECEIPT_BYTES: u64 = 64 * 1024;
+
+pub(crate) fn random_id() -> Result<String> {
+    let mut data = [0; 16];
+    getrandom::getrandom(&mut data).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(format!("{:032x}", u128::from_le_bytes(data)))
+}
+
+/// Publish only complete records. The containing application directory is private.
+pub(crate) fn put(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> Result<()> {
+    let path = path.as_ref();
+    let tmp = path.with_extension(format!("{}.tmp", random_id()?));
+    let mut opts = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.create_new(true).write(true).open(&tmp)?;
+    let result = file.write_all(data.as_ref());
+    drop(file);
+    if let Err(err) = result.and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
 
 pub(crate) fn plain(meta: &Metadata) -> bool {
     #[cfg(windows)]

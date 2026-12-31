@@ -5,7 +5,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::Write,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -23,31 +22,7 @@ pub fn home() -> Result<PathBuf> {
     )
 }
 
-pub fn random_id() -> Result<String> {
-    let mut data = [0; 16];
-    getrandom::getrandom(&mut data).map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(format!("{:032x}", u128::from_le_bytes(data)))
-}
-
-/// Publish only complete records. The containing application directory is private.
-pub fn put(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> Result<()> {
-    let path = path.as_ref();
-    let tmp = path.with_extension(format!("{}.tmp", random_id()?));
-    let mut opts = fs::OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.create_new(true).write(true).open(&tmp)?;
-    let result = file.write_all(data.as_ref());
-    drop(file);
-    if let Err(err) = result.and_then(|_| fs::rename(&tmp, path)) {
-        let _ = fs::remove_file(tmp);
-        return Err(err.into());
-    }
-    Ok(())
-}
+pub(crate) use crate::records::{put, random_id};
 
 pub fn load() -> Result<Value> {
     let p = Path::new("devices.json");

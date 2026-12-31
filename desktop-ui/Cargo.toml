@@ -36,3 +36,6 @@ windows-core = "=0.62.2"
 libc = "0.2"
 gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "font-kit"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSError", "NSString"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.7", features = ["fs", "process"] }

@@ -109,6 +109,7 @@ impl Hub {
     }
 
     pub(super) fn visit_page(&mut self, page: usize) {
+        self.analyzer.dismiss_menu();
         if page != self.page {
             self.page_history.visit(self.page);
             self.page = page;
@@ -132,6 +133,10 @@ impl Hub {
         // command, which must only ever close or move one layer per press.
         cx.stop_propagation();
         if self.picking {
+            return;
+        }
+        if self.analyzer.dismiss_menu() {
+            cx.notify();
             return;
         }
         if self.confirm_box.is_some() {

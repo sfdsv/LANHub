@@ -2,11 +2,13 @@
 //! stored receipt index used by Open and Reveal.
 use super::*;
 use crate::navigation::Trail;
+use crate::pagination::Page;
 use gpui::{ClipboardItem, NavigationDirection};
 
-const TASKS: usize = 10;
-const PATHS: usize = 3;
 const SEARCH: &str = "search-tasks";
+// Includes the 9 px gap between children within each card.
+const PATH_ROW: f32 = 59.;
+const PATH_NAV: f32 = 43.;
 
 #[derive(Default)]
 pub(super) struct TaskView {
@@ -21,8 +23,9 @@ pub(super) struct TaskView {
 #[derive(Clone, Default, Eq, PartialEq)]
 struct Position {
     filter: usize,
-    page: usize,
-    path_page: Option<(String, usize)>,
+    // Item offsets keep the same task and receipt in view across resizes.
+    anchor: usize,
+    path_anchor: Option<(String, usize)>,
     device: Option<(String, String)>,
 }
 
@@ -51,8 +54,8 @@ fn contains(value: &Value, q: &str) -> bool {
 impl Position {
     fn start(&mut self, filter: usize) {
         self.filter = filter;
-        self.page = 0;
-        self.path_page = None;
+        self.anchor = 0;
+        self.path_anchor = None;
     }
 
     fn matches(&self, t: &Value) -> bool {
@@ -71,7 +74,7 @@ impl Position {
         }
     }
 
-    fn visible<'a>(&self, rows: &'a [Value], q: &str) -> Vec<(usize, &'a Value, bool)> {
+    fn visible<'a>(&self, rows: &'a [Value], q: &str) -> Vec<TaskCard<'a>> {
         rows.iter()
             .enumerate()
             .filter_map(|(i, t)| {
@@ -91,7 +94,12 @@ impl Position {
                     ]
                     .iter()
                     .any(|key| contains(&t[*key], q));
-                (all || items(&t["paths"]).iter().any(|v| contains(v, q))).then_some((i, t, all))
+                let count = if all {
+                    items(&t["paths"]).len()
+                } else {
+                    matching_paths(t, false, q).count()
+                };
+                (all || count > 0).then_some(TaskCard { i, t, all, count })
             })
             .collect()
     }
@@ -101,8 +109,8 @@ impl TaskView {
     fn search(&mut self, query: String) {
         self.query = query;
         self.position.start(self.position.filter);
-        // Page numbers only have meaning within the old search results.
-        self.trail.retain(|p| p.page == 0 && p.path_page.is_none());
+        self.trail
+            .retain(|p| p.anchor == 0 && p.path_anchor.is_none());
     }
 
     fn visit(&mut self, update: impl FnOnce(&mut Position)) -> bool {
@@ -135,6 +143,107 @@ fn matching_paths<'a>(
         .iter()
         .enumerate()
         .filter(move |(_, v)| all || contains(v, q))
+}
+
+#[derive(Clone, Copy)]
+struct TaskCard<'a> {
+    i: usize,
+    t: &'a Value,
+    all: bool,
+    count: usize,
+}
+
+impl TaskCard<'_> {
+    fn height(self, width: f32, recovery_actions: bool) -> f32 {
+        let t = self.t;
+        // Use the same vertical spacing as list(), surface() and the task header.
+        let mut height = 12.
+            + 38.
+            + if pending(t) || t["canPause"] == true {
+                34.
+            } else {
+                22.
+            };
+        if pending(t) && t["firstName"].is_string() {
+            height += 29.;
+        }
+        if matches!(t["state"].as_str(), Some("传输中" | "已暂停")) {
+            height += 15.;
+        }
+        // Budget for wrapped text without shaping off-screen cards.
+        let label = |field: &str, prefix: f32| {
+            let lines = t[field]
+                .as_str()
+                .unwrap_or("")
+                .split('\n')
+                .map(|line| {
+                    let pixels = line
+                        .chars()
+                        .fold(prefix, |w, c| w + if c.is_ascii() { 8. } else { 14. });
+                    (pixels / (width - 38.).max(1.)).ceil().max(1.)
+                })
+                .sum::<f32>();
+            9. + lines * 19.
+        };
+        if recovery(t) {
+            height += label("source", 54.) + label("folder", 68.);
+            if recovery_actions {
+                height += 44.;
+            }
+        }
+        if t["warning"].is_string() {
+            height += label("warning", 0.);
+        }
+        height
+            + match self.count {
+                0 => label("detail", 0.),
+                1 => PATH_ROW,
+                _ => PATH_ROW + PATH_NAV,
+            }
+    }
+}
+
+struct CardPage {
+    start: usize,
+    end: usize,
+    spare: f32,
+    groups: usize,
+}
+
+impl CardPage {
+    // Reserve one path per task, then share spare height among multi-file tasks.
+    // Switching path groups must never change which tasks fit on the page.
+    fn paths(&self, count: usize, anchor: usize) -> Page {
+        let extra = self.spare.max(0.) / self.groups.max(1) as f32;
+        let mut height = PATH_ROW + extra;
+        if count as f32 * PATH_ROW <= height + PATH_NAV {
+            height += PATH_NAV;
+        }
+        Page::fit(count, anchor, height, PATH_ROW)
+    }
+}
+
+fn task_pages(cards: &[TaskCard<'_>], height: f32, width: f32, actions: bool) -> Vec<CardPage> {
+    let mut pages = Vec::new();
+    let new_page = |start| CardPage {
+        start,
+        end: start,
+        spare: height,
+        groups: 0,
+    };
+    let mut page = new_page(0);
+    for (index, card) in cards.iter().enumerate() {
+        let needed = card.height(width, actions);
+        if needed > page.spare && index > page.start {
+            pages.push(page);
+            page = new_page(index);
+        }
+        page.spare -= needed;
+        page.groups += usize::from(card.count > 1);
+        page.end = index + 1;
+    }
+    pages.push(page);
+    pages
 }
 
 fn path_parts(path: &str) -> (&str, &str) {
@@ -208,6 +317,7 @@ impl Hub {
     }
 
     pub(super) fn enter_tasks(&mut self, cx: &mut Context<Self>) {
+        self.check_file_tools(cx);
         self.tasks.position = Position::default();
         self.tasks.trail.clear();
         self.clear_task_query(cx);
@@ -221,6 +331,7 @@ impl Hub {
 
     fn clear_task_query(&mut self, cx: &mut Context<Self>) {
         self.tasks.search(String::new());
+        self.page_scroll[1].set_offset(Default::default());
         self.bind_task_search(cx);
     }
 
@@ -233,6 +344,7 @@ impl Hub {
             let query = field.read(cx).value().trim().to_lowercase();
             if h.tasks.query != query {
                 h.tasks.search(query);
+                h.page_scroll[1].set_offset(Default::default());
                 cx.notify();
             }
         })
@@ -241,6 +353,7 @@ impl Hub {
 
     fn visit_tasks(&mut self, update: impl FnOnce(&mut Position)) {
         if self.tasks.visit(update) {
+            self.page_scroll[1].set_offset(Default::default());
             self.branch_navigation();
         }
     }
@@ -253,6 +366,7 @@ impl Hub {
         if !self.tasks.step(direction) {
             return false;
         }
+        self.page_scroll[1].set_offset(Default::default());
         cx.notify();
         true
     }
@@ -262,12 +376,35 @@ impl Hub {
         self.visit_tasks(|p| p.device = Some((s(&d["id"]), s(&d["name"]))));
     }
 
+    pub(super) fn task_status_bar(&self, cx: &mut Context<Self>) -> Div {
+        let hint = if self.tasks.deciding.is_some() {
+            "正在核对恢复记录…"
+        } else if self.data["standalone"] == true && items(&self.data["tasks"]).iter().any(recovery)
+        {
+            "请从托盘打开传输任务以恢复或移除记录"
+        } else {
+            ""
+        };
+        status_bar()
+            .child(self.setup.indicators(Some("sftp")))
+            .child(text(hint, 13., QUIET).flex_1().min_w_0().truncate())
+            .child(self.file_help(Some("sftp"), cx))
+    }
+
     pub(super) fn transfers(&self, cx: &mut Context<Self>) -> Div {
         let q = self.tasks.query.as_str();
         let view = &self.tasks.position;
         let rows = view.visible(items(&self.data["tasks"]), q);
-        let pages = rows.len().div_ceil(TASKS).max(1);
-        let page = view.page.min(pages - 1);
+        let recovery_actions = self.data["standalone"] != true && self.tasks.deciding.is_none();
+        // Tabs, search, one gap, bottom padding and 12 px of rounding/wrap slack.
+        // The card budget already includes a gap before every card.
+        let mut height = self.body_height - (34. + 39. + 24. + 20.);
+        if view.device.is_some() {
+            height -= 46.;
+        }
+        let pages = task_pages(&rows, height, self.body_width, recovery_actions);
+        let index = pages.partition_point(|page| page.start <= view.anchor) - 1;
+        let page = &pages[index];
         let has_interrupted = items(&self.data["tasks"]).iter().any(recovery);
         let mut tabs = row().gap(px(7.)).flex_wrap();
         for (i, label) in ["全部", "进行中", "已接收", "已发送", "需关注", "待恢复"]
@@ -306,9 +443,8 @@ impl Hub {
                     })),
             );
         }
-        let search = row()
+        let mut search = row()
             .gap(px(10.))
-            .child(text("设备、文件名或路径", 13., QUIET))
             .child(self.field(SEARCH, "", cx).flex_1())
             .when(!q.is_empty(), |v| {
                 v.child(button("clear-task-search", "清空", cx, |h, _, cx| {
@@ -318,23 +454,27 @@ impl Hub {
         tabs = tabs
             .child(div().flex_1())
             .child(text(format!("{} 条", rows.len()), 13., QUIET));
-        if pages > 1 {
-            if page > 0 {
-                tabs = tabs.child(button("tasks-prev", "上一页", cx, move |h, _, _| {
-                    h.visit_tasks(|p| p.page = page - 1)
+        if pages.len() > 1 {
+            if index > 0 {
+                let prev = pages[index - 1].start;
+                search = search.child(button("tasks-prev", "上一页", cx, move |h, _, _| {
+                    h.visit_tasks(|p| p.anchor = prev)
                 }));
             }
-            tabs = tabs.child(text(format!("{} / {pages}", page + 1), 13., QUIET));
-            if page + 1 < pages {
-                tabs = tabs.child(button("tasks-next", "下一页", cx, move |h, _, _| {
-                    h.visit_tasks(|p| p.page = page + 1)
+            search = search.child(text(format!("{} / {}", index + 1, pages.len()), 13., QUIET));
+            if let Some(next) = pages.get(index + 1) {
+                let next = next.start;
+                search = search.child(button("tasks-next", "下一页", cx, move |h, _, _| {
+                    h.visit_tasks(|p| p.anchor = next)
                 }));
             }
         }
         body = body.child(tabs).child(search);
         if rows.is_empty() {
             return body.child(surface().child(text(
-                if q.is_empty() {
+                if self.nas_busy() {
+                    "NAS 传输进行中，进度见底栏"
+                } else if q.is_empty() {
                     "暂无传输记录"
                 } else {
                     "记录和路径预览中无匹配项"
@@ -343,15 +483,8 @@ impl Hub {
                 QUIET,
             )));
         }
-        let visible = rows.iter().copied().skip(page * TASKS).take(TASKS);
-        if visible.clone().any(|(_, t, _)| recovery(t)) {
-            if self.data["standalone"] == true {
-                body = body.child(text("请从托盘打开传输任务以恢复或移除记录", 13., QUIET));
-            } else if self.tasks.deciding.is_some() {
-                body = body.child(text("正在核对恢复记录…", 13., QUIET));
-            }
-        }
-        for (i, t, all) in visible {
+        let visible = &rows[page.start..page.end];
+        for &TaskCard { i, t, all, count } in visible {
             let incoming = t["direction"] == "in";
             let queued = t["state"] == "排队中";
             let paused = t["state"] == "已暂停";
@@ -438,20 +571,48 @@ impl Hub {
             }
 
             let key = format!("{}-{}", incoming, s(&t["id"]));
-            let count = if all {
-                items(&t["paths"]).len()
-            } else {
-                matching_paths(t, false, q).count()
-            };
-            let path_pages = count.div_ceil(PATHS).max(1);
-            let index = view
-                .path_page
+            let anchor = view
+                .path_anchor
                 .as_ref()
                 .filter(|(id, _)| *id == key)
                 .map(|(_, p)| *p)
-                .unwrap_or(0)
-                .min(path_pages - 1);
-            for (j, item) in matching_paths(t, all, q).skip(index * PATHS).take(PATHS) {
+                .unwrap_or(0);
+            let paths = page.paths(count, anchor);
+            if paths.pages > 1 {
+                let total = t["pathCount"]
+                    .as_u64()
+                    .unwrap_or(items(&t["paths"]).len() as u64);
+                let prev = key.clone();
+                let mut range = format!("{}–{} / {count} 项", paths.start + 1, paths.end);
+                if total != count as u64 {
+                    range.push_str(&format!("  ·  整批 {total} 项"));
+                }
+                let mut nav = row().gap(px(8.)).child(text(range, 13., QUIET).flex_1());
+                if paths.index > 0 {
+                    nav = nav.child(button(
+                        ("paths-prev", i),
+                        "上一组",
+                        cx,
+                        move |h, _, _| {
+                            h.visit_tasks(|p| {
+                                p.path_anchor = Some((prev.clone(), paths.previous()))
+                            })
+                        },
+                    ));
+                }
+                if paths.index + 1 < paths.pages {
+                    nav = nav.child(button(
+                        ("paths-next", i),
+                        "下一组",
+                        cx,
+                        move |h, _, _| {
+                            h.visit_tasks(|p| p.path_anchor = Some((key.clone(), paths.next())))
+                        },
+                    ));
+                }
+                card = card.child(nav);
+            }
+            for (j, item) in matching_paths(t, all, q).skip(paths.start).take(paths.size) {
                 let path = s(item);
                 let copied = path.clone();
                 let id = |action: &str| SharedString::from(format!("task-{i}-{j}-{action}"));
@@ -505,46 +666,10 @@ impl Hub {
                 card = card.child(entry);
             }
 
-            if path_pages > 1 {
-                let total = t["pathCount"]
-                    .as_u64()
-                    .unwrap_or(items(&t["paths"]).len() as u64);
-                let prev = key.clone();
-                let mut range = format!(
-                    "{}–{} / {count} 项",
-                    index * PATHS + 1,
-                    ((index + 1) * PATHS).min(count)
-                );
-                if total != count as u64 {
-                    range.push_str(&format!("  ·  整批 {total} 项"));
-                }
-                let mut nav = row().gap(px(8.)).child(text(range, 13., QUIET).flex_1());
-                if index > 0 {
-                    nav = nav.child(button(
-                        ("paths-prev", i),
-                        "上一组",
-                        cx,
-                        move |h, _, _| {
-                            h.visit_tasks(|p| p.path_page = Some((prev.clone(), index - 1)))
-                        },
-                    ));
-                }
-                if index + 1 < path_pages {
-                    nav = nav.child(button(
-                        ("paths-next", i),
-                        "下一组",
-                        cx,
-                        move |h, _, _| {
-                            h.visit_tasks(|p| p.path_page = Some((key.clone(), index + 1)))
-                        },
-                    ));
-                }
-                card = card.child(nav);
-            }
             if let Some(warning) = t["warning"].as_str() {
                 card = card.child(text(warning.to_owned(), 13., 0xb85a13))
             }
-            if recovery(t) && self.data["standalone"] != true && self.tasks.deciding.is_none() {
+            if recovery(t) && recovery_actions {
                 card = card.child(self.recovery_actions(t, i, cx));
             }
             body = body.child(card);
@@ -567,20 +692,66 @@ mod tests {
     }
 
     #[test]
+    fn resized_task_pages_keep_the_anchor_and_cover_every_task_once() {
+        let data = json!([
+            {"state":"完成","paths":["a"]},
+            {"state":"传输中","firstName":"report"},
+            {"state":"失败","warning":"离线"},
+            {"source":"data","folder":"out","recoveryId":"job","revision":"r1"},
+            {"state":"完成","paths":["a","b","c","d"]},
+            {"state":"完成","detail":"ok"}
+        ]);
+        let cards = Position::default().visible(items(&data), "");
+        for height in [0., 225., 550., 1000.] {
+            let pages = task_pages(&cards, height, 700., true);
+            let indices = pages.iter().flat_map(|p| p.start..p.end);
+            assert!(indices.eq(0..cards.len()));
+            for page in &pages {
+                assert!(page.end > page.start);
+                assert!(page.spare >= 0. || page.end == page.start + 1);
+            }
+            let anchor = 4;
+            let index = pages.partition_point(|p| p.start <= anchor) - 1;
+            assert!((pages[index].start..pages[index].end).contains(&anchor));
+        }
+        assert!(
+            task_pages(&cards, 225., 700., true).len() > task_pages(&cards, 550., 700., true).len()
+        );
+    }
+
+    #[test]
+    fn extra_space_expands_path_groups_without_losing_original_indices() {
+        let data = json!([{"paths":["a","a1","b","a3","a4","a5","a6","a7"]}]);
+        let cards = Position::default().visible(items(&data), "a");
+        let card = cards[0];
+        assert_eq!(card.count, 7);
+        let base = card.height(700., true);
+        let small = task_pages(&cards, base, 700., true)[0].paths(card.count, 3);
+        let large = task_pages(&cards, base + 2. * PATH_ROW, 700., true)[0].paths(card.count, 3);
+        assert_eq!((small.start, small.end), (3, 4));
+        assert_eq!((large.start, large.end), (3, 6));
+        let indices = matching_paths(card.t, card.all, "a")
+            .skip(large.start)
+            .take(large.size)
+            .map(|(i, _)| i);
+        assert!(indices.eq([4, 5, 6]));
+    }
+
+    #[test]
     fn task_history_restores_filters_and_pages_without_replaying_recovery() {
         let mut tasks = TaskView::default();
         let scope = Some(("one".into(), "Ubuntu".into()));
         assert!(tasks.visit(|p| p.device = scope.clone()));
         assert!(tasks.visit(|p| p.start(4)));
-        assert!(tasks.visit(|p| p.page = 2));
-        assert!(tasks.visit(|p| p.path_page = Some(("out-1".into(), 1))));
+        assert!(tasks.visit(|p| p.anchor = 2));
+        assert!(tasks.visit(|p| p.path_anchor = Some(("out-1".into(), 1))));
         tasks.query = "资料".into();
         tasks.deciding = Some("active".into());
         assert!(tasks.step(Back));
-        assert_eq!(tasks.position.page, 2);
-        assert!(tasks.position.path_page.is_none());
+        assert_eq!(tasks.position.anchor, 2);
+        assert!(tasks.position.path_anchor.is_none());
         assert!(tasks.step(Back));
-        assert_eq!(tasks.position.page, 0);
+        assert_eq!(tasks.position.anchor, 0);
         assert_eq!(tasks.position.filter, 4);
         assert!(tasks.step(Back));
         assert_eq!(tasks.position.filter, 0);
@@ -591,7 +762,7 @@ mod tests {
         for _ in 0..4 {
             assert!(tasks.step(Forward));
         }
-        assert_eq!(tasks.position.path_page, Some(("out-1".into(), 1)));
+        assert_eq!(tasks.position.path_anchor, Some(("out-1".into(), 1)));
         assert!(!tasks.step(Forward));
         assert_eq!(tasks.query, "资料");
         assert_eq!(tasks.deciding.as_deref(), Some("active"));
@@ -615,16 +786,16 @@ mod tests {
     fn new_search_keeps_tab_history_but_skips_stale_pages() {
         let mut tasks = TaskView::default();
         tasks.visit(|p| p.start(2));
-        tasks.visit(|p| p.page = 1);
-        tasks.visit(|p| p.path_page = Some(("in-1".into(), 1)));
+        tasks.visit(|p| p.anchor = 1);
+        tasks.visit(|p| p.path_anchor = Some(("in-1".into(), 1)));
         tasks.search("reports".into());
         assert!(tasks.step(Back));
         assert_eq!(tasks.position.filter, 0);
         assert!(tasks.step(Forward));
         assert_eq!(tasks.position.filter, 2);
         assert!(!tasks.step(Forward));
-        assert_eq!(tasks.position.page, 0);
-        assert!(tasks.position.path_page.is_none());
+        assert_eq!(tasks.position.anchor, 0);
+        assert!(tasks.position.path_anchor.is_none());
         assert_eq!(tasks.query, "reports");
     }
 
@@ -638,7 +809,7 @@ mod tests {
         assert_eq!(view.visible(items(&rows), "任务.pdf").len(), 1);
         view.start(5);
         assert_eq!(view.visible(items(&rows), "").len(), 1);
-        assert_eq!(view.visible(items(&rows), "资料")[0].0, 1);
+        assert_eq!(view.visible(items(&rows), "资料")[0].i, 1);
     }
     #[test]
     fn selecting_visible_path_keeps_receipt_index() {
@@ -646,9 +817,9 @@ mod tests {
             json!([{"direction":"in","target":"Lab","paths":["a","b","c","目录/结果.XLSX"]}]);
         let view = Position::default();
         let hits = view.visible(items(&rows), "结果.xlsx");
-        let (_, t, all) = hits[0];
+        let TaskCard { t, all, .. } = hits[0];
         assert_eq!(matching_paths(t, all, "结果.xlsx").next().unwrap().0, 3);
-        assert!(view.visible(items(&rows), "lab")[0].2);
+        assert!(view.visible(items(&rows), "lab")[0].all);
     }
 
     #[test]
@@ -666,7 +837,7 @@ mod tests {
         view.start(1);
         assert_eq!(view.visible(items(&rows), "").len(), 2);
         view.start(4);
-        assert_eq!(view.visible(items(&rows), "")[0].0, 2);
+        assert_eq!(view.visible(items(&rows), "")[0].i, 2);
         view.device = None;
         assert_eq!(view.visible(items(&rows), "").len(), 2);
     }

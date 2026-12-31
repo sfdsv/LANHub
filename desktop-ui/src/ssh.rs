@@ -1,6 +1,15 @@
 //! SSH hosts and this computer's OpenSSH status. Listing never enables a
 //! transfer grant or attempts a login. Only LANHub-managed aliases are editable.
 use super::*;
+use crate::pagination::Page;
+
+mod status;
+
+const TOOLBAR: f32 = 39.;
+const GAP: f32 = 12.;
+const CARD_PAD: f32 = 7.;
+const ACTION_GAP: f32 = 6.;
+const DETAILS: &str = "ssh-本机 SSH 状态";
 
 fn address(host: &Value) -> String {
     let Some(name) = host["host"].as_str().filter(|v| !v.is_empty()) else {
@@ -94,17 +103,64 @@ fn changed_host(host: &Value, field: impl Fn(&str) -> String) -> bool {
 #[derive(Default)]
 pub(super) struct SshState {
     hosts: Vec<Value>,
+    query: String,
+    matches: Vec<usize>,
+    has_addresses: bool,
+    anchor: usize,
+    scroll: gpui::ScrollHandle,
+    local: status::Local,
     server: Value,
     server_error: String,
     busy: String,
     message: String,
     failed: bool,
+    login_alias: Option<String>,
+    login_results: HashMap<String, Result<String, String>>,
     selected: Value,
     platform: &'static str,
     shared_admin: bool,
 }
 
 impl SshState {
+    fn page(&self, height: f32) -> Page {
+        // Use one stride for the filtered set so pages stay stable across
+        // mixtures of simple aliases and two-line managed addresses.
+        let header = if self.has_addresses { 51. } else { 35. };
+        let stride = 2. + 2. * CARD_PAD + header + ACTION_GAP + 34. + GAP;
+        Page::fit(
+            self.matches.len(),
+            self.anchor,
+            height - TOOLBAR - STATUS_HEIGHT - GAP,
+            stride,
+        )
+    }
+
+    fn go(&mut self, offset: usize) {
+        self.anchor = offset;
+        self.scroll.set_offset(Default::default());
+    }
+
+    fn filter_hosts(&mut self) {
+        self.matches.clear();
+        self.has_addresses = false;
+        for (i, host) in self.hosts.iter().enumerate() {
+            if self.query.is_empty() || matches_query(host, &self.query) {
+                self.matches.push(i);
+                self.has_addresses |= host["host"].as_str().is_some_and(|s| !s.is_empty());
+            }
+        }
+        self.go(self.anchor.min(self.matches.len().saturating_sub(1)));
+    }
+
+    fn search(&mut self, input: &str) {
+        let query = input.trim().to_lowercase();
+        if self.query != query {
+            self.query = query;
+            self.anchor = 0;
+            self.filter_hosts();
+        }
+    }
+
     fn start(&mut self, label: impl Into<String>) {
         self.busy = label.into();
         self.message.clear();
@@ -115,6 +171,50 @@ impl SshState {
         self.busy.clear();
         self.failed = result.is_err();
         self.message = result.unwrap_or_else(|error| error);
+    }
+
+    fn reload(&mut self) {
+        self.hosts.clear();
+        self.matches.clear();
+        self.login_alias = None;
+        self.login_results.clear();
+        self.start("正在读取 SSH 主机…");
+    }
+
+    fn page_busy(&self) -> bool {
+        !self.busy.is_empty() && self.login_alias.is_none()
+    }
+
+    // Keep SSH operations serialized, but attach their feedback to the alias.
+    // A search can change the row index while the request is in flight.
+    fn start_login(&mut self, alias: String, op: &str) -> bool {
+        if !self.busy.is_empty() || alias.is_empty() {
+            return false;
+        }
+        self.start(match op {
+            "sshCheck" => "正在测试免密登录和 SFTP…",
+            "sshEnroll" => "正在配置免密，请核对 SSH 窗口指纹并按提示操作…",
+            _ => return false,
+        });
+        self.login_results.remove(&alias);
+        self.login_alias = Some(alias);
+        true
+    }
+
+    fn finish_login(&mut self, result: Result<String, String>) {
+        if let Some(alias) = self.login_alias.take() {
+            self.busy.clear();
+            self.login_results.insert(alias, result);
+        }
+    }
+
+    fn login_status(&self, alias: &str) -> Option<Result<&str, &str>> {
+        if self.login_alias.as_deref() == Some(alias) {
+            return Some(Ok(&self.busy));
+        }
+        self.login_results
+            .get(alias)
+            .map(|result| result.as_deref().map_err(String::as_str))
     }
 
     fn choose_platform(&mut self, platform: &'static str) {
@@ -158,14 +258,27 @@ impl Hub {
         .detach();
     }
 
+    fn reset_ssh_search(&mut self, cx: &mut Context<Self>) {
+        self.ssh.search("");
+        self.set(SEARCH, "", cx);
+        cx.observe(&self.fields[SEARCH], |hub, field, cx| {
+            if hub.fields.get(SEARCH) == Some(&field) {
+                hub.ssh.search(&field.read(cx).value());
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn enter_ssh(&mut self, cx: &mut Context<Self>) {
         if !self.fields.contains_key(SEARCH) {
-            self.set(SEARCH, "", cx);
+            self.reset_ssh_search(cx);
         }
         if !self.ssh.busy.is_empty() {
             return;
         }
         self.ssh.server = Value::Null;
+        self.ssh.local = Default::default();
         self.ssh.server_error.clear();
         self.ssh.start("正在读取本机 SSH 状态…");
         self.call("sshServerStatus", json!({}), cx, |hub, reply, cx| {
@@ -173,18 +286,18 @@ impl Hub {
                 Ok(server) => hub.ssh.server = server,
                 Err(error) => hub.ssh.server_error = error,
             }
-            hub.reload_hosts("", cx);
+            hub.detect_ssh_client(cx);
         });
     }
 
     fn reload_hosts(&mut self, message: &str, cx: &mut Context<Self>) {
         let message = message.to_owned();
-        self.ssh.hosts.clear();
-        self.ssh.start("正在读取 SSH 主机…");
+        self.ssh.reload();
         self.call("sshList", json!({}), cx, move |hub, reply, _| {
             let outcome = match reply {
                 Ok(Value::Array(rows)) => {
                     hub.ssh.hosts = rows;
+                    hub.ssh.filter_hosts();
                     Ok(message)
                 }
                 Ok(_) => Err("读取 SSH 列表失败。".into()),
@@ -227,7 +340,7 @@ impl Hub {
             ADD | EDIT if changed_host(&self.ssh.selected, |key| self.get(key, cx)) => {
                 self.confirm_leave(cx)
             }
-            ADD | EDIT => self.close(cx),
+            ADD | EDIT | DETAILS => self.close(cx),
             _ => (),
         }
     }
@@ -263,7 +376,7 @@ impl Hub {
                 if hub.epoch == epoch {
                     hub.close(cx);
                 }
-                hub.set(SEARCH, "", cx);
+                hub.reset_ssh_search(cx);
                 hub.reload_hosts("已保存 SSH 主机", cx);
             }
             Err(error) => {
@@ -300,6 +413,9 @@ impl Hub {
         {
             return;
         }
+        if self.modal == DETAILS {
+            self.close(cx);
+        }
         self.confirm("以管理员权限启用本机 OpenSSH 服务？",
             "这会允许有权限的账号通过 SSH 和 SFTP 访问本机。服务将设为自动启动，默认端口为 22。仅连接其他电脑时无需安装。\n\n新增防火墙规则只放行专用或域网络的本地子网，已有配置和规则保留。确认后请在 Windows 用户账户控制（UAC）窗口核对并批准本次操作。",
             cx, |hub,cx| {
@@ -332,18 +448,11 @@ impl Hub {
     }
 
     fn ssh_login(&mut self, op: &'static str, args: Value, cx: &mut Context<Self>) {
-        if !self.ssh.busy.is_empty() {
+        if !self.ssh.start_login(s(&args["alias"]), op) {
             return;
         }
-        let alias = s(&args["alias"]);
-        self.ssh.start(if op == "sshCheck" {
-            format!("正在测试 {alias} 的 SFTP 免密登录…")
-        } else {
-            format!("正在配置 {alias}。如弹出 SSH 窗口，请核对指纹并按提示操作。")
-        });
-        self.call(op, args, cx, move |hub, reply, _| {
-            hub.ssh
-                .finish(reply.map(|value| format!("{alias} · {}", s(&value))));
+        self.call(op, args, cx, |hub, reply, _| {
+            hub.ssh.finish_login(reply.map(|value| s(&value)));
         });
     }
 
@@ -452,7 +561,7 @@ impl Hub {
         })
         .flex_1()
         .min_w(px(240.))
-        .p(px(5.))
+        .p(px(4.))
         .child(icon("server", 22., TEAL))
         .child(details)
         .child(text("SFTP 浏览 ›", 13., TEAL).flex_shrink_0());
@@ -473,9 +582,9 @@ impl Hub {
                 cx,
                 move |hub, _, cx| hub.open_terminal(terminal::Client::Sftp, &sftp, cx),
             ));
-        let mut card = surface().py(px(10.)).gap(px(8.)).child(header);
-        if self.ssh.busy.is_empty() {
-            let mut actions = row().gap(px(6.)).flex_wrap();
+        let mut card = surface().py(px(CARD_PAD)).gap(px(ACTION_GAP)).child(header);
+        if !self.ssh.page_busy() {
+            let mut actions = row().gap(px(6.)).flex_shrink_0();
             if managed {
                 let edit = host.clone();
                 let remove = alias.clone();
@@ -515,66 +624,81 @@ impl Hub {
                     },
                 ));
             }
-            card = card.child(actions.child(button(
+            let status = self.ssh.login_status(&alias);
+            actions = actions.child(button(
                 ("import-host", i),
                 "导入设备",
                 cx,
                 move |hub, _, cx| {
-                    hub.edit_device(json!({"host":alias}), cx);
+                    if hub.ssh.busy.is_empty() {
+                        hub.edit_device(json!({"host":alias}), cx);
+                    }
                 },
-            )));
+            ));
+            let mut line = row()
+                .gap(px(10.))
+                .child(actions.when(self.ssh.login_alias.is_some(), |r| r.opacity(0.45)));
+            if let Some(status) = status {
+                let (message, color) = match status {
+                    Ok(info) => (info.to_owned(), TEAL),
+                    Err(reason) => (format!("失败 · {reason}"), 0xb84233),
+                };
+                let full = format!("{} · {message}", s(&host["alias"]));
+                line = line.child(
+                    action(("ssh-result", i), cx, move |hub, _, _| {
+                        hub.note = full.clone()
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .justify_start()
+                    .child(text(message, 13., color).min_w_0().truncate())
+                    .child(text("›", 13., color).flex_shrink_0()),
+                );
+            }
+            card = card.child(line);
         }
         card
     }
 
     pub(super) fn ssh_page(&self, cx: &mut Context<Self>) -> Div {
-        let query = self.get(SEARCH, cx).trim().to_lowercase();
-        let mut body = column().flex_shrink_0().gap(px(12.)).pb(px(18.)).child(
-            row()
-                .items_end()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .child(self.field(SEARCH, "搜索别名或托管地址", cx)),
-                )
-                .when(!query.is_empty(), |r| {
-                    r.child(button("ssh-clear", "清空", cx, |hub, _, cx| {
-                        hub.set(SEARCH, "", cx)
-                    }))
-                })
-                .when(self.ssh.busy.is_empty(), |r| {
-                    r.child(refresh_button(cx, |hub, _, cx| hub.enter_ssh(cx)))
-                        .child(primary("ssh-add", "添加主机", cx, |hub, _, cx| {
-                            hub.edit_host(None, cx)
-                        }))
-                }),
-        );
-        if !self.ssh.busy.is_empty() {
-            body = body.child(text(self.ssh.busy.clone(), 14., TEAL));
-        } else if !self.ssh.message.is_empty() {
-            body = body.child(text(
-                self.ssh.message.clone(),
-                14.,
-                if self.ssh.failed { 0xb84233 } else { TEAL },
-            ));
-        }
-        if !self.ssh.server.is_null() || !self.ssh.server_error.is_empty() {
-            body = body.child(self.server_card(cx));
-        }
-        let hosts = self
-            .ssh
-            .hosts
-            .iter()
-            .filter(|host| matches_query(host, &query))
-            .collect::<Vec<_>>();
-        if !hosts.is_empty() {
-            body = body.child(text(format!("{} 台主机", hosts.len()), 13., QUIET));
-        }
-        if hosts.is_empty() && self.ssh.busy.is_empty() {
-            body = body.child(surface().child(text(
-                if query.is_empty() {
+        let state = &self.ssh;
+        let count = state.matches.len();
+        let page = state.page(self.body_height);
+        let pager = self.disk_pager(page, count, cx, |hub, offset| hub.ssh.go(offset));
+        let toolbar = row()
+            .gap(px(8.))
+            .h(px(TOOLBAR))
+            .flex_shrink_0()
+            .child(div().min_w_0().flex_1().child(self.field(SEARCH, "", cx)))
+            .when(!state.query.is_empty(), |r| {
+                r.child(button("ssh-clear", "清空", cx, |hub, _, cx| {
+                    hub.reset_ssh_search(cx)
+                }))
+            })
+            .when(pager.is_none() && count > 0, |r| {
+                r.child(text(format!("{count} 台"), 13., QUIET).flex_shrink_0())
+            })
+            .children(pager)
+            .child(
+                row()
+                    .gap(px(8.))
+                    .flex_shrink_0()
+                    .when(!state.busy.is_empty(), |r| r.opacity(0.45))
+                    .child(refresh_button(cx, |hub, _, cx| hub.enter_ssh(cx)))
+                    .child(primary("ssh-add", "添加主机", cx, |hub, _, cx| {
+                        hub.edit_host(None, cx)
+                    })),
+            );
+        let mut list = column()
+            .id("ssh-hosts")
+            .track_scroll(&state.scroll)
+            .flex_1()
+            .min_h_0()
+            .gap(px(GAP))
+            .overflow_y_scroll();
+        if count == 0 && !state.page_busy() && !state.failed {
+            list = list.child(surface().child(text(
+                if state.query.is_empty() {
                     "暂无主机，可添加或刷新 SSH 配置。"
                 } else {
                     "没有匹配的主机。"
@@ -583,13 +707,21 @@ impl Hub {
                 QUIET,
             )));
         }
-        for (i, host) in hosts.iter().enumerate() {
-            body = body.child(self.ssh_row(i, host, cx));
+        for &i in &state.matches[page.start..page.end] {
+            list = list.child(self.ssh_row(i, &state.hosts[i], cx));
         }
-        body
+        column()
+            .h(px(self.body_height))
+            .gap(px(GAP))
+            .child(toolbar)
+            .child(list)
+            .child(self.ssh_status_bar(cx))
     }
 
     pub(super) fn ssh_dialog(&self, cx: &mut Context<Self>) -> Div {
+        if self.modal == DETAILS {
+            return self.ssh_status_details(cx);
+        }
         let state = &self.ssh;
         let mut form = column().gap(px(14.)).flex_shrink_0();
         let mut footer = row().justify_end().gap(px(8.));
@@ -693,6 +825,122 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_cover_rows_and_keep_the_anchor_on_resize_and_refresh() {
+        for managed in [true, false] {
+            let mut state = SshState::default();
+            for i in 0..35 {
+                let mut host = json!({"alias":format!("lab-{i}")});
+                if managed && i == 17 {
+                    host["host"] = json!("192.0.2.17");
+                }
+                state.hosts.push(host);
+            }
+            state.filter_hosts();
+            for height in [360., 560., 900., 1600.] {
+                state.go(0);
+                let mut seen = Vec::new();
+                loop {
+                    let page = state.page(height);
+                    let stride = if managed { 119. } else { 103. };
+                    assert!(TOOLBAR + STATUS_HEIGHT + GAP + page.size as f32 * stride <= height);
+                    seen.extend_from_slice(&state.matches[page.start..page.end]);
+                    if page.next() == page.start {
+                        break;
+                    }
+                    state.go(page.next());
+                    let resized = state.page(height + 205.);
+                    assert!((resized.start..resized.end).contains(&state.anchor));
+                }
+                assert_eq!(seen, (0..35).collect::<Vec<_>>());
+            }
+            let anchor = state.anchor;
+            state.filter_hosts();
+            assert_eq!(state.anchor, anchor);
+            state.hosts.truncate(3);
+            state.filter_hosts();
+            assert_eq!(state.anchor, 2);
+        }
+    }
+
+    #[test]
+    fn search_before_paging_keeps_original_host_identity() {
+        let mut state = SshState {
+            hosts: (0..35)
+                .map(|i| json!({"alias":format!("lab-{i}")}))
+                .collect(),
+            ..Default::default()
+        };
+        state.hosts[23]["host"] = json!("192.0.2.1");
+        state.filter_hosts();
+        state.go(12);
+        state.search(" LAB-2 ");
+        assert_eq!(state.anchor, 0);
+        assert_eq!(&state.matches[..3], &[2, 20, 21]);
+        state.go(state.page(360.).next());
+        assert!(state.start_login("lab-23".into(), "sshCheck"));
+        state.search("192.0.2.1");
+        state.finish_login(Ok("ok".into()));
+        assert_eq!(state.matches, [23]);
+        assert_eq!(state.login_status("lab-23"), Some(Ok("ok")));
+        state.search("not-found");
+        assert_eq!(state.page(360.).end, 0);
+        state.search("");
+        assert_eq!((state.anchor, state.matches.len()), (0, 35));
+    }
+
+    #[test]
+    fn login_feedback_follows_the_alias_during_search() {
+        let mut state = SshState {
+            hosts: vec![json!({"alias":"nas"}), json!({"alias":"lab"})],
+            ..Default::default()
+        };
+        state.finish(Err("旧消息".into()));
+        assert!(state.start_login("lab".into(), "sshCheck"));
+        assert!(!state.page_busy());
+        assert!(!state.failed && state.message.is_empty());
+        assert!(!state.start_login("nas".into(), "sshEnroll"));
+        assert_eq!(state.login_status("nas"), None);
+        let first_match = state.hosts.iter().find(|h| matches_query(h, "la")).unwrap();
+        let alias = s(&first_match["alias"]);
+        assert_eq!(
+            state.login_status(&alias),
+            Some(Ok("正在测试免密登录和 SFTP…"))
+        );
+        state.finish_login(Ok("验证通过".into()));
+        assert!(state.busy.is_empty() && state.message.is_empty());
+        assert_eq!(state.login_status("lab"), Some(Ok("验证通过")));
+        assert_eq!(state.login_status("nas"), None);
+    }
+
+    #[test]
+    fn enrollment_retry_replaces_only_its_own_result_until_refresh() {
+        let mut state = SshState::default();
+        assert!(state.start_login("lab".into(), "sshCheck"));
+        state.finish_login(Ok("通过".into()));
+        assert!(state.start_login("nas".into(), "sshEnroll"));
+        assert!(
+            state
+                .login_status("nas")
+                .unwrap()
+                .unwrap()
+                .contains("配置免密")
+        );
+        state.finish_login(Err("指纹不匹配".into()));
+        assert_eq!(state.login_status("nas"), Some(Err("指纹不匹配")));
+        assert!(!state.failed && state.message.is_empty());
+        assert!(state.start_login("nas".into(), "sshEnroll"));
+        assert!(matches!(state.login_status("nas"), Some(Ok(_))));
+        state.finish_login(Ok("配置成功".into()));
+        assert_eq!(state.login_status("nas"), Some(Ok("配置成功")));
+        assert_eq!(state.login_status("lab"), Some(Ok("通过")));
+        state.reload();
+        assert!(state.page_busy());
+        assert_eq!(state.login_status("nas"), None);
+        assert_eq!(state.login_status("lab"), None);
+        assert!(!state.start_login("nas".into(), "sshCheck"));
+    }
 
     #[test]
     fn back_protects_only_edited_ssh_fields() {

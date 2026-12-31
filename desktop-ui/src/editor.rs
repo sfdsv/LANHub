@@ -458,11 +458,6 @@ impl Hub {
         let header = row()
             .gap(px(8.))
             .w_full()
-            .when(up, |r| {
-                r.child(button("editor-up", "上一级", cx, move |h, _, cx| {
-                    h.read_directory(parent.clone(), None, cx)
-                }))
-            })
             .child(text(path.clone(), 13., INK).flex_1().min_w_0().truncate())
             .when(!remote, |r| {
                 r.child(button(
@@ -472,7 +467,15 @@ impl Hub {
                     move |h, _, cx| h.select_folder(path.clone(), cx),
                 ))
             });
-        let content = column().gap(px(6.)).child(header);
+        let content = column().gap(px(6.)).child(header).when(up, |r| {
+            r.child(
+                parent_row("editor-up", cx, move |h, _, cx| {
+                    h.read_directory(parent.clone(), None, cx)
+                })
+                .px(px(6.))
+                .h(px(38.)),
+            )
+        });
         if tree.entries.is_empty() {
             return content.child(text(
                 if remote {

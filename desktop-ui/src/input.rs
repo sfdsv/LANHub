@@ -6,7 +6,7 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, hsla,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
     point, prelude::*, px, relative, rgb, rgba, size, white,
 };
 
@@ -451,6 +451,10 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        // The hint is painted in the empty field but has no editable IME range.
+        if self.content.is_empty() {
+            return Some(Bounds::new(bounds.origin, size(px(0.), bounds.size.height)));
+        }
         let last_layout = self.last_layout.as_ref()?;
         if last_layout.text != self.display_text() {
             return None;
@@ -487,6 +491,9 @@ impl EntityInputHandler for TextInput {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
+        if self.content.is_empty() {
+            return Some(0);
+        }
         let last_layout = self.last_layout.as_ref()?;
 
         if last_layout.text != self.display_text() {
@@ -549,7 +556,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(0., 0., 0., 0.2))
+            (input.placeholder.clone(), rgb(super::QUIET).into())
         } else {
             (content, style.color)
         };
@@ -750,6 +757,10 @@ impl TextInput {
             is_selecting: false,
             masked: false,
         }
+    }
+    pub fn with_placeholder(mut self, hint: &'static str) -> Self {
+        self.placeholder = hint.into();
+        self
     }
     pub fn password(cx: &mut Context<Self>) -> Self {
         Self {

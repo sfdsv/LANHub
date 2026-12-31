@@ -1,44 +1,22 @@
 //! A stale FUSE mount can stall a filesystem syscall. Keep each capacity
 //! query in a disposable process, separate from both GPUI and the tray.
 //! A home scan only runs on an explicit request, through the saved SSH alias.
+pub use crate::probe::Job;
+use crate::probe::run;
 use crate::usage::{self, Volume};
 use async_channel::Receiver;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
-    io::Read,
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
-        mpsc,
     },
     thread,
-    time::{Duration, Instant},
 };
 
 pub type Reply<T> = Result<T, String>;
-
-/// Dropping the page's current request cancels its workers, including any
-/// remaining probes. Late results cannot overwrite a newer mount inventory.
-#[derive(Default)]
-pub struct Job(Arc<AtomicBool>);
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        self.0.store(true, Relaxed);
-    }
-}
-
-impl Job {
-    pub fn matches(&self, id: &AtomicBool) -> bool {
-        std::ptr::eq(self.0.as_ref(), id)
-    }
-
-    pub fn token(&self) -> Arc<AtomicBool> {
-        self.0.clone()
-    }
-}
 
 const HELPER: &str = "--mounted-space";
 
@@ -72,68 +50,6 @@ fn mount_id(target: &str) -> anyhow::Result<String> {
         .next_back()
         .map(str::to_string)
         .ok_or_else(|| anyhow::anyhow!("挂载点已变化"))
-}
-
-fn run(cmd: &mut Command, seconds: u64, stop: &AtomicBool) -> Reply<(i32, Vec<u8>)> {
-    if stop.load(Relaxed) {
-        return Err("已取消".into());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    const LIMIT: u64 = 4 * 1024 * 1024;
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .env_remove("LANHUB_TOKEN")
-        .env_remove("LANHUB_PORT")
-        .spawn()
-        .map_err(|_| "启动查询失败，请检查系统命令。")?;
-    let input = child.stdout.take().unwrap();
-    let (tx, rx) = mpsc::sync_channel(1);
-    thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let result = input
-            .take(LIMIT + 1)
-            .read_to_end(&mut buffer)
-            .map(|_| buffer);
-        let _ = tx.send(result);
-    });
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    let mut output = None;
-    let error = loop {
-        if stop.load(Relaxed) {
-            break "已取消";
-        }
-        if Instant::now() >= deadline {
-            break "查询超时，请检查连接后重试。";
-        }
-        if output.is_none()
-            && let Ok(message) = rx.try_recv()
-        {
-            match message {
-                Ok(bytes) if bytes.len() <= LIMIT as usize => output = Some(bytes),
-                Ok(_) => break "远端返回的数据过多。",
-                Err(_) => break "读取结果失败。",
-            }
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if let Some(bytes) = output {
-                    return Ok((status.code().unwrap_or(-1), bytes));
-                }
-            }
-            Ok(None) => (),
-            Err(_) => break "查询进程异常退出。",
-        }
-        thread::sleep(Duration::from_millis(40));
-    };
-    let _ = child.kill();
-    let _ = child.wait();
-    Err(error.into())
 }
 
 #[cfg(target_os = "linux")]
@@ -226,8 +142,23 @@ pub fn capacities(targets: Vec<String>, job: &Job) -> Receiver<(String, Reply<Vo
     rx
 }
 
-#[derive(Debug)]
+mod scan;
+pub mod trash;
+
+#[derive(Clone, Debug)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub bytes: u64,
+    pub dir: bool,
+    pub identity: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct Home {
+    pub entries: Vec<RemoteEntry>,
+    pub relative: String,
+    pub pending: bool,
+    pub endpoint: Option<Endpoint>,
     pub path: String,
     pub total: u64,
     pub dirs: Vec<(u64, String)>,
@@ -244,7 +175,7 @@ pub fn safe_alias(alias: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct Endpoint {
     alias: String,
     host: String,
@@ -263,42 +194,44 @@ impl Endpoint {
     }
 }
 
+fn ssh_command(endpoint: &Endpoint, script: &str) -> Reply<Command> {
+    #[cfg(windows)]
+    let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("系统路径不可用")?)
+        .join(r"System32\OpenSSH\ssh.exe");
+    #[cfg(not(windows))]
+    let exe = "/usr/bin/ssh";
+    let mut command = Command::new(exe);
+    command.args([
+        "-T",
+        // Retain the alias for key/proxy settings, but do not allow an
+        // edit between the OS probe and the scan to change the endpoint.
+        &format!("-oHostName={}", endpoint.host.replace('%', "%%")),
+        "-l",
+        &endpoint.user,
+        "-p",
+        &endpoint.port.to_string(),
+        "-oBatchMode=yes",
+        "-oStrictHostKeyChecking=yes",
+        "-oConnectTimeout=6",
+        "-oClearAllForwardings=yes",
+        "-oForwardAgent=no",
+        "-oControlPath=none",
+        "-oServerAliveInterval=10",
+        "-oServerAliveCountMax=2",
+        "--",
+        &endpoint.alias,
+        script,
+    ]);
+    Ok(command)
+}
+
 fn ssh(
     endpoint: &Endpoint,
     script: &str,
     seconds: u64,
     stop: &AtomicBool,
 ) -> Reply<(i32, Vec<u8>)> {
-    #[cfg(windows)]
-    let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("系统路径不可用")?)
-        .join(r"System32\OpenSSH\ssh.exe");
-    #[cfg(not(windows))]
-    let exe = "/usr/bin/ssh";
-    let (code, out) = run(
-        Command::new(exe).args([
-            "-T",
-            // Retain the alias for key/proxy settings, but do not allow an
-            // edit between the OS probe and the scan to change the endpoint.
-            &format!("-oHostName={}", endpoint.host.replace('%', "%%")),
-            "-l",
-            &endpoint.user,
-            "-p",
-            &endpoint.port.to_string(),
-            "-oBatchMode=yes",
-            "-oStrictHostKeyChecking=yes",
-            "-oConnectTimeout=6",
-            "-oClearAllForwardings=yes",
-            "-oForwardAgent=no",
-            "-oControlPath=none",
-            "-oServerAliveInterval=10",
-            "-oServerAliveCountMax=2",
-            "--",
-            &endpoint.alias,
-            script,
-        ]),
-        seconds,
-        stop,
-    )?;
+    let (code, out) = run(&mut ssh_command(endpoint, script)?, seconds, stop)?;
     if code == 255 {
         return Err("SSH 连接失败，请检查主机指纹和免密登录。".into());
     }
@@ -307,7 +240,6 @@ fn ssh(
 
 // No file names or paths from the mount record are interpolated into a remote command.
 // du and DriveInfo report different quantities, so the UI labels them separately.
-const UNIX_HOME: &str = r#"LC_ALL=C timeout 180 nice -n 10 du -x -B1 --max-depth=1 -0 -- "$HOME""#;
 const WIN_HOME: &str = r#"
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
@@ -412,6 +344,10 @@ fn parse(bytes: &[u8], windows: bool, partial: bool) -> Reply<Home> {
     }
     let dirs = dirs.into_sorted_vec().into_iter().map(|v| v.0).collect();
     Ok(Home {
+        entries: Vec::new(),
+        relative: String::new(),
+        pending: false,
+        endpoint: None,
         path: path.into_owned(),
         total,
         dirs,
@@ -420,8 +356,19 @@ fn parse(bytes: &[u8], windows: bool, partial: bool) -> Reply<Home> {
     })
 }
 
-fn home(alias: &Endpoint, stop: &AtomicBool) -> Reply<Home> {
-    let (code, out) = ssh(alias, "uname -s", 10, stop)?;
+fn home(
+    alias: &Endpoint,
+    relative: &str,
+    stop: &AtomicBool,
+    tx: &async_channel::Sender<Reply<Home>>,
+) -> Reply<Home> {
+    let (code, out) = ssh(alias, &scan::preview_command(relative)?, 25, stop)?;
+    if let Some(raw) = out.strip_prefix(b"Linux\n") {
+        return scan::linux(alias, relative, code, raw, stop, tx);
+    }
+    if !relative.is_empty() {
+        return Err("远程目录已变化，请重新分析主目录。".into());
+    }
     if String::from_utf8_lossy(&out)
         .to_ascii_lowercase()
         .contains("sftp connections only")
@@ -444,38 +391,30 @@ fn home(alias: &Endpoint, stop: &AtomicBool) -> Reply<Home> {
         }
         return parse_macos(&raw, code == 1);
     }
-    let windows = code != 0
-        || !String::from_utf8_lossy(&out)
-            .lines()
-            .any(|s| s.trim() == "Linux");
-    let (code, out) = if windows {
-        let encoded = STANDARD.encode(
-            WIN_HOME
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect::<Vec<u8>>(),
-        );
-        ssh(
-            alias,
-            &format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}"),
-            190,
-            stop,
-        )?
-    } else {
-        ssh(alias, UNIX_HOME, 190, stop)?
-    };
+    let encoded = STANDARD.encode(
+        WIN_HOME
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<u8>>(),
+    );
+    let (code, out) = ssh(
+        alias,
+        &format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}"),
+        190,
+        stop,
+    )?;
     match code {
-        0 | 1 => parse(&out, windows, code == 1),
+        0 | 1 => parse(&out, true, code == 1),
         124 => Err("统计超过 3 分钟，已超时。".into()),
         _ => Err("无法执行远端统计。需要 Linux 的 GNU du 或 Windows PowerShell。".into()),
     }
 }
 
-pub fn analyze(alias: Endpoint, job: &Job) -> Receiver<Reply<Home>> {
-    let (tx, rx) = async_channel::bounded(1);
+pub fn analyze(alias: Endpoint, relative: String, job: &Job) -> Receiver<Reply<Home>> {
+    let (tx, rx) = async_channel::bounded(2);
     let stop = job.token();
     thread::spawn(move || {
-        let _ = tx.send_blocking(home(&alias, &stop));
+        let _ = tx.send_blocking(home(&alias, &relative, &stop, &tx));
     });
     rx
 }

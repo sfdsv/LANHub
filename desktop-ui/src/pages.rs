@@ -1,5 +1,59 @@
 use super::*;
+use crate::pagination::Page;
 use gpui::{ExternalPaths, PathPromptOptions};
+
+const DEVICE_TOOLS: f32 = 34.;
+const CLIPBOARD_CARD: f32 = 64.;
+
+#[derive(Clone, Copy)]
+struct DeviceSpacing {
+    gap: f32,
+    pad: f32,
+    row_gap: f32,
+}
+
+impl DeviceSpacing {
+    // Two header lines, the folder action, both borders and the divider.
+    fn stride(self) -> f32 {
+        43. + 30. + 3. + 2. * (self.pad + self.row_gap) + self.gap
+    }
+}
+
+fn device_page(
+    total: usize,
+    anchor: usize,
+    height: f32,
+    share_height: f32,
+) -> (Page, DeviceSpacing) {
+    let fit = |spacing: DeviceSpacing| {
+        let extra = if share_height > 0. {
+            share_height + spacing.gap
+        } else {
+            0.
+        };
+        // The final card has no trailing gap.
+        let room = height - DEVICE_TOOLS - CLIPBOARD_CARD - spacing.gap - extra;
+        Page::fit(total, anchor, room, spacing.stride())
+    };
+    let normal = DeviceSpacing {
+        gap: 12.,
+        pad: 9.,
+        row_gap: 6.,
+    };
+    let page = fit(normal);
+    if page.pages > 1 {
+        let compact = DeviceSpacing {
+            gap: 8.,
+            pad: 4.,
+            row_gap: 3.,
+        };
+        let denser = fit(compact);
+        if denser.size > page.size {
+            return (denser, compact);
+        }
+    }
+    (page, normal)
+}
 
 fn items(data: &Value) -> &[Value] {
     data.as_array().map(Vec::as_slice).unwrap_or_default()
@@ -333,102 +387,157 @@ impl Hub {
         form
     }
 
-    pub(super) fn devices(&self, cx: &mut Context<Self>) -> Div {
-        let devices = items(&self.data["devices"]);
+    fn clipboard_bar(&self, cx: &mut Context<Self>) -> (Div, Option<Div>) {
         let active = paired(&self.data).find(|d| d["id"] == self.data["active"]);
         let standalone = self.data["standalone"] == true;
         let can_select = !standalone && paired(&self.data).any(|d| d["id"] != self.data["active"]);
         let enabled = self.data["enabled"] == true;
         let state = connections::clipboard_state(&self.data);
         let detail = match active {
-            _ if standalone => "请从 LANHub 托盘管理同步。".into(),
-            Some(d) if enabled && state != "已连接" => format!(
-                "{}  ·  {}。请确认对方已开启同步。",
-                s(&d["name"]),
-                clipboard_route(d)
-            ),
+            _ if standalone => "请从托盘管理同步".into(),
+            Some(d) if enabled && state != "已连接" => {
+                format!("{} · {}", s(&d["name"]), clipboard_route(d))
+            }
             Some(d) => s(&d["name"]),
-            None if enabled => "原设备不可用，请关闭同步或选择其他设备。".into(),
-            None if can_select => "选择已配对设备，在两端分别开启同步。".into(),
-            None => "请先完成设备配对。".into(),
+            None if enabled => "原设备不可用，请关闭同步或切换设备".into(),
+            None if can_select => "请选择同步设备".into(),
+            None => "请先配对设备".into(),
         };
-        let body = list().child(
-            surface().child(
-                row()
-                    .gap(px(12.))
-                    .child(icon(
-                        "clipboard",
-                        22.,
-                        if state == "已连接" { TEAL } else { QUIET },
-                    ))
-                    .child(info(format!("剪贴板同步  ·  {state}"), detail))
-                    .when(can_select, |v| {
-                        v.child(button(
-                            "clip-choose",
-                            if active.is_some() {
-                                "切换设备"
-                            } else {
-                                "选择设备"
-                            },
-                            cx,
-                            |h, _, cx| h.begin("clipboard-选择剪贴板同步设备", cx),
-                        ))
-                    })
-                    .when(!standalone && active.is_some() && enabled, |v| {
-                        v.child(button("refresh", "重连", cx, |h, _, cx| {
-                            h.run("reconnect", json!({}), cx)
-                        }))
-                    })
-                    .when(!standalone && (active.is_some() || enabled), |v| {
-                        let selected = active.cloned();
-                        v.child(switch("clip", enabled, cx, move |h, _, cx| {
-                            if enabled {
-                                h.run("enable", json!({"value":false}), cx)
-                            } else if let Some(peer) = selected.clone() {
-                                h.confirm_clipboard(peer, cx)
-                            }
-                        }))
-                    }),
-            ),
-        );
-        #[cfg(any(windows, target_os = "macos"))]
-        let body = body.child(self.input_share_card(cx));
-        let mut body = body
+        let color = match state {
+            "已连接" => TEAL,
+            "连接中断" => 0xb84233,
+            _ => QUIET,
+        };
+        let secondary = row()
+            .gap(px(8.))
+            .flex_shrink_0()
+            .when(can_select, |v| {
+                v.child(button(
+                    "clip-choose",
+                    if active.is_some() {
+                        "切换设备"
+                    } else {
+                        "选择设备"
+                    },
+                    cx,
+                    |h, _, cx| h.begin("clipboard-选择剪贴板同步设备", cx),
+                ))
+            })
+            .child(
+                action("connection-details", cx, |h, _, cx| {
+                    h.begin("connections-连接详情", cx)
+                })
+                .h(px(30.))
+                .px(px(6.))
+                .flex_shrink_0()
+                .child(text("连接详情 ›", 13., TEAL)),
+            );
+        // Keep pairing and the sync switch together when the sidebar expands.
+        let (inline, below) = if self.body_width >= 720. {
+            (Some(secondary), None)
+        } else {
+            (None, Some(secondary))
+        };
+        let card = surface()
+            .py(px(8.))
+            .h(px(CLIPBOARD_CARD))
+            .justify_center()
             .child(
                 row()
                     .gap(px(10.))
+                    .child(icon("clipboard", 22., color))
+                    .child(
+                        column()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(3.))
+                            .child(strong(format!("剪贴板同步  ·  {state}"), 15.).truncate())
+                            .child(text(detail, 13., QUIET).truncate()),
+                    )
+                    .children(inline)
                     .child(button("host", "发起配对", cx, |h, _, cx| {
                         h.pair_device(json!({}), true, cx)
                     }))
                     .child(button("join", "输入配对码", cx, |h, _, cx| {
                         h.pair_device(json!({}), false, cx)
                     }))
-                    .child(spacer())
-                    .when(self.data["inputShare"]["followDisplay"] == true, |v| {
-                        v.child(button("display-link", "显示器", cx, |h, _, cx| {
-                            h.begin("display-显示器接线", cx)
-                        }))
+                    .when(!standalone && active.is_some() && enabled, |v| {
+                        v.child(icon_action(
+                            "refresh",
+                            "refresh",
+                            "重新连接",
+                            cx,
+                            |h, _, cx| h.run("reconnect", json!({}), cx),
+                        ))
                     })
-                    .child(button(
-                        "connection-details",
-                        "连接详情",
-                        cx,
-                        |h, _, cx| h.begin("connections-连接详情", cx),
-                    )),
+                    .when(!standalone && (active.is_some() || enabled), |v| {
+                        let selected = active.cloned();
+                        v.child(
+                            switch("clip", enabled, cx, move |h, _, cx| {
+                                if enabled {
+                                    h.run("enable", json!({"value":false}), cx)
+                                } else if let Some(peer) = selected.clone() {
+                                    h.confirm_clipboard(peer, cx)
+                                }
+                            })
+                            .flex_shrink_0(),
+                        )
+                    }),
+            );
+        (card, below)
+    }
+
+    pub(super) fn devices(&self, cx: &mut Context<Self>) -> Div {
+        let devices = items(&self.data["devices"]);
+        #[cfg(any(windows, target_os = "macos"))]
+        let share_height = 120.;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let share_height = 0.;
+        let (page, spacing) = device_page(
+            devices.len(),
+            self.device_anchor,
+            self.body_height,
+            share_height,
+        );
+        let pager = self.disk_pager(page, devices.len(), cx, |h, anchor| {
+            h.device_anchor = anchor;
+            h.device_scroll.set_offset(Default::default());
+        });
+        let visible = &devices[page.start..page.end];
+        let can_drop = self.data["standalone"] != true && visible.iter().any(|d| d["send"] == true);
+        let (clipboard, secondary) = self.clipboard_bar(cx);
+        let show_tools = !devices.is_empty()
+            || secondary.is_some()
+            || self.data["inputShare"]["followDisplay"] == true;
+        let toolbar = row()
+            .gap(px(8.))
+            .h(px(DEVICE_TOOLS))
+            .flex_shrink_0()
+            .children(secondary)
+            .when(self.data["inputShare"]["followDisplay"] == true, |v| {
+                v.child(button("display-link", "显示器", cx, |h, _, cx| {
+                    h.begin("display-显示器接线", cx)
+                }))
+            })
+            .when(
+                !devices.is_empty() && (pager.is_none() || self.body_width < 940.),
+                |v| v.child(text(format!("{} 台设备", devices.len()), 13., QUIET).flex_shrink_0()),
             )
-            .when(!devices.is_empty(), |v| {
-                v.child(
-                    row()
-                        .justify_between()
-                        .child(text(format!("{} 台设备", devices.len()), 13., QUIET))
-                        .when(
-                            devices.iter().any(|d| d["send"] == true)
-                                && self.data["standalone"] != true,
-                            |v| v.child(text("拖到设备上发送", 13., QUIET)),
-                        ),
-                )
-            });
-        for (i, d) in devices.iter().enumerate() {
+            .child(spacer())
+            .when(
+                can_drop && (self.body_width >= 720. || pager.is_none()),
+                |v| v.child(text("拖到设备上发送", 13., QUIET).flex_shrink_0()),
+            )
+            .children(pager);
+        let mut body = column()
+            .id("device-list")
+            .track_scroll(&self.device_scroll)
+            .flex_1()
+            .min_h_0()
+            .gap(px(spacing.gap))
+            .overflow_y_scroll();
+        for (offset, d) in visible.iter().enumerate() {
+            let i = page.start + offset;
             let can_send = d["send"] == true;
             let mut labels = vec![];
             if d["name"] != d["host"] && !s(&d["host"]).is_empty() {
@@ -524,15 +633,15 @@ impl Hub {
                             },
                         ))
                     })
-                    .gap(px(8.))
-                    .py(px(12.))
+                    .gap(px(spacing.row_gap))
+                    .py(px(spacing.pad))
                     .child(top)
                     .child(
                         row()
                             .gap(px(10.))
                             .border_t_1()
                             .border_color(rgb(BORDER))
-                            .pt(px(8.))
+                            .pt(px(spacing.row_gap))
                             .child(
                                 action(("path", i), cx, move |h, _, cx| {
                                     h.edit_folder((*edit).clone(), cx)
@@ -577,9 +686,23 @@ impl Hub {
                     ),
             );
         }
-        body.when(devices.is_empty(), |v| {
+        let body = body.when(devices.is_empty(), |v| {
             v.child(surface().child(text("暂无设备，可添加 SSH 主机或配对。", 14., QUIET)))
-        })
+        });
+        let panel = column()
+            .h(px(self.body_height))
+            .gap(px(spacing.gap))
+            .child(clipboard);
+        #[cfg(any(windows, target_os = "macos"))]
+        let panel = panel.child(
+            column()
+                .id("device-input-share")
+                .max_h(px(share_height))
+                .flex_shrink_0()
+                .overflow_y_scroll()
+                .child(self.input_share_card(cx).py(px(8.))),
+        );
+        panel.when(show_tools, |p| p.child(toolbar)).child(body)
     }
 
     pub(super) fn settings(&self, cx: &mut Context<Self>) -> Div {
@@ -621,6 +744,48 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_spacing_fits_another_device_without_shrinking_controls() {
+        let (page, spacing) = device_page(16, 0, 598., 0.);
+        assert_eq!(page.end, 5);
+        let (single, normal) = device_page(4, 0, 598., 0.);
+        assert_eq!(single.pages, 1);
+        assert!(spacing.stride() < normal.stride());
+    }
+
+    #[test]
+    fn device_pages_keep_cards_below_clipboard_and_toolbar() {
+        for height in [366., 440., 562., 597., 930., 1120.] {
+            for extra in [0., 120.] {
+                let mut seen = Vec::new();
+                let mut anchor = 0;
+                loop {
+                    let (page, spacing) = device_page(41, anchor, height, extra);
+                    let used = DEVICE_TOOLS
+                        + CLIPBOARD_CARD
+                        + extra
+                        + (page.end - page.start) as f32 * spacing.stride()
+                        + if extra > 0. {
+                            2. * spacing.gap
+                        } else {
+                            spacing.gap
+                        };
+                    assert!(used <= height);
+                    seen.extend(page.start..page.end);
+                    let (resized, _) = device_page(41, anchor, height + 172., extra);
+                    assert!((resized.start..resized.end).contains(&anchor));
+                    if page.next() == page.start {
+                        break;
+                    }
+                    anchor = page.next();
+                }
+                assert_eq!(seen, (0..41).collect::<Vec<_>>());
+                assert_eq!(device_page(2, anchor, height, extra).0.end, 2);
+                assert_eq!(device_page(0, anchor, height, extra).0.end, 0);
+            }
+        }
+    }
 
     #[test]
     fn switching_peers_rechecks_visible_grants_but_ignores_unrelated_activity() {

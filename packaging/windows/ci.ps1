@@ -36,6 +36,8 @@ cargo build --locked --release --bins --target $target --jobs 2
 if ($LASTEXITCODE) { throw 'Backend build failed' }
 cargo test --locked --release --bin lanhub --target $target --jobs 2
 if ($LASTEXITCODE) { throw 'Windows clipboard tests failed' }
+cargo test --locked --release --bin lanhub-tray --target $target --jobs 2 -- 'agent::'
+if ($LASTEXITCODE) { throw 'Windows clipboard startup tests failed' }
 cargo test --locked --release --bin lanhub-worker --target $target --jobs 2 -- 'jobs::recovery::tests::'
 if ($LASTEXITCODE) { throw 'Windows transfer recovery tests failed' }
 cargo test --locked --release --bin lanhub-ntfs --target $target --jobs 2

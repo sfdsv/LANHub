@@ -24,7 +24,7 @@ fn clipboard_hint(data: &Value, peer: Option<&Value>) -> String {
             .as_array()
             .is_some_and(|ds| ds.iter().any(|d| d["paired"] == true))
         {
-            "在设备菜单中选择「切换剪贴板到此设备」。"
+            "点击设备名称，选择「切换剪贴板」。"
         } else {
             "两端完成配对后，可分别开启剪贴板同步。"
         }
@@ -180,7 +180,7 @@ mod tests {
     fn clipboard_help_follows_grants_and_status() {
         let peer = json!({"paired":true, "direction":"send", "image":true, "text":false});
         let mut data = json!({"enabled":true,"status":"waiting","devices":[peer]});
-        assert!(clipboard_hint(&data, None).contains("切换剪贴板"));
+        assert!(clipboard_hint(&data, None).contains("「切换剪贴板」"));
         assert!(clipboard_hint(&data, Some(&peer)).contains("47521"));
         data["status"] = "connected".into();
         assert!(clipboard_hint(&data, Some(&peer)).contains("仅发送  ·  图片"));

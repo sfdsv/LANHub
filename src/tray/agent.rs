@@ -30,19 +30,22 @@ const START_TIMEOUT: Duration = Duration::from_secs(4);
 
 fn ready(pid: Option<u32>, record: &str, elapsed: Duration) -> io::Result<bool> {
     let pid = pid.ok_or(io::ErrorKind::BrokenPipe)?;
-    if elapsed >= START_TIMEOUT {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
     let mut fields = record.split_ascii_whitespace();
     // The network loop publishes only after taking the lock, loading both
     // identities and binding the listener. An offline connecting peer may
     // already be retrying by the time we poll; it needn't be online.
-    Ok(fields.next().and_then(|s| s.parse().ok()) == Some(pid)
+    let started = fields.next().and_then(|s| s.parse().ok()) == Some(pid)
         && matches!(
             fields.next(),
             Some("waiting" | "connected" | "disconnected")
         )
-        && fields.next().is_none())
+        && fields.next().is_none();
+    // A native menu can defer tray ticks past the deadline even when
+    // the child published its state promptly.
+    if !started && elapsed >= START_TIMEOUT {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(started)
 }
 
 /// Own only handles created by this tray. PID files are observations, never kill targets.
@@ -219,6 +222,20 @@ fn clipboard_child_observes_owner_eof() {
     let _ = child.kill();
     let _ = child.wait();
     panic!("child survived the owner pipe closing");
+}
+
+#[test]
+fn late_poll_accepts_only_the_live_childs_ready_state() {
+    let elapsed = START_TIMEOUT + Duration::from_secs(1);
+    for status in ["waiting", "connected", "disconnected"] {
+        assert!(ready(Some(71), &format!("71 {status}"), elapsed).unwrap());
+    }
+    for record in ["72 connected", "71 invalid", "71 waiting extra"] {
+        assert_eq!(
+            ready(Some(71), record, elapsed).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
 }
 
 #[test]

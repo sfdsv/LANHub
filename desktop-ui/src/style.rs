@@ -1,10 +1,28 @@
 use super::*;
+
+pub(super) const TITLE_HEIGHT: f32 = 36.;
+pub(super) fn sidebar_width(narrow: bool) -> f32 {
+    if narrow { 76. } else { 200. }
+}
+pub(super) fn client_decorations(window: &Window) -> bool {
+    #[cfg(target_os = "linux")]
+    return matches!(
+        window.window_decorations(),
+        gpui::Decorations::Client { .. }
+    ) && !window.is_fullscreen();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window;
+        false
+    }
+}
+
 // GNOME on Wayland delegates the title bar and all resize edges to the client.
 #[cfg(target_os = "linux")]
 pub(super) fn client_frame(content: Stateful<Div>, window: &Window, cx: &mut Context<Hub>) -> Div {
     use gpui::{CursorStyle as Cursor, MouseButton, ResizeEdge as Edge};
     let title = row()
-        .h(px(36.))
+        .h(px(TITLE_HEIGHT))
         .flex_shrink_0()
         .bg(rgb(0x122c39))
         .pr(px(6.))
@@ -204,7 +222,7 @@ pub(super) fn switch(
 impl Hub {
     pub(super) fn sidebar(&self, narrow: bool, compact: bool, cx: &mut Context<Self>) -> Div {
         let mut bar = column()
-            .w(px(if narrow { 76. } else { 200. }))
+            .w(px(sidebar_width(narrow)))
             .flex_shrink_0()
             .h_full()
             .bg(rgb(0x122c39))
@@ -293,6 +311,27 @@ pub(super) fn icon_action(
         .tooltip(move |_, cx| cx.new(|_| Hint(hint)).into())
 }
 
+// Keep navigation separate from real entries, selection and path validation.
+pub(super) fn parent_row(
+    id: &'static str,
+    cx: &mut Context<Hub>,
+    apply: impl Fn(&mut Hub, &mut Window, &mut Context<Hub>) + 'static,
+) -> Stateful<Div> {
+    action(id, cx, apply)
+        .flex_shrink_0()
+        .w_full()
+        .h(px(44.))
+        .justify_start()
+        .hover(|s| s.bg(rgb(0xe5f4f1)))
+        .child(icon("folder", 18., TEAL))
+        .child(
+            text("..", 16., INK)
+                .font_weight(FontWeight::BOLD)
+                .pb(px(6.)),
+        )
+        .tooltip(|_, cx| cx.new(|_| Hint("上一级")).into())
+}
+
 pub(super) fn refresh_button(
     cx: &mut Context<Hub>,
     apply: impl Fn(&mut Hub, &mut Window, &mut Context<Hub>) + 'static,
@@ -335,4 +374,23 @@ pub(super) fn s(value: &Value) -> String {
 }
 pub(super) fn list() -> Div {
     column().w_full().flex_shrink_0().gap(px(12.)).pb(px(20.))
+}
+
+pub(super) const STATUS_HEIGHT: f32 = 42.;
+
+pub(super) fn status_bar() -> Div {
+    row()
+        .gap(px(12.))
+        .border_t_1()
+        .border_color(rgb(BORDER))
+        .h(px(STATUS_HEIGHT))
+        .flex_shrink_0()
+}
+
+pub(super) fn status_indicator(label: impl Into<SharedString>, color: u32) -> Div {
+    row()
+        .gap(px(6.))
+        .flex_shrink_0()
+        .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
+        .child(text(label, 13., color))
 }

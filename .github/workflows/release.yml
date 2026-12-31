@@ -34,7 +34,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Check package scripts and Rust formatting
         run: |
-          for file in packaging/*.sh packaging/{linux,windows}/*.sh; do bash -n "$file"; done
+          for file in packaging/*.sh packaging/{linux,windows,macos}/*.sh; do bash -n "$file"; done
           shellcheck packaging/release-version.sh packaging/linux/ci.sh
           for manifest in Cargo.toml desktop-ui/Cargo.toml nautilus/Cargo.toml; do
             cargo fmt --manifest-path "$manifest" --all --check

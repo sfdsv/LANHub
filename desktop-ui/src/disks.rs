@@ -1,7 +1,12 @@
 //! Network disks. The worker owns the mount table and revalidates every
 //! operation. Viewing saved parameters never connects to a remote host.
 use super::*;
-use crate::{remote_space as space, usage::Volume};
+use crate::{pagination::Page, remote_space as space, usage::Volume};
+
+#[path = "nas/mod.rs"]
+mod nas;
+#[path = "remote_report.rs"]
+mod remote_report;
 
 fn smb(entry: &Value) -> bool {
     entry["protocol"] == "smb"
@@ -40,13 +45,46 @@ fn free_drive(status: &Value, target: &str) -> bool {
         && at_target(status, target).is_none()
 }
 
+// Finder can report an escaped SMB URI. Compare its bytes once, without
+// changing the original mount identity used for opening and unmounting.
+fn share_matches(live: &str, saved: &str) -> bool {
+    let Some(uri) = live.strip_prefix("smb:") else {
+        return live.eq_ignore_ascii_case(saved);
+    };
+    if uri.eq_ignore_ascii_case(saved) {
+        return true;
+    }
+    let mut bytes = uri.as_bytes();
+    for expected in saved.bytes() {
+        let actual = match bytes {
+            [b'%', hi, lo, rest @ ..] => {
+                let (Some(hi), Some(lo)) = ((*hi as char).to_digit(16), (*lo as char).to_digit(16))
+                else {
+                    return false;
+                };
+                bytes = rest;
+                (hi * 16 + lo) as u8
+            }
+            [byte, rest @ ..] => {
+                bytes = rest;
+                *byte
+            }
+            [] => return false,
+        };
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return false;
+        }
+    }
+    bytes.is_empty()
+}
+
 fn same_share(status: &Value, source: &str) -> bool {
     status["mounts"].as_array().is_some_and(|rows| {
         rows.iter().any(|v| {
             smb(v)
                 && v["source"]
                     .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(source))
+                    .is_some_and(|s| share_matches(s, source))
         })
     })
 }
@@ -166,7 +204,153 @@ fn mount_args(
 
 const NEW: &str = "disk-新建网络磁盘";
 const EDIT: &str = "disk-修改挂载参数";
+const DETAILS: &str = "disk-挂载状态";
 const WARN: u32 = 0xab461f;
+
+const GAP: f32 = 12.;
+const TOOLBAR: f32 = 36.;
+const LOCAL: f32 = 72.;
+const MOUNT_HEIGHT: f32 = 100.;
+const HISTORY_HEIGHT: f32 = 132.;
+const PAGER_BREAKPOINT: f32 = 724.;
+
+// An unavailable provider may also mean a failed session or driver check.
+// The tray currently reports package failures through its diagnostic string.
+fn needs_install(status: &Value, share: bool) -> bool {
+    if share {
+        return status["smbAvailable"] == false
+            && cfg!(target_os = "linux")
+            && status["smbMessage"]
+                .as_str()
+                .is_some_and(|message| message.contains("gvfs-backends"));
+    }
+    status["available"] == false
+        && (cfg!(any(windows, target_os = "macos"))
+            || status["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("安装 SSHFS")))
+}
+
+fn mount_details_label(status: &Value) -> &'static str {
+    if needs_install(status, false) || needs_install(status, true) {
+        "安装说明 ›"
+    } else if status["available"] == false || status["smbAvailable"] == false {
+        "排查说明 ›"
+    } else {
+        "详情 ›"
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn package_command(share: bool) -> &'static str {
+    if share {
+        "sudo apt install gvfs-backends libglib2.0-bin"
+    } else {
+        "sudo apt install sshfs fuse3 openssh-client"
+    }
+}
+
+fn mount_help(share: bool, install: bool, cx: &mut Context<Hub>) -> Div {
+    #[cfg(target_os = "linux")]
+    {
+        if !install {
+            return text(
+                if share {
+                    "请在图形桌面会话中检查 GVfs 和会话总线，然后重新检测。"
+                } else {
+                    "请使用普通用户的桌面会话，检查 /dev/fuse 和用户级 systemd 服务。"
+                },
+                13.,
+                QUIET,
+            );
+        }
+        let command = package_command(share);
+        row()
+            .gap(px(8.))
+            .flex_wrap()
+            .child(text("Ubuntu", 13., QUIET))
+            .child(strong(command, 13.))
+            .child(button(
+                if share {
+                    "copy-smb-install"
+                } else {
+                    "copy-sshfs-install"
+                },
+                "复制命令",
+                cx,
+                move |hub, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.into()));
+                    hub.note = "已复制安装命令".into();
+                },
+            ))
+    }
+    #[cfg(windows)]
+    {
+        let _ = install;
+        if share {
+            return text(
+                "SMB 由 Windows 提供，请在资源管理器中检查共享连接和当前登录会话。",
+                13.,
+                QUIET,
+            );
+        }
+        column()
+            .gap(px(8.))
+            .child(text(
+                "先安装 WinFsp，再安装 SSHFS-Win。请核对发布者并按系统提示授权。",
+                13.,
+                INK,
+            ))
+            .child(
+                row()
+                    .gap(px(8.))
+                    .child(button("winfsp", "WinFsp 发布页", cx, |_, _, cx| {
+                        cx.open_url("https://github.com/winfsp/winfsp/releases")
+                    }))
+                    .child(button(
+                        "sshfs-win",
+                        "SSHFS-Win 发布页",
+                        cx,
+                        |_, _, cx| cx.open_url("https://github.com/winfsp/sshfs-win/releases"),
+                    )),
+            )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = install;
+        if share {
+            return text(
+                "SMB 由 macOS 提供，请在访达中检查共享和登录提示。",
+                13.,
+                QUIET,
+            );
+        }
+        column().gap(px(8.))
+            .child(text("先安装 macFUSE，再安装 SSHFS。请核对发布者并按系统提示授权。sshfs 应位于 /opt/homebrew/bin 或 /usr/local/bin。",13., INK))
+            .child(row().child(button("macfuse", "macFUSE 与 SSHFS 下载页", cx, |_, _, cx| cx.open_url("https://macfuse.github.io/"))))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (share, install, cx);
+        text("请检查系统挂载组件和当前用户权限。", 13., QUIET)
+    }
+}
+
+fn mount_page(history: bool, total: usize, anchor: usize, height: f32, width: f32) -> Page {
+    let available = height - TOOLBAR - STATUS_HEIGHT - 2. * GAP;
+    let (head, stride) = if history {
+        (0., HISTORY_HEIGHT + GAP)
+    } else {
+        (LOCAL + GAP, MOUNT_HEIGHT + GAP)
+    };
+    let fit = |extra: f32| Page::fit(total, anchor, available - head + GAP - extra, stride);
+    let page = fit(0.);
+    if page.pages > 1 && width < PAGER_BREAKPOINT {
+        fit(TOOLBAR + GAP)
+    } else {
+        page
+    }
+}
 
 fn last_used(entry: &Value) -> String {
     let time = entry["lastUsed"]
@@ -190,12 +374,15 @@ fn last_used(entry: &Value) -> String {
 enum DiskView {
     #[default]
     Mounted,
+    Nas,
     History,
     Report,
 }
 
 #[derive(Default)]
 pub(super) struct DiskState {
+    nas: nas::State,
+    remote: remote_report::State,
     volumes: HashMap<String, space::Reply<Volume>>,
     checking: Option<space::Job>,
     scan_instance: String,
@@ -208,6 +395,9 @@ pub(super) struct DiskState {
     message: String,
     failed: bool,
     view: DiskView,
+    mounted_anchor: usize,
+    history_anchor: usize,
+    scroll: gpui::ScrollHandle,
     trail: crate::navigation::Trail<DiskView>,
     draft: Draft,
 }
@@ -246,6 +436,83 @@ impl Draft {
 }
 
 impl DiskState {
+    fn status_line(&self) -> (&str, u32) {
+        if !self.busy.is_empty() {
+            return (&self.busy, TEAL);
+        }
+        if self.failed && !self.message.is_empty() {
+            return (&self.message, WARN);
+        }
+        if self.status.is_null() {
+            return ("挂载状态未知，请刷新", WARN);
+        }
+        if let Some(problem) = self.status["historyWarning"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            return (problem, WARN);
+        }
+        if self.no_drive() {
+            return ("没有空闲盘符", WARN);
+        }
+        if !needs_install(&self.status, false)
+            && let Some(problem) = self.ssh_problem()
+        {
+            return (problem, WARN);
+        }
+        if !needs_install(&self.status, true)
+            && let Some(problem) = self.status["smbMessage"].as_str().filter(|s| !s.is_empty())
+        {
+            return (problem, WARN);
+        }
+        if !self.message.is_empty() {
+            return (&self.message, TEAL);
+        }
+        if self.rows("mounts").is_empty() {
+            ("", QUIET)
+        } else {
+            ("修改或删除会影响远端原件", QUIET)
+        }
+    }
+
+    fn report_entry(&self) -> Option<(usize, &Value)> {
+        self.rows("mounts").iter().enumerate().find(|(_, entry)| {
+            self.analysis_alias(entry).is_some() && entry["instance"] == self.scan_instance
+        })
+    }
+
+    fn change_status(&mut self, status: Value, focus_new: bool) {
+        // Keep the full inventory for mount ownership and conflict checks.
+        if focus_new
+            && let Some(after) = status["mounts"].as_array()
+            && let Some(i) = after.iter().position(|entry| {
+                entry["owned"] == true
+                    && !self.rows("mounts").iter().any(|old| {
+                        old["target"] == entry["target"] && old["source"] == entry["source"]
+                    })
+            })
+        {
+            self.mounted_anchor = i;
+            self.scroll.set_offset(Default::default());
+        }
+        self.status = status;
+        self.mounted_anchor = self
+            .mounted_anchor
+            .min(self.rows("mounts").len().saturating_sub(1));
+        self.history_anchor = self
+            .history_anchor
+            .min(self.rows("history").len().saturating_sub(1));
+    }
+
+    fn go_to(&mut self, history: bool, anchor: usize) {
+        if history {
+            self.history_anchor = anchor;
+        } else {
+            self.mounted_anchor = anchor;
+        }
+        self.scroll.set_offset(Default::default());
+    }
+
     fn visit(&mut self, next: DiskView) -> bool {
         if next == self.view
             || (next == DiskView::Report && self.scan.is_none() && self.report.is_none())
@@ -253,6 +520,7 @@ impl DiskState {
             return false;
         }
         self.trail.visit(self.view);
+        self.scroll.set_offset(Default::default());
         self.view = next;
         true
     }
@@ -260,6 +528,7 @@ impl DiskState {
     fn travel(&mut self, direction: gpui::NavigationDirection) -> bool {
         while let Some(view) = self.trail.step(self.view, direction) {
             if view != self.view {
+                self.scroll.set_offset(Default::default());
                 self.view = view;
                 return true;
             }
@@ -273,7 +542,9 @@ impl DiskState {
         self.scan = None;
         self.report = None;
         self.scan_instance.clear();
+        self.remote = Default::default();
         if self.view == DiskView::Report {
+            self.scroll.set_offset(Default::default());
             self.view = DiskView::Mounted;
         }
         self.trail.retain(|view| *view != DiskView::Report);
@@ -315,7 +586,7 @@ impl DiskState {
                 self.status["message"]
                     .as_str()
                     .filter(|v| !v.is_empty())
-                    .unwrap_or("请先在本机安装 SSHFS。"),
+                    .unwrap_or("无法确认 SSHFS 状态，请重新检测。"),
             )
         } else if !self.alias_error.is_empty() {
             Some(&self.alias_error)
@@ -364,7 +635,8 @@ impl DiskState {
                 draft.drive = target;
             }
         } else {
-            draft.smb = !self.available(false);
+            draft.smb =
+                !self.available(false) || (self.view == DiskView::Nas && self.available(true));
             draft.drive = self.drives().next().unwrap_or_default().to_owned();
         }
         draft.choosing_alias = draft.alias.is_empty();
@@ -378,6 +650,12 @@ impl Hub {
         direction: gpui::NavigationDirection,
         cx: &mut Context<Self>,
     ) {
+        if self.modal == DETAILS {
+            if direction == gpui::NavigationDirection::Back {
+                self.close(cx);
+            }
+            return;
+        }
         if !matches!(self.modal, NEW | EDIT) || !self.disks.busy.is_empty() {
             return;
         }
@@ -390,6 +668,11 @@ impl Hub {
 
     fn display_disk_view(&mut self, view: DiskView, cx: &mut Context<Self>) {
         if self.disks.visit(view) {
+            if view == DiskView::Report
+                && let Some((index, _)) = self.disks.report_entry()
+            {
+                self.disks.mounted_anchor = index;
+            }
             self.branch_navigation();
             cx.notify();
         }
@@ -400,6 +683,12 @@ impl Hub {
         direction: gpui::NavigationDirection,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.disks.view == DiskView::Nas && self.nas_navigation(direction, cx) {
+            return true;
+        }
+        if self.disks.view == DiskView::Report && self.report_navigation(direction, cx) {
+            return true;
+        }
         let handled = self.disks.travel(direction);
         if handled {
             cx.notify();
@@ -408,14 +697,16 @@ impl Hub {
     }
 
     fn read_volumes(&mut self, cx: &mut Context<Self>) {
+        self.scan_nas(cx);
         let d = &mut self.disks;
-        if !d
-            .rows("mounts")
-            .iter()
-            .any(|entry| d.analysis_alias(entry).is_some() && entry["instance"] == d.scan_instance)
-        {
+        if d.report_entry().is_none() && !d.remote.moving() {
             d.discard_report();
         }
+        self.probe_volumes(cx);
+    }
+
+    fn probe_volumes(&mut self, cx: &mut Context<Self>) {
+        let d = &mut self.disks;
         let targets = std::iter::once(String::new())
             .chain(d.rows("mounts").iter().filter_map(|item| {
                 item["target"]
@@ -451,47 +742,6 @@ impl Hub {
         .detach();
     }
 
-    fn analyze_home(&mut self, entry: &Value, cx: &mut Context<Self>) {
-        if self.disks.scan.is_some() || self.disks.analysis_alias(entry).is_none() {
-            return;
-        }
-        let job = space::Job::default();
-        let token = job.token();
-        self.disks.discard_report();
-        self.disks.scan_instance = s(&entry["instance"]);
-        self.disks.scan = Some(job);
-        self.display_disk_view(DiskView::Report, cx);
-        let args =
-            json!({"source":entry["source"],"target":entry["target"],"instance":entry["instance"]});
-        self.call("sshMountInspect", args, cx, move |h, result, cx| {
-            let Some(job) = h.disks.scan.as_ref().filter(|job| job.matches(&token)) else {
-                return;
-            };
-            let rx = match result.and_then(space::Endpoint::checked) {
-                Ok(endpoint) => space::analyze(endpoint, job),
-                Err(e) => {
-                    h.disks.report = Some(Err(e));
-                    h.disks.scan = None;
-                    return;
-                }
-            };
-            cx.spawn(async move |this, cx| {
-                let result = rx
-                    .recv()
-                    .await
-                    .unwrap_or_else(|_| Err("未能完成远端统计。".into()));
-                let _ = this.update(cx, |h, cx| {
-                    if h.disks.scan.as_ref().is_some_and(|job| job.matches(&token)) {
-                        h.disks.report = Some(result);
-                        h.disks.scan = None;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        });
-    }
-
     pub(super) fn enter_disks(&mut self, cx: &mut Context<Self>) {
         if !self.disks.busy.is_empty() {
             return;
@@ -524,10 +774,13 @@ impl Hub {
                 disks.failed = reply.is_err();
                 match reply {
                     Ok(status) => {
-                        disks.status = status;
+                        disks.change_status(status, false);
                         hub.read_volumes(cx);
                     }
-                    Err(error) => disks.message = error,
+                    Err(error) => {
+                        disks.message = error;
+                        hub.scan_nas(cx);
+                    }
                 }
             });
         });
@@ -562,7 +815,7 @@ impl Hub {
                 Ok(status) => {
                     // Older workers returned null when opening a folder.
                     if status.is_object() {
-                        state.status = status;
+                        state.change_status(status, matches!(op, "sshMount" | "sshRemount"));
                     }
                     if matches!(op, "sshMount" | "sshRemount") {
                         state.visit(DiskView::Mounted);
@@ -578,6 +831,10 @@ impl Hub {
     }
 
     fn unmount_disk(&mut self, entry: &Value, cx: &mut Context<Self>) {
+        if self.nas_busy() || self.remote_moving() {
+            self.note = "请先等待当前操作结束。".into();
+            return;
+        }
         let Some(args) = manage_args(entry) else {
             return;
         };
@@ -741,7 +998,7 @@ impl Hub {
                     )
             }
             Some(Ok(_)) => text("容量不可用", 13., QUIET),
-            Some(Err(e)) => text(e.clone(), 13., WARN),
+            Some(Err(e)) => text(e.clone(), 13., WARN).truncate(),
             None => text("正在读取容量…", 13., QUIET),
         }
     }
@@ -770,11 +1027,18 @@ impl Hub {
                 )
                 .flex_shrink_0(),
             );
-        let mut panel = None;
+        if smb(entry) {
+            let target = entry.clone();
+            head = head.child(button(
+                ("nas-files", i),
+                "浏览传输",
+                cx,
+                move |h, _, cx| h.open_live_share(&target, cx),
+            ));
+        }
         if alias.is_some() {
             let d = &self.disks;
-            let selected = entry["instance"] == d.scan_instance;
-            if selected && d.view != DiskView::Report && (d.scan.is_some() || d.report.is_some()) {
+            if entry["instance"] == d.scan_instance && (d.scan.is_some() || d.report.is_some()) {
                 let label = if d.scan.is_some() {
                     "查看进度"
                 } else {
@@ -783,31 +1047,14 @@ impl Hub {
                 head = head.child(button(("home-show", i), label, cx, |h, _, cx| {
                     h.display_disk_view(DiskView::Report, cx)
                 }));
-            } else if d.scan.is_none() {
+            } else if !d.remote.moving() {
                 let current = entry.clone();
-                let label = if selected && d.report.is_some() {
-                    "重新分析"
-                } else {
-                    "分析主目录"
-                };
-                head = head.child(button(("home-scan", i), label, cx, move |h, _, cx| {
-                    h.analyze_home(&current, cx)
-                }));
-                if selected && let Some(result) = &d.report {
-                    head = head.child(button(("home-close", i), "收起", cx, |h, _, cx| {
-                        h.display_disk_view(DiskView::Mounted, cx)
-                    }));
-                    panel = Some(match result {
-                        Ok(summary) => home_summary(summary),
-                        Err(error) => text(error.clone(), 13., WARN),
-                    });
-                }
-            } else if selected {
-                head = head.child(button(("home-cancel", i), "取消分析", cx, |h, _, _| {
-                    h.disks.scan = None;
-                    h.disks.report = Some(Err("已取消本次查询。".into()));
-                }));
-                panel = Some(text("正在统计远端主目录…", 13., TEAL));
+                head = head.child(button(
+                    ("home-scan", i),
+                    "分析主目录",
+                    cx,
+                    move |h, _, cx| h.analyze_home(&current, cx),
+                ));
             }
         }
         if self.disks.busy.is_empty()
@@ -828,13 +1075,18 @@ impl Hub {
                     move |hub, _, cx| hub.unmount_disk(&unmount, cx),
                 ));
         }
+        let target = s(&entry["target"]);
+        let location = if target.starts_with("smb://") {
+            format!("系统共享  {target}")
+        } else {
+            format!("本机  {target}")
+        };
         surface()
             .py(px(9.))
             .gap(px(3.))
             .child(head)
-            .child(text(format!("本机  {}", s(&entry["target"])), 13., QUIET))
+            .child(text(location, 13., QUIET).truncate())
             .child(self.volume_line(&s(&entry["target"])))
-            .children(panel)
     }
 
     fn history_disk(&self, i: usize, entry: &Value, cx: &mut Context<Self>) -> Div {
@@ -887,31 +1139,34 @@ impl Hub {
                 move |hub, _, cx| hub.forget_disk(&item, cx),
             ));
         }
-        let mut card = surface()
-            .py(px(10.))
-            .gap(px(4.))
-            .child(head)
-            .child(text(format!("远端  {}", s(&entry["remote"])), 13., QUIET))
-            .child(text(format!("本机  {}", s(&entry["target"])), 14., INK))
-            .child(text(last_used(entry), 13., QUIET));
+        let mut footer = row().gap(px(8.)).child(
+            text(last_used(entry), 13., QUIET)
+                .flex_1()
+                .min_w_0()
+                .truncate(),
+        );
         if missing {
-            card = card.child(text("SSH 别名已失效，请更换主机。", 13., WARN));
+            footer = footer.child(text("SSH 别名已失效", 13., WARN));
         }
         if let Some(issue) = problem {
-            card = card.child(text(
-                issue,
-                13.,
-                if issue == "已挂载到此位置" {
-                    TEAL
-                } else {
-                    WARN
-                },
-            ));
+            footer = footer.child(if issue == "已挂载到此位置" {
+                text("已挂载", 13., TEAL)
+            } else {
+                text(issue, 13., WARN)
+            });
         }
-        card
+        surface()
+            .h(px(HISTORY_HEIGHT))
+            .justify_center()
+            .py(px(8.))
+            .gap(px(4.))
+            .child(head)
+            .child(text(format!("远端  {}", s(&entry["remote"])), 13., QUIET).truncate())
+            .child(text(format!("本机  {}", s(&entry["target"])), 14., INK).truncate())
+            .child(footer)
     }
 
-    pub(super) fn disk_status(&self) -> Div {
+    pub(super) fn disk_status(&self, cx: &mut Context<Self>) -> Div {
         let disks = &self.disks;
         let status = &disks.status;
         if status.is_null() {
@@ -949,8 +1204,22 @@ impl Hub {
                 QUIET,
             ));
         }
+        #[cfg(target_os = "macos")]
+        if status["available"] == true {
+            card = card.child(text(
+                "需安装 macFUSE 才能挂载。请在主目录内选择自己拥有的空目录。",
+                13.,
+                QUIET,
+            ));
+        }
+        if status["available"] == false {
+            card = card.child(mount_help(false, needs_install(status, false), cx));
+        }
         if let Some(info) = status["smbMessage"].as_str().filter(|v| !v.is_empty()) {
             card = card.child(text(info.to_owned(), 13., WARN));
+        }
+        if status["smbAvailable"] == false {
+            card = card.child(mount_help(true, needs_install(status, true), cx));
         }
         if disks.no_drive() {
             card = card.child(text("本机没有空闲盘符。", 13., WARN));
@@ -967,100 +1236,171 @@ impl Hub {
         card
     }
 
+    fn mount_status_bar(&self, cx: &mut Context<Self>) -> Div {
+        let disks = &self.disks;
+        let status = &disks.status;
+        if self.nas_busy() {
+            return self.nas_task_bar(cx);
+        }
+        let mut bar = status_bar();
+        for (label, key) in [("SSHFS", "available"), ("SMB", "smbAvailable")] {
+            if let Some(ready) = status[key].as_bool() {
+                let state = if !ready {
+                    "不可用"
+                } else if cfg!(target_os = "macos") && key == "available" {
+                    "已安装"
+                } else {
+                    "可用"
+                };
+                let color = if ready { TEAL } else { WARN };
+                bar = bar.child(status_indicator(format!("{label} {state}"), color));
+            }
+        }
+        let (message, color) = disks.status_line();
+        bar.child(
+            text(message.to_owned(), 13., color)
+                .flex_1()
+                .min_w_0()
+                .truncate(),
+        )
+        .child(
+            action("disk-details", cx, |h, _, cx| h.begin(DETAILS, cx))
+                .h(px(30.))
+                .px(px(6.))
+                .flex_shrink_0()
+                .child(text(mount_details_label(status), 13., TEAL)),
+        )
+    }
+
     pub(super) fn disks_page(&self, cx: &mut Context<Self>) -> Div {
         let disks = &self.disks;
-        let history_selected = disks.view == DiskView::History;
-        let mut tabs = row().gap(px(8.)).flex_wrap();
-        for (id, label, key, history) in [
-            ("disk-current", "已挂载", "mounts", false),
-            ("disk-history", "挂载历史", "history", true),
+        let history = disks.view == DiskView::History;
+        let report = disks.view == DiskView::Report;
+        let rows = disks.rows(if history { "history" } else { "mounts" });
+        let anchor = if history {
+            disks.history_anchor
+        } else {
+            disks.mounted_anchor
+        };
+        let page = mount_page(
+            history,
+            rows.len(),
+            anchor,
+            self.body_height,
+            self.body_width,
+        );
+        let mut tabs = row().gap(px(8.)).h(px(TOOLBAR)).flex_shrink_0();
+        for (id, label, key, view) in [
+            ("disk-current", "已挂载", "mounts", DiskView::Mounted),
+            ("disk-nas", "NAS", "nas", DiskView::Nas),
+            ("disk-history", "挂载历史", "history", DiskView::History),
         ] {
-            let title = format!("{label}  {}", disks.rows(key).len());
-            let click = move |hub: &mut Hub, _: &mut Window, cx: &mut Context<Hub>| {
-                let view = if history {
-                    DiskView::History
-                } else {
-                    DiskView::Mounted
-                };
-                hub.display_disk_view(view, cx);
-            };
-            tabs = tabs.child(if history_selected == history {
-                primary(id, title, cx, click)
+            let title = if view == DiskView::Nas {
+                self.nas_title()
             } else {
-                button(id, title, cx, click)
-            });
+                format!("{label}  {}", disks.rows(key).len())
+            };
+            let click = move |hub: &mut Hub, _: &mut Window, cx: &mut Context<Hub>| {
+                if view == DiskView::Nas {
+                    hub.show_nas(cx)
+                } else {
+                    hub.display_disk_view(view, cx)
+                }
+            };
+            tabs = tabs.child(
+                if disks.view == view || (report && view == DiskView::Mounted) {
+                    primary(id, title, cx, click)
+                } else {
+                    button(id, title, cx, click)
+                },
+            );
+        }
+        tabs = tabs.child(spacer());
+        if disks.view == DiskView::Nas {
+            return self.nas_page(tabs, cx);
+        }
+        if report {
+            return self.report_page(tabs, cx);
+        }
+        let mut extra = None;
+        if let Some(pager) = self.disk_pager(page, rows.len(), cx, move |h, offset| {
+            h.disks.go_to(history, offset)
+        }) {
+            if self.body_width < PAGER_BREAKPOINT {
+                extra = Some(
+                    row()
+                        .h(px(TOOLBAR))
+                        .flex_shrink_0()
+                        .justify_end()
+                        .child(pager),
+                );
+            } else {
+                tabs = tabs.child(pager);
+            }
         }
         if disks.busy.is_empty() {
-            tabs = tabs
-                .child(spacer())
-                .child(refresh_button(cx, |hub, _, cx| hub.enter_disks(cx)));
+            tabs = tabs.child(refresh_button(cx, |hub, _, cx| hub.enter_disks(cx)));
             if disks.can_add() {
                 tabs = tabs.child(primary("disk-add", "新建挂载", cx, |hub, _, cx| {
                     hub.edit_disk(None, cx)
                 }));
             }
         }
-        let mut body = column()
-            .gap(px(12.))
-            .pb(px(20.))
-            .flex_shrink_0()
-            .child(tabs);
-        if !disks.busy.is_empty() {
-            body = body.child(text(disks.busy.clone(), 14., TEAL));
-        } else if !disks.message.is_empty() {
-            body = body.child(text(
-                disks.message.clone(),
-                14.,
-                if disks.failed { WARN } else { TEAL },
-            ));
+        // Only the middle pane scrolls, e.g. a long remote usage report.
+        let mut list = column()
+            .id("network-disk-items")
+            .track_scroll(&disks.scroll)
+            .flex_1()
+            .min_h_0()
+            .gap(px(GAP))
+            .overflow_y_scroll();
+        if !disks.status.is_null() {
+            if !history {
+                list = list.child(
+                    surface()
+                        .h(px(LOCAL))
+                        .py(px(8.))
+                        .gap(px(3.))
+                        .justify_center()
+                        .child(
+                            action("local-title", cx, |h, _, cx| h.navigate(4, cx))
+                                .w_full()
+                                .p(px(4.))
+                                .child(icon("devices", 21., TEAL))
+                                .child(strong("本机 · 主目录所在卷", 15.).flex_1())
+                                .child(text("磁盘分析 ›", 13., TEAL)),
+                        )
+                        .child(self.volume_line("")),
+                );
+            }
+            if rows.is_empty() {
+                list = list.child(surface().child(text(
+                    if history {
+                        "暂无挂载历史"
+                    } else {
+                        "暂无网络磁盘"
+                    },
+                    14.,
+                    QUIET,
+                )));
+            }
+            for (i, item) in rows.iter().enumerate().take(page.end).skip(page.start) {
+                list = list.child(if history {
+                    self.history_disk(i, item, cx)
+                } else {
+                    self.live_disk(i, item, cx)
+                        .h(px(MOUNT_HEIGHT))
+                        .justify_center()
+                });
+            }
         }
-        if disks.status.is_null() {
-            return body;
-        }
-        if !history_selected {
-            body = body.child(
-                surface()
-                    .py(px(9.))
-                    .gap(px(3.))
-                    .child(
-                        action("local-title", cx, |h, _, cx| h.navigate(4, cx))
-                            .w_full()
-                            .p(px(4.))
-                            .child(icon("devices", 21., TEAL))
-                            .child(strong("本机 · 主目录所在卷", 15.).flex_1())
-                            .child(text("磁盘分析 ›", 13., TEAL)),
-                    )
-                    .child(self.volume_line("")),
-            );
-        }
-        let rows = disks.rows(if history_selected {
-            "history"
-        } else {
-            "mounts"
-        });
-        if rows.is_empty() {
-            let label = if history_selected {
-                "暂无挂载历史。"
-            } else if disks.can_add() {
-                "暂无网络磁盘。"
-            } else {
-                "暂无网络磁盘，请检查挂载条件。"
-            };
-            return body
-                .child(self.disk_status())
-                .child(surface().child(text(label, 14., QUIET)));
-        }
-        if history_selected {
-            body = body.child(text("手动挂载，沿用原主机和目录。", 13., QUIET));
-        }
-        for (i, row) in rows.iter().enumerate() {
-            body = body.child(if history_selected {
-                self.history_disk(i, row, cx)
-            } else {
-                self.live_disk(i, row, cx)
-            });
-        }
-        body.child(self.disk_status())
+        column()
+            .h(px(self.body_height))
+            .gap(px(GAP))
+            .child(tabs)
+            .children(extra)
+            .child(list)
+            .child(self.mount_status_bar(cx))
     }
 
     fn disk_aliases(&self, cx: &mut Context<Self>) -> Div {
@@ -1161,6 +1501,38 @@ impl Hub {
 
     pub(super) fn disk_dialog(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.disks;
+        if self.modal == DETAILS {
+            let info = if !state.busy.is_empty() {
+                &state.busy
+            } else {
+                &state.message
+            };
+            return column()
+                .gap(px(10.))
+                .when(!info.is_empty(), |v| {
+                    v.child(text(
+                        info.clone(),
+                        14.,
+                        if state.failed && state.busy.is_empty() {
+                            WARN
+                        } else {
+                            TEAL
+                        },
+                    ))
+                })
+                .when(!state.status.is_null(), |v| v.child(self.disk_status(cx)))
+                .when(state.busy.is_empty(), |v| {
+                    v.child(row().justify_end().child(button(
+                        "mount-recheck",
+                        "重新检测",
+                        cx,
+                        |hub, _, cx| {
+                            hub.close(cx);
+                            hub.enter_disks(cx);
+                        },
+                    )))
+                });
+        }
         let draft = &state.draft;
         let mut form = column().gap(px(12.)).flex_shrink_0();
         if draft.previous.is_null() {
@@ -1302,6 +1674,140 @@ fn home_summary(home: &space::Home) -> Div {
 mod tests {
     use super::*;
     use gpui::NavigationDirection::{Back, Forward};
+
+    #[test]
+    fn network_pages_fit_the_visible_pane_and_cover_all_entries() {
+        for (height, width) in [
+            (364., 582.),
+            (560., 560.),
+            (598., 800.),
+            (930., 1660.),
+            (1320., 1250.),
+        ] {
+            for history in [true, false] {
+                for count in [0, 1, 2, 4, 6, 15, 70] {
+                    let mut offset = 0;
+                    loop {
+                        let page = mount_page(history, count, offset, height, width);
+                        let header = if page.pages > 1 && width < PAGER_BREAKPOINT {
+                            2. * TOOLBAR + GAP
+                        } else {
+                            TOOLBAR
+                        };
+                        let used = header
+                            + STATUS_HEIGHT
+                            + 2. * GAP
+                            + if history { 0. } else { LOCAL + GAP }
+                            + (page.end - page.start) as f32
+                                * (if history {
+                                    HISTORY_HEIGHT
+                                } else {
+                                    MOUNT_HEIGHT
+                                } + GAP)
+                            - GAP;
+                        assert!(used <= height, "needed {used} of {height} for {page:?}");
+                        assert_eq!(page.start, offset);
+                        if page.end == count {
+                            break;
+                        }
+                        assert_eq!(page.next(), page.end);
+                        assert!(page.next() > offset);
+                        offset = page.next();
+                    }
+                }
+            }
+        }
+        assert_eq!(mount_page(true, 6, 0, 930., 1660.).end, 5);
+        assert_eq!(mount_page(false, 4, 0, 930., 1660.).pages, 1);
+    }
+
+    #[test]
+    fn tabs_keep_offsets_and_prune_deleted_pages_without_losing_reports() {
+        let mut state = DiskState {
+            aliases: vec!["dev".into()],
+            ..Default::default()
+        };
+        let mounts:Vec<_>=(0..8).map(|i|json!({"source":"dev:/work","target":format!("/mnt/{i}"),"instance":format!("mount-{i}"),"owned":true})).collect();
+        state.change_status(json!({"mounts":mounts,"history":[1,2,3,4,5,6]}), false);
+        state.go_to(false, 6);
+        state.visit(DiskView::History);
+        state.go_to(true, 5);
+        state.travel(Back);
+        assert_eq!((state.mounted_anchor, state.history_anchor), (6, 5));
+        state.scan_instance = "mount-7".into();
+        assert_eq!(state.report_entry().unwrap().0, 7);
+        state.change_status(json!({"mounts":mounts[..3].to_vec(),"history":[1]}), false);
+        assert_eq!((state.mounted_anchor, state.history_anchor), (2, 0));
+        assert!(state.report_entry().is_none());
+        state.change_status(json!({"mounts":mounts,"history":[]}), true);
+        assert_eq!(state.mounted_anchor, 3);
+    }
+
+    #[test]
+    fn installation_help_requires_a_missing_component() {
+        for status in [
+            Value::Null,
+            json!({}),
+            json!({"available":true,"smbAvailable":true,"smbMessage":"暂时无法核实 SMB 归属"}),
+            json!({"windows":true,"available":true,"drives":[]}),
+        ] {
+            assert_eq!(mount_details_label(&status), "详情 ›");
+        }
+        assert_eq!(
+            mount_details_label(&json!({"smbAvailable":false, "smbMessage":"会话异常"})),
+            "排查说明 ›"
+        );
+        assert_eq!(
+            mount_details_label(
+                &json!({"available":false,"message":"需要安装 SSHFS、FUSE 3 和 OpenSSH 客户端"})
+            ),
+            "安装说明 ›"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_session_errors_do_not_offer_package_commands() {
+        for message in [
+            "当前环境没有可用的 FUSE 设备",
+            "需要当前用户的 systemd 服务会话",
+        ] {
+            assert_eq!(
+                mount_details_label(&json!({"available":false,"message":message})),
+                "排查说明 ›"
+            );
+        }
+        let status = json!({"smbAvailable":false,"smbMessage":"请安装 gvfs-backends 和 libglib2.0-bin 后再使用 SMB"});
+        assert!(needs_install(&status, true));
+        assert!(!needs_install(&status, false));
+        assert_eq!(
+            package_command(true),
+            "sudo apt install gvfs-backends libglib2.0-bin"
+        );
+        assert_eq!(
+            package_command(false),
+            "sudo apt install sshfs fuse3 openssh-client"
+        );
+    }
+
+    #[test]
+    fn shared_status_prioritizes_progress_and_errors_across_tabs() {
+        let mut state = DiskState {
+            aliases: vec!["dev".into()],
+            status: json!({"home":"/home/dev","available":true,"smbAvailable":true}),
+            ..Default::default()
+        };
+        let normal = state.status_line().0.to_owned();
+        state.visit(DiskView::History);
+        assert_eq!(state.status_line().0, normal);
+        state.status["historyWarning"] = json!("history");
+        assert_eq!(state.status_line(), ("history", WARN));
+        state.message = "failed".into();
+        state.failed = true;
+        assert_eq!(state.status_line(), ("failed", WARN));
+        state.busy = "refresh".into();
+        assert_eq!(state.status_line(), ("refresh", TEAL));
+    }
 
     #[test]
     fn disk_tabs_only_record_changes_and_branch_on_explicit_navigation() {
@@ -1446,6 +1952,28 @@ mod tests {
             mount_args(&state.status, false, "studio", "/中文", "/home/test/data").unwrap(),
             json!({"alias":"studio","remote":"/中文","target":"/home/test/data"})
         );
+    }
+
+    #[test]
+    fn finder_mounts_match_history_and_reject_duplicate_connections() {
+        for (source, share) in [
+            ("smb://NAS/Docs", "docs"),
+            ("smb://NAS/数据%201", "数据 1"),
+            ("smb://NAS/%e6%95%b0%E6%8D%AE%201", "数据 1"),
+            ("smb://NAS/100%25", "100%"),
+        ] {
+            let row =
+                json!({"protocol":"smb","source":source,"target":"/Volumes/Docs","owned":true});
+            let status = json!({"windows":false,"mounts":[row]});
+            let entry = json!({"protocol":"smb","alias":"nas","remote":share,"target":format!("smb://nas/{share}")});
+            assert_eq!(saved_target_issue(&status, &entry), Some("已挂载到此位置"));
+            assert!(mount_args(&status, true, "nas", share, "").is_err());
+            assert!(mount_args(&status, true, "other", share, "").is_ok());
+            assert_eq!(manage_args(&row).unwrap()["source"], source);
+        }
+        assert!(!share_matches("//NAS/A%20B", "//nas/A B"));
+        assert!(!share_matches("smb://nas/A%2520B", "//nas/A B"));
+        assert!(!share_matches("smb://nas/A%XXB", "//nas/A B"));
     }
 
     #[test]
