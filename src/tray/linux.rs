@@ -154,7 +154,7 @@ unsafe extern "C" fn property(_: Ptr, _: Text, _: Text, _: Text, key: Text, _: P
             b"Category" => g_variant_new_string(c"ApplicationStatus".as_ptr()),
             b"Status" => g_variant_new_string(c"Active".as_ptr()),
             b"Menu" => g_variant_new_object_path(MENU.as_ptr()),
-            b"ItemIsMenu" => g_variant_new_boolean(1),
+            b"ItemIsMenu" => g_variant_new_boolean(0),
             b"IconName" => ICON.with(|icon| g_variant_new_string(icon.borrow().as_ptr())),
             _ => g_variant_new_string(c"LANHub".as_ptr()),
         }

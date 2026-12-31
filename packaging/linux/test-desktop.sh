@@ -14,6 +14,16 @@ done
 window=$(xdotool search --onlyvisible --name '^LANHub$')
 ui_pid=$(xdotool getwindowpid "$window")
 [[ $ui_pid =~ ^[0-9]+$ && /proc/$ui_pid/exe -ef $2/ui/lanhub ]]
+dest=$(busctl --user list --no-legend | awk -v pid="$pid" '$2 == pid && $1 ~ /^:/ && !seen++ {print $1}')
+[[ -n $dest ]]
+item=("$dest" /StatusNotifierItem org.kde.StatusNotifierItem)
+[[ $(busctl --user get-property "${item[@]}" ItemIsMenu) == 'b false' ]]
+for _ in 1 2; do
+    busctl --user call "${item[@]}" Activate ii 0 0
+done
+sleep .3
+[[ $(xdotool search --onlyvisible --name '^LANHub$') == "$window" ]]
+[[ $(xdotool getwindowpid "$window") == "$ui_pid" ]]
 # A second launch should activate the authenticated GPUI child in place.
 "$1"
 for _ in {1..50}; do
