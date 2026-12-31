@@ -554,6 +554,11 @@ impl Hub {
             }
             let query = field.read(cx).value();
             if query != state.name_filter {
+                #[cfg(any(windows, test))]
+                if let Some(scan) = &mut state.fast {
+                    scan.filter(&query);
+                    state.scroll.set_offset(Default::default());
+                }
                 state.name_filter = query;
                 state.change_view(|view| view.anchor = 0);
                 state.selected.clear();

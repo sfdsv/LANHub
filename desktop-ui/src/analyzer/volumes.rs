@@ -47,10 +47,42 @@ enum Event {
     End(io::Result<Index>, Duration),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Default)]
 struct Position {
     node: u32,
     anchor: usize,
+    query: String,
+    matches: Option<Vec<u32>>,
+}
+
+impl Position {
+    fn filter<'a>(&mut self, query: &str, children: &[u32], name: impl Fn(u32) -> &'a str) {
+        self.anchor = 0;
+        self.query = query.to_owned();
+        let key = query.trim().to_lowercase();
+        self.matches = (!key.is_empty()).then(|| {
+            children
+                .iter()
+                .copied()
+                .filter(|&id| name(id).to_lowercase().contains(&key))
+                .collect()
+        });
+    }
+
+    fn rows<'a>(&'a self, index: &'a Index) -> &'a [u32] {
+        self.matches
+            .as_deref()
+            .unwrap_or_else(|| index.children(self.node))
+    }
+}
+
+impl FastScan {
+    pub(super) fn filter(&mut self, query: &str) {
+        if let Phase::Ready(index, cursor, _) = &mut self.phase {
+            let here = &mut cursor.here;
+            here.filter(query, index.children(here.node), |id| index.name(id));
+        }
+    }
 }
 
 struct Cursor {
@@ -64,7 +96,7 @@ impl Cursor {
         Self {
             here: Position {
                 node: root,
-                anchor: 0,
+                ..Default::default()
             },
             parents: vec![],
             future: vec![],
@@ -73,21 +105,24 @@ impl Cursor {
 
     fn enter(&mut self, node: u32) {
         self.future.clear();
-        self.parents.push(self.here);
-        self.here = Position { node, anchor: 0 };
+        self.parents.push(std::mem::replace(
+            &mut self.here,
+            Position {
+                node,
+                ..Default::default()
+            },
+        ));
     }
 
     fn up(&mut self) {
         if let Some(parent) = self.parents.pop() {
-            self.future.push(self.here);
-            self.here = parent;
+            self.future.push(std::mem::replace(&mut self.here, parent));
         }
     }
 
     fn forward(&mut self) {
         if let Some(next) = self.future.pop() {
-            self.parents.push(self.here);
-            self.here = next;
+            self.parents.push(std::mem::replace(&mut self.here, next));
         }
     }
 
@@ -345,6 +380,7 @@ impl Hub {
                         Ok(Event::End(Ok(index), elapsed)) => {
                             let cursor = Cursor::new(index.root());
                             scan.phase = Phase::Ready(index, cursor, elapsed);
+                            h.reset_disk_filter(cx);
                         }
                         Ok(Event::End(Err(e), _)) => scan.phase = Phase::Failed(error_label(e)),
                         Err(_) => scan.phase = Phase::Failed("扫描意外结束，请重新扫描。".into()),
@@ -360,6 +396,17 @@ impl Hub {
             }
         })
         .detach();
+    }
+
+    fn change_fast_dir(&mut self, cx: &mut Context<Self>, apply: impl FnOnce(&Index, &mut Cursor)) {
+        self.move_fast(apply);
+        if let Some(FastScan {
+            phase: Phase::Ready(_, cursor, _),
+            ..
+        }) = &self.analyzer.fast
+        {
+            self.set_disk_filter(cursor.here.query.clone(), cx);
+        }
     }
 
     fn move_fast(&mut self, apply: impl FnOnce(&Index, &mut Cursor)) {
@@ -387,10 +434,10 @@ impl Hub {
         };
         match (&scan.phase, direction) {
             (Phase::Ready(_, cursor, _), Back) if !cursor.parents.is_empty() => {
-                self.move_fast(|_, cursor| cursor.up())
+                self.change_fast_dir(cx, |_, cursor| cursor.up())
             }
             (Phase::Ready(_, cursor, _), Forward) if !cursor.future.is_empty() => {
-                self.move_fast(|_, cursor| cursor.forward())
+                self.change_fast_dir(cx, |_, cursor| cursor.forward())
             }
             (Phase::Ready(..) | Phase::Failed(_), Back) => self.refresh_drives(cx),
             (Phase::Pending(_), _) => (),
@@ -560,8 +607,8 @@ impl Hub {
                 let usage = row()
                     .gap(px(8.))
                     .when(cursor.parents.len() > 1, |v| {
-                        v.child(button("mft-root", "根目录", cx, |h, _, _| {
-                            h.move_fast(|idx, view| *view = Cursor::new(idx.root()))
+                        v.child(button("mft-root", "根目录", cx, |h, _, cx| {
+                            h.change_fast_dir(cx, |idx, view| *view = Cursor::new(idx.root()))
                         }))
                     })
                     .child(
@@ -587,7 +634,7 @@ impl Hub {
                                 WARNING,
                             ))
                         });
-                let count = index.children(current).len();
+                let count = cursor.here.rows(index).len();
                 let stride = INDEX_ROW + INDEX_GAP;
                 let page = self.disk_page(count, cursor.here.anchor, stride);
                 let view = list()
@@ -606,8 +653,8 @@ impl Hub {
         page: Page,
         cx: &mut Context<Self>,
     ) -> Div {
-        let Position { node, anchor } = cursor.here;
-        let children = index.children(node);
+        let Position { node, anchor, .. } = cursor.here;
+        let children = cursor.here.rows(index);
         let count = children.len();
         let total = index.size(node);
         let start = page.start;
@@ -615,7 +662,7 @@ impl Hub {
         let pager = self.disk_pager(page, count, cx, |h, offset| {
             h.move_fast(|_, c| c.here.anchor = offset);
         });
-        if !cursor.parents.is_empty() || pager.is_some() {
+        if let Some(field) = &self.analyzer.search {
             let mut toolbar = row().justify_end().gap(px(8.));
             if !cursor.parents.is_empty() {
                 toolbar = toolbar.border_b_1().border_color(rgb(BORDER)).child(
@@ -628,10 +675,41 @@ impl Hub {
                     .h(px(INDEX_ROW)),
                 );
             }
+            toolbar = toolbar.child(
+                div()
+                    .flex_1()
+                    .min_w(px(110.))
+                    .max_w(px(320.))
+                    .child(field.clone()),
+            );
+            if cursor.here.matches.is_some() {
+                toolbar = toolbar.child(
+                    action("mft-clear", cx, |h, _, cx| {
+                        h.move_fast(|index, c| {
+                            c.here
+                                .filter("", index.children(c.here.node), |id| index.name(id))
+                        });
+                        h.reset_disk_filter(cx);
+                    })
+                    .p(px(5.))
+                    .child(text("清空", 13., TEAL)),
+                );
+                if pager.is_none() {
+                    toolbar = toolbar.child(text(format!("{count} 项"), 13., QUIET));
+                }
+            }
             rows = rows.child(toolbar.children(pager));
         }
         if count == 0 {
-            return rows.child(text("当前目录没有可显示的项目。", 14., QUIET));
+            return rows.child(text(
+                if cursor.here.matches.is_some() {
+                    "没有匹配项"
+                } else {
+                    "当前目录没有可显示的项目。"
+                },
+                14.,
+                QUIET,
+            ));
         }
         for (offset, &child) in children[start..page.end].iter().enumerate() {
             let size = index.size(child);
@@ -654,7 +732,7 @@ impl Hub {
                     };
                     if cursor.here.node != node
                         || cursor.here.anchor != anchor
-                        || index.children(node).get(start + offset) != Some(&child)
+                        || cursor.here.rows(index).get(start + offset) != Some(&child)
                     {
                         return;
                     }
@@ -685,10 +763,12 @@ impl Hub {
                 .border_color(rgb(BORDER));
             let line = if index.is_dir(child) {
                 line.child(
-                    action(("mft-dir", child as usize), cx, move |h, _, _| {
+                    action(("mft-dir", child as usize), cx, move |h, _, cx| {
                         h.branch_navigation();
-                        h.move_fast(|idx, c| {
-                            if let Some(&id) = idx.children(c.here.node).get(start + offset)
+                        h.change_fast_dir(cx, |idx, c| {
+                            if c.here.node == node
+                                && c.here.anchor == anchor
+                                && let Some(&id) = c.here.rows(idx).get(start + offset)
                                 && id == child
                                 && idx.is_dir(id)
                             {
@@ -799,6 +879,29 @@ mod tests {
             assert!(resolve_item(&profile, &link.join("报告.txt")).is_none());
         }
         fs::remove_dir_all(&profile).unwrap();
+    }
+
+    #[test]
+    fn fast_filter_keeps_original_ids_and_parent_search() {
+        let mut c = Cursor::new(1);
+        let names = ["Users", "文件.txt", "ProgramData", "Program Files"];
+        let ids = [3, 0, 2, 1];
+        let name = |id: u32| names[id as usize];
+        c.here.anchor = 8;
+        c.here.filter("  PROGRAM ", &ids, name);
+        assert_eq!(c.here.matches.as_deref(), Some(&[3, 2][..]));
+        assert_eq!(c.here.anchor, 0);
+        c.enter(2);
+        assert!(c.here.matches.is_none());
+        c.up();
+        assert_eq!(c.here.matches.unwrap()[1], 2);
+        c.here.matches = None;
+        c.here.filter("文件", &ids, name);
+        assert_eq!(c.here.matches.as_deref(), Some(&[1][..]));
+        c.here.filter("missing", &ids, name);
+        assert!(c.here.matches.as_ref().unwrap().is_empty());
+        c.here.filter(" ", &ids, name);
+        assert!(c.here.matches.is_none());
     }
 
     #[test]
