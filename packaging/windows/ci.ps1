@@ -70,5 +70,6 @@ foreach ($program in 'lanhub-tray','lanhub-worker','lanhub-ntfs','lanhub-kvm') {
     Copy-Item "target\$target\release\$program.exe" $out
 }
 Copy-Item "vendor\input-capture\LICENSE" "$out\LAN-MOUSE-LICENSE.txt"
+Copy-Item "LICENSE" "$out\LICENSE.txt"
 Copy-Item "desktop-ui\target\$target\release\lanhub-ui.exe" "$out\ui\lanhub.exe"
 Copy-Item $crt.FullName "$out\ui\vcruntime140.dll"

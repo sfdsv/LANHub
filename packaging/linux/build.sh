@@ -51,6 +51,7 @@ binary "$ui" "$app/ui/lanhub"
 [[ -s $license && ! -L $license ]] || { echo 'Missing GPUI license' >&2; exit 1; }
 install -Dm644 "$license" "$app/ui/GPUI-LICENSE.txt"
 install -Dm644 "$license" "$deb/usr/share/doc/lanhub/GPUI-LICENSE.txt"
+install -Dm644 LICENSE "$deb/usr/share/doc/lanhub/copyright"
 for name in extension.js metadata.json; do
     install -Dm644 "extension/$name" "$lib/extension/$name"
 done
@@ -65,6 +66,7 @@ touch "$portable/app/portable.flag"
 install -m755 "$here/portable.sh" "$portable/LANHub"
 install -m755 "$here/install-clipboard.sh" "$portable/install-clipboard.sh"
 install -m644 "$here/PORTABLE.md" "$portable/README.md"
+install -m644 LICENSE "$portable/LICENSE"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
     -C "$work" -cf - "$prefix-portable" | gzip -n -6 >"$work/$prefix-portable.tar.gz"
 

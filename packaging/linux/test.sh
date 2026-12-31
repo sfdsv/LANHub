@@ -40,6 +40,8 @@ for ui in "$lib/app/ui" "$portable/app/ui"; do
 done
 cmp "$lib/app/ui/lanhub" "$portable/app/ui/lanhub"
 cmp "$lib/app/ui/GPUI-LICENSE.txt" "$debian/usr/share/doc/lanhub/GPUI-LICENSE.txt"
+cmp "$here/../../LICENSE" "$debian/usr/share/doc/lanhub/copyright"
+cmp "$here/../../LICENSE" "$portable/LICENSE"
 [[ -f $debian/usr/lib/x86_64-linux-gnu/nautilus/extensions-4/liblanhub-nautilus.so ]]
 [[ ! -e $profile ]]
 reject() {

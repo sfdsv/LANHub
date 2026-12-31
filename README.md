@@ -27,7 +27,7 @@ LANHub 是 Windows、Ubuntu 和 macOS 上的局域网工具。macOS 客户端目
 
 ## 安装与首次启动
 
-从 [GitHub Releases](https://github.com/sfdsv/LANHub/releases) 选择版本。私有仓库需要先登录有权限的 GitHub 账号。测试版带有 Pre-release 标记，文件名使用应用的基础版本号。不同测试批次请分别核对该版本页面的 `SHA256SUMS`。
+从 [GitHub Releases](https://github.com/sfdsv/LANHub/releases) 选择版本。测试版带有 Pre-release 标记，文件名使用应用的基础版本号。不同测试批次请分别核对该版本页面的 `SHA256SUMS`。
 
 ### Windows 与 Mac 同一局域网内试用
 
@@ -462,3 +462,7 @@ packaging/windows/verify.sh dist
 ```
 
 准备好 Xvfb、D-Bus、`xdotool` 和图形驱动后，可运行 `packaging/linux/test.sh dist --desktop` 检查隔离桌面中的窗口启动、再次唤起和退出。远端写入新公钥、通过 UAC 安装 OpenSSH、真实共享认证和跨机器互传需在授权测试环境中分别验证。上述检查不代表实际部署结果或性能数据。
+
+## 开源许可
+
+LANHub 按 [GNU GPL 第 3 版或更新版本](LICENSE)（GPL-3.0-or-later）发布。第三方组件保留各自的版权和许可声明，包括 [GPUI](desktop-ui/GPUI-LICENSE.txt)、[DiskTree](crates/lanhub-ntfs/DISKTREE-LICENSE.txt) 和 [Lan Mouse](vendor/input-capture/LICENSE)。
