@@ -22,14 +22,18 @@ typedef void (*Poll)(void);
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     self.item.menu = [[NSMenu alloc] initWithTitle:@"LANHub"];
     self.item.button.image = [NSImage imageWithSystemSymbolName:@"network" accessibilityDescription:@"LANHub"];
-    self.status = [self.item.menu addItemWithTitle:@"LANHub" action:nil keyEquivalent:@""];
-    [self add:@"打开 LANHub" command:@"settings"];
-    [self add:@"传输任务" command:@"tasks"];
-    [self add:@"打开接收目录" command:@"inbox"];
+    [self add:@"打开 LANHub" command:@"open"];
     [self.item.menu addItem:NSMenuItem.separatorItem];
+    self.status = [self.item.menu addItemWithTitle:@"LANHub" action:nil keyEquivalent:@""];
     self.clipboard = [self add:@"启用剪贴板同步" command:@"toggle"];
     self.reconnect = [self add:@"重新连接剪贴板" command:@"reconnect"];
     self.stopInput = [self add:@"关闭键鼠共享" command:@"inputStop"];
+    [self.item.menu addItem:NSMenuItem.separatorItem];
+    [self add:@"发送文件…" command:@"pick-files"];
+    [self add:@"发送文件夹…" command:@"pick-folder"];
+    [self add:@"打开接收目录" command:@"inbox"];
+    [self add:@"传输任务" command:@"tasks"];
+    [self.item.menu addItem:NSMenuItem.separatorItem];
     self.startup = [self add:@"登录时启动" command:@"toggle-auto"];
     [self.item.menu addItem:NSMenuItem.separatorItem];
     [self add:@"退出 LANHub" command:@"quit"];
@@ -78,7 +82,7 @@ typedef void (*Poll)(void);
     if (![task launchAndReturnError:&failure] && error) *error=failure.localizedDescription;
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
-    self.action("settings");
+    self.action("open");
     return YES;
 }
 @end

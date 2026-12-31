@@ -27,7 +27,7 @@ LANHub 是 Windows、Ubuntu 和 macOS 上的局域网工具。macOS 客户端目
 
 ## 安装与首次启动
 
-从 [GitHub Releases](https://github.com/sfdsv/LANHub/releases) 选择版本。测试版带有 Pre-release 标记，文件名使用应用的基础版本号。不同测试批次请分别核对该版本页面的 `SHA256SUMS`。
+从 [GitHub Releases](https://github.com/sfdsv/LANHub/releases) 选择版本。测试版带有 Pre-release 标记，从 beta.23 起文件名包含完整版本号。不同测试批次请分别核对该版本页面的 `SHA256SUMS`。
 
 ### Windows 与 Mac 同一局域网内试用
 
@@ -37,16 +37,16 @@ LANHub 是 Windows、Ubuntu 和 macOS 上的局域网工具。macOS 客户端目
 
 4. 在 Mac 上按 [macOS 构建与验证说明](packaging/macos/README.md) 运行 LANHub.app。可以复用系统 SSH 别名。双向发送需在两端分别配置并授权。
 
-选择与系统对应的发行包。需要系统右键菜单和登录自启时用安装版。便携版可在个人可写目录解压运行。两种版本都不需要用户安装开发工具链。
+以下以 beta.23 为例。需要系统右键菜单和登录自启时用安装版。便携版可在个人可写目录解压运行。两种版本都不需要用户安装开发工具链。
 
 | 平台 | 文件 | 启动方式 |
 | --- | --- | --- |
-| Windows 11 x64 安装版 | `LANHub-0.5.0-windows-x64-setup.exe` | 当前用户双击安装，从开始菜单打开 |
-| Windows 11 x64 便携版 | `LANHub-0.5.0-windows-x64-portable.zip` | 完整解压，双击根目录的 `LANHub.exe` |
-| Ubuntu 26.04 amd64 安装版 | `LANHub-0.5.0-ubuntu-amd64.deb` | 安装后从应用菜单打开，或运行 `lanhub` |
-| Ubuntu 26.04 amd64 便携版 | `LANHub-0.5.0-ubuntu-amd64-portable.tar.gz` | 解压后在包目录运行 `./LANHub` |
+| Windows 11 x64 安装版 | `LANHub-0.5.0-beta.23-windows-x64-setup.exe` | 当前用户双击安装，从开始菜单打开 |
+| Windows 11 x64 便携版 | `LANHub-0.5.0-beta.23-windows-x64-portable.zip` | 完整解压，双击根目录的 `LANHub.exe` |
+| Ubuntu 26.04 amd64 安装版 | `LANHub-0.5.0-beta.23-ubuntu-amd64.deb` | 安装后从应用菜单打开，或运行 `lanhub` |
+| Ubuntu 26.04 amd64 便携版 | `LANHub-0.5.0-beta.23-ubuntu-amd64-portable.tar.gz` | 解压后在包目录运行 `./LANHub` |
 
-先比对可信来源提供的 `SHA256SUMS`。Windows 可运行 `Get-FileHash -Algorithm SHA256 .\LANHub-0.5.0-windows-x64-setup.exe`，Ubuntu 可运行 `sha256sum LANHub-0.5.0-ubuntu-amd64.deb`。下载便携版时换成对应文件名。当前 Windows 构建未做代码签名。
+先比对可信来源提供的 `SHA256SUMS`。Windows 可运行 `Get-FileHash -Algorithm SHA256 .\LANHub-0.5.0-beta.23-windows-x64-setup.exe`，Ubuntu 可运行 `sha256sum LANHub-0.5.0-beta.23-ubuntu-amd64.deb`。下载便携版时换成对应文件名。当前 Windows 构建未做代码签名。
 
 ### Windows
 
@@ -75,6 +75,8 @@ lanhub
 - Ubuntu 便携版需要剪贴板时，先停止常规版同步并退出托盘，再从解压目录执行 `./install-clipboard.sh`。注销并重新登录后启用同步。专用 GNOME 扩展会记录这个绝对路径，移动前请按 [Ubuntu 便携版说明](packaging/linux/PORTABLE.md) 移除扩展。
 - 首次启动后，Windows 解压根目录或 Ubuntu 的 `app/` 内会出现设备密钥与传输记录。**请勿把运行过的目录打包给别人。** 分发给另一台电脑时使用原始发行包，让它生成独立身份。
 - 便携版仍会使用当前系统用户的 SSH 配置、登录密钥和接收目录。主动编辑 SSH 主机、安装公钥或挂载目录会影响相应账号或桌面会话。
+
+托盘首项「打开 LANHub」可唤回当前窗口，保留正在浏览的页面。窗口已关闭时默认进入「我的设备」。下方依次是剪贴板控制、文件收发、传输任务、登录自启和退出。Windows 单击托盘图标打开窗口，双击打开接收目录。
 
 关闭窗口会释放界面资源，托盘和「传输任务」中的设备发送仍可继续。「远程文件」上传下载及「磁盘分析」由窗口进程管理，请先完成或取消再关窗。安装版可在「设置」中控制登录自启。需要完全停止时，在托盘选择「退出 LANHub」。
 

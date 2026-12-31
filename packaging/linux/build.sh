@@ -14,6 +14,7 @@ version=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid Cargo version' >&2; exit 1; }
 ui_version=$(awk -F'"' '/^version = "/ { print $2; exit }' desktop-ui/Cargo.toml)
 [[ $ui_version == "$version" ]] || { echo 'Tray and desktop-ui versions differ' >&2; exit 1; }
+deb_version=$(bash "$here/deb-version.sh")
 prefix=LANHub-$version-ubuntu-amd64
 ui=desktop-ui/target/release/lanhub-ui
 license=desktop-ui/GPUI-LICENSE.txt
@@ -82,7 +83,7 @@ if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$her
 mkdir "$deb/DEBIAN"
 cat >"$deb/DEBIAN/control" <<EOF
 Package: lanhub
-Version: $version-1
+Version: $deb_version
 Architecture: amd64
 Section: net
 Priority: optional
@@ -96,7 +97,7 @@ Description: LAN clipboard, file transfer and network disks
  A separate per-user profile is prepared on first launch.
 EOF
 (cd "$deb"; find usr -type f -print0 | sort -z | xargs -0 md5sum) >"$deb/DEBIAN/md5sums"
-dpkg-deb --root-owner-group --threads-max=2 -Zxz -z5 --build "$deb" "$work/$prefix.deb"
+DPKG_DEB_THREADS_MAX=2 dpkg-deb --root-owner-group -Zxz -z5 --build "$deb" "$work/$prefix.deb"
 for name in "$prefix.deb" "$prefix-portable.tar.gz"; do
     mv -T -- "$work/$name" "$output/$name"
     printf '%s\n' "$output/$name"

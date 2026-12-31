@@ -213,7 +213,9 @@ impl Hub {
                         }
                         Some("open") => {
                             window.activate_window();
-                            hub.open(&s(&msg["page"]), cx);
+                            if msg["page"] != "open" {
+                                hub.open(&s(&msg["page"]), cx);
+                            }
                             cx.notify();
                         }
                         _ => {

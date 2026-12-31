@@ -91,7 +91,9 @@ impl Bridge {
             }
         }
         let event = match action {
-            "settings" | "tasks" | "pick-files" | "pick-folder" => Event::Open(action.into()),
+            "open" | "settings" | "tasks" | "pick-files" | "pick-folder" => {
+                Event::Open(action.into())
+            }
             "bootstrap" | "toggle" | "toggle-auto" | "start" | "stop" | "reconnect"
             | "retry-sync" | "inbox" | "quit" | "refresh-meta" | "inputStop" => {
                 Event::Menu(json!({"op":action}))
@@ -317,14 +319,14 @@ impl Service {
     fn show(&mut self, action: String) -> Result<()> {
         let page = match action.as_str() {
             "tasks" => "tasks",
-            "pick-files" | "pick-folder" | "inbox" => action.as_str(),
+            "open" | "pick-files" | "pick-folder" | "inbox" => action.as_str(),
             _ => "devices",
         };
         if let Some(view) = &mut self.view {
             if view.child.try_wait()?.is_none() {
                 if view.socket.is_some() {
                     self.send_view(json!({"event":"open","page":page}))?;
-                } else {
+                } else if page != "open" {
                     view.queued = Some(page.to_owned());
                 }
                 return Ok(());

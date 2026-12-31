@@ -7,7 +7,8 @@ out=$(realpath -- "${1:-$here/../../dist}")
 version=$(awk -F'"' '/^version = "/ { print $2; exit }' "$here/../../desktop-ui/Cargo.toml")
 deb=$out/LANHub-$version-ubuntu-amd64.deb
 portable=${deb%.deb}-portable
-[[ -f $deb && -f $portable.tar.gz && $(dpkg-deb -f "$deb" Version) == "$version-1" ]] ||
+deb_version=$(bash "$here/deb-version.sh")
+[[ -f $deb && -f $portable.tar.gz && $(dpkg-deb -f "$deb" Version) == "$deb_version" ]] ||
     { echo "Expected LANHub $version .deb and portable archive under $out" >&2; exit 1; }
 work=$(mktemp -d -- "$out/.test.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT

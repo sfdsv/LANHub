@@ -184,8 +184,9 @@ impl Tray {
         let title = snapshot.title.replace('&', "&&");
         let checked = |value| if value { MF_CHECKED } else { MF_UNCHECKED };
         let entries = [
-            (title.as_str(), "", MF_GRAYED),
+            ("打开 LANHub", "open", MF_STRING),
             ("", "", MF_SEPARATOR),
+            (title.as_str(), "", MF_GRAYED),
             ("启用剪贴板同步", "toggle", checked(snapshot.enabled)),
             (
                 "重新连接剪贴板",
@@ -210,7 +211,7 @@ impl Tray {
             ("发送文件夹…", "pick-folder", MF_STRING),
             ("打开接收目录", "inbox", MF_STRING),
             ("传输任务", "tasks", MF_STRING),
-            ("设置与设备管理", "settings", MF_STRING),
+            ("", "", MF_SEPARATOR),
             (
                 "登录自动启动",
                 "toggle-auto",
@@ -344,7 +345,7 @@ pub fn run() -> Result<()> {
                 (WM_TIMER, SINGLE_CLICK) => {
                     KillTimer(hwnd, SINGLE_CLICK);
                     if std::mem::take(&mut pending_click) {
-                        dispatch("settings");
+                        dispatch("open");
                     }
                 }
                 (EVENT, _) => match msg.lParam as u32 {
@@ -353,7 +354,7 @@ pub fn run() -> Result<()> {
                         pending_click =
                             SetTimer(hwnd, SINGLE_CLICK, GetDoubleClickTime(), None) != 0;
                         if !pending_click {
-                            dispatch("settings");
+                            dispatch("open");
                         }
                     }
                     WM_LBUTTONDBLCLK => {

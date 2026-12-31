@@ -145,6 +145,12 @@ jobs:
           assets=("LANHub-$VERSION-windows-x64-setup.exe" "LANHub-$VERSION-windows-x64-portable.zip"
                   "LANHub-$VERSION-ubuntu-amd64.deb" "LANHub-$VERSION-ubuntu-amd64-portable.tar.gz")
           for file in "${assets[@]}"; do test -s "$file" && test ! -L "$file" || exit 1; done
+          for i in "${!assets[@]}"; do
+            file=${assets[$i]}
+            name="LANHub-${GITHUB_REF_NAME#v}-${file#LANHub-$VERSION-}"
+            if [[ "$file" != "$name" ]]; then mv -- "$file" "$name"; fi
+            assets[$i]=$name
+          done
           sha256sum "${assets[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
           flags=()

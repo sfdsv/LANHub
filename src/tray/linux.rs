@@ -180,7 +180,7 @@ unsafe extern "C" fn activate(
     // SAFETY: GIO owns the method name and hands us one invocation to complete.
     unsafe {
         action(if CStr::from_ptr(name) == c"Activate" {
-            "settings"
+            "open"
         } else {
             "inbox"
         });
@@ -459,6 +459,8 @@ pub fn run() -> Result<()> {
     // SAFETY: Both GObject constructors receive valid constant arguments.
     let root = Object(unsafe { dbusmenu_menuitem_new() });
     let server = Object(unsafe { dbusmenu_server_new(MENU.as_ptr()) });
+    item(&root, c"打开 LANHub", Some(c"open"));
+    item(&root, c"", None);
     let title = item(&root, c"LANHub", None);
     let enabled = item(&root, c"启用剪贴板同步", Some(c"toggle"));
     let reconnect = item(&root, c"重新连接剪贴板", Some(c"reconnect"));
@@ -467,10 +469,12 @@ pub fn run() -> Result<()> {
     item(&root, c"发送文件夹…", Some(c"pick-folder"));
     item(&root, c"打开接收目录", Some(c"inbox"));
     item(&root, c"传输任务", Some(c"tasks"));
-    item(&root, c"设置与设备管理", Some(c"settings"));
-    let auto = (!cwd.join("portable.flag").is_file())
-        .then(|| item(&root, c"登录自动启动", Some(c"toggle-auto")));
     item(&root, c"", None);
+    let auto = (!cwd.join("portable.flag").is_file()).then(|| {
+        let toggle = item(&root, c"登录自动启动", Some(c"toggle-auto"));
+        item(&root, c"", None);
+        toggle
+    });
     item(&root, c"退出 LANHub", Some(c"quit"));
     // SAFETY: The server retains its root and all registered callbacks use static data.
     let (watch, timer) = unsafe {
